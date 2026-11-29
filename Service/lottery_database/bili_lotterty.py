@@ -42,7 +42,7 @@ from Service.GrpcModule.GrpcSrc.SQLObject.DynDetailSqlHelperMysqlVer import (
 )
 import asyncio
 from fastapi import BackgroundTasks
-from sqlalchemy import select
+from sqlalchemy import func, select
 from Service.GetOthersLotDyn.core.bili_dynamic_item import BiliDynamicItem
 from CONFIG import settings
 
@@ -262,14 +262,29 @@ async def get_reserve_lottery(
     return ret_reserve_infos, total_num
 
 
-async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]:
+async def get_top_lottery_by_participants(
+    offset: int = 0, limit: int = 10
+) -> tuple[list[LotteryDetailResp], int]:
     """按抓取时的参与人数获取进行中的抽奖卡片（官方 / 预约 / 充电）。
 
     口径：
     - 仅 ``status=UNFINISHED`` 且 ``lottery_time > now``，避免历史抽奖霸榜；
     - 按 ``lotdata.participants`` 降序（爬虫抓取时快照，可能非实时）；
     - 预约抽奖额外用预约关系表过滤已取消 / 已失效记录（两库不同，无法 join）。
+
+    分页：非预约 / 预约两张来源各取 ``offset + limit`` 条，归并排序后再切片，
+    因此单个来源表的 ``offset`` 并不直接等于请求偏移；``total`` 为两来源 count 之和。
+
+    Args:
+        offset: 偏移量（``(页码 - 1) * 每页条数``）。
+        limit: 每页条数。
+
+    Returns:
+        ``(当前页卡片, 符合口径的总条数)``；总条数为 0 时当前页必然为空。
     """
+    offset = max(0, offset)
+    limit = max(1, limit)
+    need = offset + limit
     now_ts = int(time.time())
     business_types = [
         int(LotteryBusinessType.Official),
@@ -283,8 +298,20 @@ async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]
         Lotdata.business_type.in_(business_types),
     )
 
-    # 非预约类型直接按参与人数取 TopN
+    # 非预约类型直接按参与人数取 TopN（多取 offset 条供合并后切片），并单独 count 供分页
     async with bos.async_session() as session:
+        non_reserve_total = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Lotdata)
+                    .where(
+                        *base_conditions,
+                        Lotdata.business_type != LotteryBusinessType.Reserve,
+                    )
+                )
+            ).scalar_one()
+        )
         non_reserve_rows = (
             (
                 await session.execute(
@@ -297,7 +324,7 @@ async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]
                         Lotdata.participants.desc(),
                         Lotdata.lottery_id.desc(),
                     )
-                    .limit(limit)
+                    .limit(need)
                 )
             )
             .scalars()
@@ -308,8 +335,22 @@ async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]
     # 该查询很慢，只读后台刷新的缓存，避免热门榜请求被拖到 6~10s。
     available_ids = _current_available_reserve_ids()
     reserve_rows = []
+    reserve_total = 0
     if available_ids:
         async with bos.async_session() as session:
+            reserve_total = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(Lotdata)
+                        .where(
+                            *base_conditions,
+                            Lotdata.business_type == LotteryBusinessType.Reserve,
+                            Lotdata.business_id.in_(available_ids),
+                        )
+                    )
+                ).scalar_one()
+            )
             reserve_rows = (
                 (
                     await session.execute(
@@ -323,7 +364,7 @@ async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]
                             Lotdata.participants.desc(),
                             Lotdata.lottery_id.desc(),
                         )
-                        .limit(limit)
+                        .limit(need)
                     )
                 )
                 .scalars()
@@ -334,9 +375,9 @@ async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]
         [*non_reserve_rows, *reserve_rows],
         key=lambda row: (row.participants or 0, row.lottery_id),
         reverse=True,
-    )[:limit]
+    )[offset : offset + limit]
     extra_map = await bos.get_extra_info_map([row.lottery_id for row in rows])
-    return [
+    items = [
         LotteryDetailResp(
             raw=LotdataResp.model_validate(row),
             extra_info=(
@@ -352,6 +393,7 @@ async def get_top_lottery_by_participants(limit: int) -> list[LotteryDetailResp]
         )
         for row in rows
     ]
+    return items, non_reserve_total + reserve_total
 
 
 async def get_official_lottery(

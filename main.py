@@ -93,10 +93,12 @@ app.include_router(samsClubController.router)
 app.include_router(zhuanlanController.router)
 FastAPICache.init(InMemoryBackend(), prefix="fastapi-cache")
 
-# 统一错误响应：HTTP 异常（404/405…）与参数校验失败统一为 {code, msg, data} + 非 200 状态码
-# （Exception 兜底仍在下方 base_error_handler，保留告警推送）。
+# 统一错误响应：4xx 语义的 HTTP 异常（未登录 / 无权限 / 不存在 / 参数非法）与参数校验
+# 失败一律收敛为 **HTTP 200** + {code, msg, data}；只有 5xx 才保留状态码并推送告警
+# （见 docs/response-code-design.md §8）。
+# Exception 兜底仍在下方 base_error_handler，保留告警推送。
 register_http_exception_handlers(app)
-# 兜底：业务代码里「HTTP 200 + 非 0 业务码」的响应统一改写成非 200 状态码。
+# 兜底：业务代码里「HTTP 200 + body.code 为 5xx」的响应改写成 5xx 并推送告警，其余保持 200。
 add_error_status_middleware(app)
 
 

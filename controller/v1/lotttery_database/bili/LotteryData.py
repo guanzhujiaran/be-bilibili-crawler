@@ -51,6 +51,7 @@ from Models.lottery_database.bili.LotteryDataModels import (
     pydantic_model_to_filter_params,
     LotteryDetailResp,
     LotteryDetailListResp,
+    TopLotteryByParticipantsResp,
     OthersLotDynDetailListResp,
     LotteryDataSummaryResp,
     LotterySummaryRow,
@@ -1259,24 +1260,32 @@ async def api_GetLotteryDetailList(
 @query_router.get(
     RouterPaths.GET_TOP_LOTTERY_BY_PARTICIPANTS,
     name=RouterNames.GET_TOP_LOTTERY_BY_PARTICIPANTS,
-    summary="按抓取时参与人数获取进行中的热门抽奖卡片",
-    response_model=CommonResponseModel[LotteryDetailListResp],
+    summary="按抓取时参与人数获取进行中的热门抽奖卡片（分页，带 total）",
+    response_model=CommonResponseModel[TopLotteryByParticipantsResp],
     response_model_exclude_none=True,
-    description="""按 lotdata.participants（爬虫抓取时快照）降序返回进行中的抽奖卡片。
+    description="""按 lotdata.participants（爬虫抓取时快照）降序分页返回进行中的抽奖卡片。
 
 - 仅 status=unfinished 且未过开奖时间，避免历史抽奖霸榜；
 - 覆盖官方 / 预约 / 充电抽奖；预约会过滤已取消 / 已失效记录；
+- offset/limit 分页，total 为符合口径（进行中）的总条数，供前端渲染页码；
 - 返回形态与 GetLotteryDetailList 的 items 完全一致（raw + extra_info）；
 - 参与人数为抓取时快照，可能不是实时值。""",
 )
 @cache(expire=60)
 async def api_GetTopLotteryByParticipants(
-    limit: int = Query(default=10, ge=1, le=50, description="返回条数上限"),
+    limit: int = Query(default=10, ge=1, le=50, description="每页条数上限"),
+    offset: int = Query(
+        default=0, ge=0, le=10000, description="偏移量（(页码-1)*每页条数）"
+    ),
     t: NoCacheTs = None,
 ):
-    items = await get_top_lottery_by_participants(limit)
+    items, total = await get_top_lottery_by_participants(
+        offset=offset, limit=limit
+    )
     return CommonResponseModel(
-        data=LotteryDetailListResp(items=items, missing_ids=[])
+        data=TopLotteryByParticipantsResp(
+            items=items, missing_ids=[], total=total
+        )
     )
 
 

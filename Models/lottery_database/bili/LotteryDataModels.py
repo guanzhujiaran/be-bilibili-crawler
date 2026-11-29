@@ -270,6 +270,19 @@ class LotteryDetailListResp(BaseModel):
     )
 
 
+class TopLotteryByParticipantsResp(LotteryDetailListResp):
+    """按参与人数排序的热门抽奖分页响应（GetTopLotteryByParticipants）。
+
+    在批量详情响应之上补 ``total``：该口径按 offset/limit 分页（热门榜要能翻到
+    20 名之后），前端需要总条数才能渲染页码；``missing_ids`` 恒为空（按排序直取，
+    不按 id 回捞）。
+    """
+
+    total: int = Field(
+        default=0, description="符合口径（进行中且未过开奖时间）的抽奖总条数，用于分页"
+    )
+
+
 class GetOthersLotDynDetailReq(BaseModel):
     """按 dynId 获取单个第三方抽奖动态详情的请求体（2.61.0）。
 

@@ -104,7 +104,9 @@ def require_gateway_login(request: Request) -> GatewayUserInfo:
 
     :param request: FastAPI Request 对象
     :return: 解析出的用户信息
-    :raises HTTPException: 未登录或校验失败时抛出 401
+    :raises HTTPException: 未登录或校验失败时抛出 401 异常；对外由统一异常处理器
+        （`bili_common.exceptions._http_exception_handler`）收敛为 **HTTP 200** +
+        `code=401` —— 未登录是业务结果，不是报错（见 docs/response-code-design.md §8）
     """
     user_info = parse_gateway_user(request)
 
