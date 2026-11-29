@@ -21,6 +21,17 @@ from Service.opus新版官方抽奖.bili_lottery_api.refresh_bili_lot_database i
 )
 from Service.BackgroundService.DailyReportCrawler import crawler_stuck_checker
 from Models.v1.background_service.background_service_model import BackgroundServiceName
+from CONFIG import settings
+
+
+async def get_others_lot_dyn_incremental() -> None:
+    """第三方抽奖增量轮入口。
+
+    只跑阶段一（源池账号空间）最新页，且只判定最近 ``incremental_pub_hours``
+    小时发布的动态：目的是把「当天发布 → 当天收录」的滞后压下来。
+    与全量轮共用 ``get_others_lot_dyn_robot`` 单例，串行由机器人内部锁保证。
+    """
+    await get_others_lot_dyn_robot.main(incremental=True)
 
 
 class BackgroundService:
@@ -35,6 +46,7 @@ class BackgroundService:
     GET_DYN: GenericCrawlerScheduler | None = None
     GET_TOPIC: GenericCrawlerScheduler | None = None
     GET_OTHERS_LOT_DYN: GenericCrawlerScheduler | None = None
+    GET_OTHERS_LOT_DYN_INCREMENTAL: BaseScheduler | None = None
     REFRESH_BILI_LOTDATA_DATABASE: GenericCrawlerScheduler | None = None
     LOTTERY_API_ROBOT_DYN_SCHEDULER: GenericCrawlerScheduler | None = None
     LOTTERY_API_ROBOT_RESERVE_SCHEDULER: GenericCrawlerScheduler | None = None
@@ -129,12 +141,25 @@ class BackgroundService:
             crawler_name=BackgroundServiceName.GET_TOPIC.value,
             run_on_startup=True,
         )
+        # 全量轮：cron 来自配置（默认 08:00），可用 GET_OTHERS_LOT__CRON_FULL 覆盖
         self.GET_OTHERS_LOT_DYN = GenericCrawlerScheduler(
             crawler=get_others_lot_dyn_robot,
-            cron_expr="0 8 * * *",
+            cron_expr=settings.get_others_lot.cron_full,
             default_interval_seconds=15 * 3600,
             crawler_name=BackgroundServiceName.GET_OTHERS_LOT_DYN.value,
             run_on_startup=True,
+        )
+        # 增量轮：默认 16:00-24:00 每 2h（GET_OTHERS_LOT__CRON_INCREMENTAL）。
+        # 用 BaseScheduler 而不是 GenericCrawlerScheduler：
+        # ① GenericCrawlerScheduler 会把 crawler_name 回写到共享的机器人单例，
+        #    两个调度器互相覆盖名字，导致日志 / 告警无法区分；
+        # ② 两个 job_id / 节流键必须独立（同名单例只会互相 reschedule）。
+        self.GET_OTHERS_LOT_DYN_INCREMENTAL = BaseScheduler(
+            func=get_others_lot_dyn_incremental,
+            cron_expr=settings.get_others_lot.cron_incremental,
+            default_interval_seconds=settings.get_others_lot.incremental_interval_seconds,
+            crawler_name=BackgroundServiceName.GET_OTHERS_LOT_DYN_INCREMENTAL.value,
+            run_on_startup=False,
         )
         self.REFRESH_BILI_LOTDATA_DATABASE = GenericCrawlerScheduler(
             crawler=refresh_bili_lot_database_crawler,

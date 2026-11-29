@@ -21,6 +21,7 @@ from Service.GrpcModule.Grpc.Bapi.BiliApi import (
 from Utils.推送.PushMe import a_push_error
 from Utils.代理.mdoel.RequestConf import RequestConf
 from Utils.代理.mdoel.ProxyTier import ProxyTier
+from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 from bili_common.core.log_mask import (
     format_full_response,
     full_response_log_enabled,
@@ -84,6 +85,29 @@ class BiliDynamicItem:
         if self.dynamic_id:
             return hash(int(self.dynamic_id))
         return hash(-int(self.dynamic_type) - int(self.dynamic_rid))
+
+    @property
+    def pub_ts(self) -> int:
+        """发布时间戳（秒）：优先取响应里的 pub_ts，缺失时从动态 id 反解。
+
+        增量轮用它筛「最近 N 小时发布」的动态，不再把额度耗在老动态上。
+        """
+        try:
+            item = ((self.dynamic_raw_resp or {}).get("data") or {}).get("item") or {}
+            modules = item.get("modules") or {}
+            if isinstance(modules, dict):
+                author = modules.get("module_author") or {}
+                raw_ts = author.get("pub_ts")
+                if raw_ts:
+                    return int(raw_ts)
+        except (TypeError, ValueError, AttributeError):
+            pass
+        if self.dynamic_id:
+            try:
+                return dynamic_id_2_ts(int(self.dynamic_id))
+            except (TypeError, ValueError, ZeroDivisionError):
+                return 0
+        return 0
 
     async def _init(self):
         if not self.dynamic_id and self.dynamic_rid and self.dynamic_type:

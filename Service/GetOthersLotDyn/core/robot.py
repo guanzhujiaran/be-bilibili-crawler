@@ -17,6 +17,7 @@ from CONFIG import settings
 from Models.lottery_database.bili.LotteryDataModels import OfficialLotType
 from Service.GetOthersLotDyn.Sql.models import TLotmaininfo
 from Service.GetOthersLotDyn.Sql.sql_helper import (
+    RoundNoveltyStat,
     SqlHelper,
     get_other_lot_redis_manager,
 )
@@ -53,6 +54,8 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
     # 未完成轮次允许复用的最长时长（秒）：超过则强制收尾并新开一轮，
     # 避免僵死轮次被跨进程复用数天、把历史动态全挂在同一轮上。
     _ROUND_REUSE_MAX_AGE = 6 * 3600
+    # 轮末新鲜度统计的最长等待（秒）：收尾不能被统计查询卡住
+    _NOVELTY_STAT_TIMEOUT = 60.0
 
     def __init__(self):
         self.isPreviousRoundFinished = False  # 上一轮抽奖是否结束
@@ -81,6 +84,13 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
         # 本轮各阶段的目标用户（按 uid 去重），用于计算「被代理挡住」的占比
         self._round_target_uids: set[int] = set()
         self._current_phase_objs: list[BiliSpaceUserItem | BiliDynamicItem] = []
+        # ===== 增量轮 / 全量轮的差异开关（由 main(incremental=...) 设置）=====
+        self._incremental: bool = False
+        self._max_pages: int = 0
+        self._early_stop_known: int = 0
+        # 轮次互斥：全量轮与 16:00-24:00 的增量轮共用同一个机器人单例，
+        # 状态（_current_phase_objs / nowRound / 计数器）不可并发，必须串行。
+        self._round_lock = asyncio.Lock()
         # 配置（logger / 超时 / 重试 / 插件等）统一由 GetOthersLotDynRobotConfig 控制；
         # max_sem 由 main() 中的 _set_concurrency 按阶段动态调整，故此处无需传入
         super().__init__()
@@ -103,12 +113,18 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
 
     async def handle_fetch(self, params: RobotTaskParams) -> WorkerStatus:
         if self._phase in (1, 2):
-            is_pub = self._phase == 2
             obj: BiliSpaceUserItem = params.obj  # ty:ignore[invalid-assignment]
+            # 阶段二固定按「发布抽奖用户」口径；阶段一里按 up_uid 直接入池的
+            # 抽奖发布者（is_pub_lot）同样要按这个口径解析，否则其空间永远解析不出内容
+            is_pub = self._phase == 2 or obj.is_pub_lot
             await obj.get_user_space_dynamic_id(
                 isPubLotUser=is_pub,
                 SpareTime=self.SpareTime,
                 succ_counter=self.space_succ_counter,
+                early_stop_known=self._early_stop_known,
+                max_pages=self._max_pages,
+                cold_start_hours=settings.get_others_lot.cold_start_hours,
+                enable_second_round=not self._incremental,
             )
             self.space_succ_counter.succ_count += 1
         elif self._phase == 3:
@@ -173,6 +189,9 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
                 lotNum=0,
                 uselessNum=0,
                 isRoundFinished=False,
+                newOrigNum=0,
+                dupRatio=0.0,
+                avgLagHours=0.0,
             )
 
         def _is_stale_unfinished_round(round_info: TLotmaininfo) -> bool:
@@ -233,6 +252,11 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
                             lot_round_id=self.nowRound.lotRound_id,
                             # 档位统一来自 Config，抓取器内不再硬编码
                             proxy_tier=self.proxy_tier,
+                            # 按 up_uid 直接入池的抽奖发布者：空间按发布者口径解析
+                            is_pub_lot=(
+                                x.is_lot_up
+                                and settings.get_others_lot.lot_up_source_as_pub
+                            ),
                         )
                         for x in redis_data
                     ]
@@ -241,58 +265,8 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
                 get_others_lot_log.warning(
                     "从Redis获取抽奖用户列表失败，使用内置默认用户列表"
                 )
-                default_list = [
-                    319857159,
-                    14017844,
-                    1234306704,
-                    31497476,
-                    2147319744,
-                    410550169,
-                    646686238,
-                    71583520,
-                    279262754,
-                    275744172,
-                    332793152,
-                    1397970246,
-                    3493092200024392,
-                    386051299,
-                    381282283,
-                    20958956,
-                    1869690859,
-                    1183157743,
-                    4586734,
-                    1741486871,
-                    266223923,
-                    646327721,
-                    1803790683,
-                    8544035,
-                    1123570168,
-                    3494361237031878,
-                    223712517,
-                    480906586,
-                    1040677577,
-                    471565816,
-                    343104186,
-                    2204166,
-                    290089137,
-                    1855888816,
-                    691536906,
-                    6477408,
-                    1586295950,
-                    1369967146,
-                    40809204,
-                    1992326018,
-                    649407876,
-                    256316789,
-                    143412922,
-                    1278208248,
-                    499023056,
-                    565064296,
-                    693445761,
-                    7538278,
-                    3546876406139528,
-                    482187762,
-                ]
+                # 默认名单只有一个来源（CONFIG.get_others_lot.default_user_uids），
+                # 不再在机器人里复制一份
                 self.bili_space_user_items_set.update(
                     [
                         BiliSpaceUserItem(
@@ -300,7 +274,7 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
                             lot_round_id=self.nowRound.lotRound_id,
                             proxy_tier=self.proxy_tier,
                         )
-                        for x in default_list
+                        for x in settings.get_others_lot.default_user_uids
                     ]
                 )
 
@@ -308,7 +282,34 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
         await init_bili_space_user()
         get_others_lot_log.info("机器人初始化完成")
 
-    async def main(self):
+    async def main(self, incremental: bool = False):
+        """轮次入口。
+
+        :param incremental: True = 增量轮（16:00-24:00 每 2h）：只跑阶段一最新页，
+            且只判定最近 ``incremental_pub_hours`` 小时发布的动态，用来把
+            「当天发布 → 当天收录」的滞后从 95.8 小时压下来；
+            False = 全量轮（默认，每日一次）：阶段一 + 阶段二 + 阶段三。
+        """
+        async with self._round_lock:
+            await self._run_round(incremental=incremental)
+
+    async def _run_round(self, incremental: bool) -> None:
+        self._incremental = incremental
+        if incremental:
+            self._max_pages = max(0, int(settings.get_others_lot.incremental_max_pages))
+            self._early_stop_known = max(
+                0, int(settings.get_others_lot.incremental_early_stop_known)
+            )
+            self.SpareTime = min(
+                settings.get_others_lot.spare_time,
+                max(3600, int(settings.get_others_lot.incremental_pub_hours) * 3600),
+            )
+        else:
+            self._max_pages = 0
+            self._early_stop_known = max(
+                0, int(settings.get_others_lot.early_stop_known)
+            )
+            self.SpareTime = settings.get_others_lot.spare_time
         # 全局单例跨轮次复用：清空上一轮残留，否则旧 BiliSpaceUserItem 的
         # dynamic_infos / pub_lot_users 会混进本轮待判定集合与等待集合。
         self._run_dyn_ids = set()
@@ -322,6 +323,12 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
         self._proxy_blocked_uids = set()
         self._round_target_uids = set()
         await self.__init()
+        get_others_lot_log.info(
+            f"开始{'增量' if incremental else '全量'}轮{self.nowRound.lotRound_id}：源池"
+            f"{len(self.bili_space_user_items_set)}个用户，"
+            f"回溯窗口{self.SpareTime // 3600}h，翻页上限{self._max_pages or '不限'}，"
+            f"提前停止阈值{self._early_stop_known or '关闭'}"
+        )
         # ---- 第一阶段：获取抽奖号的空间动态 ----
         self._phase = 1
         self._current_phase_objs: list[BiliSpaceUserItem] = list(
@@ -358,31 +365,58 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
         for x in self.bili_space_user_items_set:
             pub_lot_uid_set.update(x.pub_lot_users)
         get_others_lot_log.info(
-            f"第一阶段完成，开始获取{len(pub_lot_uid_set)}个发起抽奖用户的空间动态"
+            f"第一阶段完成，{len(pub_lot_uid_set)}个发起抽奖用户待获取空间动态"
         )
 
-        # ---- 第二阶段：获取发起抽奖用户的空间动态 ----
-        self._phase = 2
-        self._current_phase_objs = list(pub_lot_uid_set)
-        self._round_target_uids.update(int(x.uid) for x in self._current_phase_objs)
-        self.space_succ_counter = ProgressCounter()
-        self.space_succ_counter.total_num = len(self._current_phase_objs)
-        self.space_succ_counter.is_running = True
-        self._set_concurrency(settings.concurrency.space_dyn)
-        await self.run(init_params=None)
-        self.space_succ_counter.is_running = False
+        if incremental:
+            # 增量轮不跑阶段二：源池账号最新页里的原动态才是「当天发布」的来源，
+            # 发布者空间的二次展开交给全量轮（否则 2h 一轮跑不完）。
+            get_others_lot_log.info(
+                "增量轮：跳过阶段二（发起抽奖用户空间），只判定阶段一最新页的原动态"
+            )
+        else:
+            # ---- 第二阶段：获取发起抽奖用户的空间动态 ----
+            self._phase = 2
+            self._current_phase_objs = list(pub_lot_uid_set)
+            self._round_target_uids.update(
+                int(x.uid) for x in self._current_phase_objs
+            )
+            self.space_succ_counter = ProgressCounter()
+            self.space_succ_counter.total_num = len(self._current_phase_objs)
+            self.space_succ_counter.is_running = True
+            self._set_concurrency(settings.concurrency.space_dyn)
+            await self.run(init_params=None)
+            self.space_succ_counter.is_running = False
+            get_others_lot_log.info(
+                f"第二阶段完成，共获取了{len(pub_lot_uid_set)}个发起抽奖用户的空间动态"
+            )
 
         total_lot_uid_set: Set[BiliSpaceUserItem] = set()
         total_lot_uid_set.update(self.bili_space_user_items_set)
         total_lot_uid_set.update(pub_lot_uid_set)
-        get_others_lot_log.info(
-            f"第二阶段完成，共获取了{len(pub_lot_uid_set)}个发起抽奖用户的空间动态"
-        )
         self.goto_check_dynamic_item_set = set()
         for x in total_lot_uid_set:
             self.goto_check_dynamic_item_set.update(x.dynamic_infos)
             for y in x.pub_lot_users:
                 self.goto_check_dynamic_item_set.update(y.dynamic_infos)
+
+        if incremental:
+            # 只判定最近 N 小时发布的动态：老动态已在库里，判定它们只会把
+            # 轮次时长和代理额度耗在重复数据上
+            before = len(self.goto_check_dynamic_item_set)
+            pub_after_ts = int(time.time()) - max(
+                1, int(settings.get_others_lot.incremental_pub_hours)
+            ) * 3600
+            self.goto_check_dynamic_item_set = {
+                dyn
+                for dyn in self.goto_check_dynamic_item_set
+                if dyn.pub_ts >= pub_after_ts
+            }
+            get_others_lot_log.info(
+                f"增量轮：待判定动态{before}条，按 pubTime>="
+                f"{datetime.fromtimestamp(pub_after_ts):%Y-%m-%d %H:%M} 过滤后"
+                f"{len(self.goto_check_dynamic_item_set)}条"
+            )
 
         get_others_lot_log.info(
             f"共{len(self.goto_check_dynamic_item_set)}条动态待判断是否为抽奖"
@@ -397,6 +431,7 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
         await self.run(init_params=None)
         self.dyn_succ_counter.is_running = False
         proxy_blocked = False
+        novelty = RoundNoveltyStat(lot_round_id=self.nowRound.lotRound_id)
         try:
             await self._after_scrapy()
         finally:
@@ -406,6 +441,8 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
             # 否则下一轮（甚至跨进程）会一直复用这个未完成轮次。
             proxy_blocked = self._is_proxy_blocked_round()
             self.nowRound.isRoundFinished = 0 if proxy_blocked else 1
+            novelty = await self._fill_round_novelty_stat()
+            self._log_round_diff_stat(novelty)
             await SqlHelper.addLotMainInfo(self.nowRound)
         if proxy_blocked:
             # T3：代理故障轮不得触发用户池剔除（低产出是环境问题，不是用户质量问题），
@@ -416,14 +453,94 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
                 f"跳过用户池剔除 / 补充，下一轮复用该轮次继续抓"
             )
             return
-        # 用户池管理（剔除低产出用户 + 从评论区补充参与者）与总结推送。
+        if incremental:
+            # 增量轮只看了每个源账号的最新页：new_orig 天然偏低，用它剔除 / 换血
+            # 等于按「部分采样」误杀，因此只有全量轮做用户池管理。
+            get_others_lot_log.info(
+                "增量轮：跳过用户池剔除 / 探索补充（增量轮样本不完整，避免误杀）"
+            )
+            return
+        # 用户池管理（剔除低产出用户 + 探索换血）与总结推送。
         # 必须放在调度入口里执行：此前只在 HTTP 触发的 get_new_dyn() 中调用，
         # 定时任务走本方法时用户列表从不更新，池子长期停留在默认名单。
         pool_summary = await lot_user_pool_service.manage_user_list(
             low_active_uids=self._low_active_uids,
             exclude_from_cull=self._proxy_blocked_uids,
+            round_new_orig=novelty.new_orig,
+            round_dup_ratio=novelty.dup_ratio,
         )
         await lot_user_pool_service.push_round_summary(pool_summary)
+
+    async def _fill_round_novelty_stat(self) -> RoundNoveltyStat:
+        """把本轮的新鲜度指标写入 ``t_lotmaininfo``（newOrigNum / dupRatio / avgLagHours）。
+
+        失败只记 warning：指标写不进去不能让轮次收尾失败（轮次状态本身更重要）。
+        """
+        try:
+            # 收尾路径上的统计必须有时限：DB 抖动 / 重试不能把「关闭轮次」卡住，
+            # 否则下一轮会一直复用这个未完成轮次（历史事故的成因之一）。
+            novelty = await asyncio.wait_for(
+                SqlHelper.getRoundNoveltyStats(self.nowRound.lotRound_id),
+                timeout=self._NOVELTY_STAT_TIMEOUT,
+            )
+        except Exception as e:
+            get_others_lot_log.warning(
+                f"轮次{self.nowRound.lotRound_id}新鲜度统计失败，指标留空：{e!r}"
+            )
+            return RoundNoveltyStat(lot_round_id=self.nowRound.lotRound_id)
+        self.nowRound.newOrigNum = novelty.new_orig
+        self.nowRound.dupRatio = round(novelty.dup_ratio, 4)
+        self.nowRound.avgLagHours = novelty.avg_lag_hours
+        return novelty
+
+    def _pub_time_buckets(self) -> dict[str, int]:
+        """待判定动态的 pubTime 分布（对数档），用于判断源池还剩多少新鲜度。"""
+        now_ts = int(time.time())
+        buckets = {
+            "<=6h": 0,
+            "6-24h": 0,
+            "1-3d": 0,
+            "3-7d": 0,
+            ">7d": 0,
+        }
+        for dyn in self.goto_check_dynamic_item_set:
+            age = max(0, now_ts - int(dyn.pub_ts or 0))
+            if age <= 6 * 3600:
+                buckets["<=6h"] += 1
+            elif age <= 24 * 3600:
+                buckets["6-24h"] += 1
+            elif age <= 3 * 86400:
+                buckets["1-3d"] += 1
+            elif age <= 7 * 86400:
+                buckets["3-7d"] += 1
+            else:
+                buckets[">7d"] += 1
+        return buckets
+
+    def _log_round_diff_stat(self, novelty: RoundNoveltyStat) -> None:
+        """打印轮次差异指标，便于和基线（1143/196/133/0）逐项对比。"""
+        source_count = len(self.bili_space_user_items_set)
+        repost_count = sum(x.fetched_dyn_count for x in self.bili_space_user_items_set)
+        new_up_count = len(
+            {int(y.uid) for x in self.bili_space_user_items_set for y in x.pub_lot_users}
+        )
+        buckets = self._pub_time_buckets()
+        bucket_text = " ".join(f"{name}={count}" for name, count in buckets.items())
+        get_others_lot_log.info(
+            f"[轮次{self.nowRound.lotRound_id}指标] "
+            f"源数={source_count} "
+            f"转发数={repost_count} "
+            f"去重orig={novelty.total_orig} "
+            f"新orig={novelty.new_orig} "
+            f"dup_ratio={novelty.dup_ratio:.1%} "
+            f"覆盖UP={novelty.distinct_up} "
+            f"新增UP={new_up_count} "
+            f"avg_lag={novelty.avg_lag_hours:.1f}h "
+            f"待判定={len(self.goto_check_dynamic_item_set)} "
+            f"(有效抽奖={int(self.nowRound.lotNum or 0)}, "
+            f"无效={int(self.nowRound.uselessNum or 0)}) "
+            f"pubTime分布[{bucket_text}]"
+        )
 
     def _is_proxy_blocked_round(self) -> bool:
         """本轮是否因「代理池整体不可用」而未真正跑完。

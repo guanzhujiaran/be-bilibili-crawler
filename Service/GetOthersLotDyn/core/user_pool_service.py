@@ -1,10 +1,12 @@
 """第三方抽奖（GetOthersLotDyn）的用户池管理服务。
 
 职责：
-- 剔除：按「用户自己空间里转发的原动态命中抽奖数」淘汰低产出用户；
-- 裁剪：把超过 ``max_user_list_size`` 的列表按窗口内命中抽奖数降序裁剪到容量上限；
-- 补充：优先从近期高互动抽奖动态的转发列表挖掘参与者（转发用户才是真实参与者），
-  转发列表不可用时回退评论区，补到（不超过）容量上限；
+- 剔除：按「本轮新增原动态数（new_orig）/ 重复率（dup_ratio）」淘汰低产出用户，
+  不再看「转发的原动态命中抽奖数」——那个口径下同一批人互相转发也能一直达标；
+- 裁剪：把超过 ``max_user_list_size`` 的列表按 ``new_orig`` 降序 + 「与已选账号的
+  up_uid 覆盖集合 Jaccard」多样性惩罚裁剪到容量上限；
+- 补充：每轮固定探索配额（``exploration_ratio``）换血，候选来源优先级为
+  「有效抽奖动态的 up_uid」→ 转发列表 → 评论区；
 - 推送：把本轮采集与用户池变动情况推送到 PushMe。
 
 容量上限是硬约束：``total == 0`` 豁免剔除只决定「谁被剔除」，不能让列表超过上限。
@@ -86,6 +88,10 @@ class UserPoolSupplementSummary:
     round_useless: int = 0
     # 补充后仍超容量时的防御性截断 uid（正常应为空）
     trimmed: list[int] = field(default_factory=list)
+    # 本轮固定探索配额（容量 × exploration_ratio）
+    exploration_count: int = 0
+    # 为探索配额腾位置时淘汰的尾部 uid（按新鲜度产出排序）
+    evicted_for_exploration: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -104,6 +110,12 @@ class LotUserPoolSummary:
     low_active_uids: list[int] = field(default_factory=list)
     # 剔除阶段裁剪 + 补充阶段防御性截断的合计
     trimmed: list[int] = field(default_factory=list)
+    # 本轮固定探索配额与为它腾位置被淘汰的尾部用户
+    exploration_count: int = 0
+    evicted_for_exploration: list[int] = field(default_factory=list)
+    # 轮次新鲜度指标（供推送展示；机器人会把它同步写入 t_lotmaininfo）
+    round_new_orig: int = 0
+    round_dup_ratio: float = 0.0
 
 
 class LotUserPoolService:
@@ -113,13 +125,17 @@ class LotUserPoolService:
         self,
         low_active_uids: list[int] | None = None,
         exclude_from_cull: set[int] | None = None,
+        round_new_orig: int = 0,
+        round_dup_ratio: float = 0.0,
     ) -> LotUserPoolSummary:
-        """管理用户列表：剔除 -> 超容量裁剪 -> 补充，聚合各阶段摘要用于推送。
+        """管理用户列表：剔除 -> 超容量裁剪 -> 探索补充，聚合各阶段摘要用于推送。
 
         :param low_active_uids: 本轮抓到 0 条动态的用户（由 robot 阶段一统计），
-            仅用于轮次总结展示；是否剔除仍由 ``cull_users`` 的窗口统计决定。
+            仅用于轮次总结展示；是否剔除仍由 ``cull_users`` 的轮次统计决定。
         :param exclude_from_cull: 本轮**因代理池不可用**而 0 产出的用户，
             剔除阶段必须豁免：低产出是环境问题，不是用户质量问题。
+        :param round_new_orig: 本轮新增原动态数（仅展示，机器人已写入轮次表）。
+        :param round_dup_ratio: 本轮重复率（仅展示）。
         """
         cull = await self.cull_users(exclude_uids=exclude_from_cull)
         supp = await self.supplement_users(exclude_uids=exclude_from_cull)
@@ -138,6 +154,10 @@ class LotUserPoolService:
             round_lot=supp.round_lot,
             round_useless=supp.round_useless,
             low_active_uids=low_active_uids or [],
+            exploration_count=supp.exploration_count,
+            evicted_for_exploration=supp.evicted_for_exploration,
+            round_new_orig=round_new_orig,
+            round_dup_ratio=round_dup_ratio,
         )
 
     async def cull_users(
@@ -145,15 +165,18 @@ class LotUserPoolService:
     ) -> UserPoolCullSummary:
         """剔除阶段：剔除低产出用户，并把列表裁剪到容量上限。
 
-        - 剔除口径一：按最近 N 天内「转发的原动态命中抽奖数」淘汰；窗口内抓到过动态
-          但命中不足的用户视为低产出；
-        - 剔除口径二：窗口内一条都抓不到（``total == 0``）的用户按
-          ``zero_output_rounds`` 连续计数淘汰。首轮 ``total == 0`` 仍豁免（新补用户 /
-          本轮抓取失败），连续 ``zero_output_cull_rounds`` 轮才剔除，避免误杀；
-        - 豁免：``exclude_uids`` 里的用户（本轮因代理池不可用而未取到数）两个口径都
-          不参与剔除；
-        - 超容量裁剪：豁免剔除不能突破容量上限，写回 Redis 前把列表裁剪到
-          ``max_user_list_size``，位置在剔除之后、补充之前。
+        剔除口径（2.72.0 起改为「新鲜度产出」，不再看转发命中量）：
+
+        - 口径一：本轮 ``new_orig == 0`` 连续 ``zero_new_orig_cull_rounds`` 轮 →
+          下线。新增原动态才是源池的价值，一直只翻到库里已有的动态说明它属于
+          「同一批人互相转发」的封闭子图；
+        - 口径二：本轮 ``dup_ratio > high_dup_ratio_threshold`` 连续
+          ``high_dup_cull_rounds`` 轮 → 下线（重复率长期贴着 1 等于没有产出）；
+        - 口径三：本轮完全抓不到可统计动态（``total_orig == 0`` 且自己没有新增
+          抽奖）的用户，沿用 ``zero_output_rounds`` 连续计数淘汰，首轮豁免；
+        - 豁免：``exclude_uids``（本轮因代理池不可用未取到数）不参与任何口径；
+        - 超容量裁剪：豁免剔除不能突破容量上限，写回 Redis 前按
+          ``new_orig`` 降序 + UP 覆盖集合 Jaccard 惩罚裁剪到 ``max_user_list_size``。
         """
         uid_list = await get_other_lot_redis_manager.get_target_uid_list()
         excluded = exclude_uids or set()
@@ -171,39 +194,82 @@ class LotUserPoolService:
             return summary
 
         uids = [item.uid for item in uid_list]
-        stats = await SqlHelper.getUserLotHitStats(
-            uids, days=settings.get_others_lot.remove_check_days
-        )
+        latest_round: TLotmaininfo | None = await SqlHelper.getLatestFinishedRound()
+        stats: list[LotUserFetchStat] = []
+        authored_map: dict[int, int] = {}
+        if latest_round is not None:
+            stats = await SqlHelper.getUserOrigNoveltyStatsByRound(
+                uids, latest_round.lotRound_id
+            )
+            # 发布者口径：按 up_uid 直接入池的 UP 空间里没有转发，
+            # orig 统计恒为 0，要单独统计「自己发布且本轮首次入库的抽奖」。
+            authored_map = await SqlHelper.getUserAuthoredNewLotStatsByRound(
+                uids, latest_round.lotRound_id
+            )
+        else:
+            get_others_lot_log.warning(
+                "[剔除阶段] 没有已结束的轮次，跳过新鲜度剔除（仅按连续无产出口径）"
+            )
         stat_map = {stat.uid: stat for stat in stats}
-        threshold = settings.get_others_lot.min_valid_lot_threshold
+
+        zero_new_orig_cull_rounds = max(
+            1, settings.get_others_lot.zero_new_orig_cull_rounds
+        )
+        high_dup_cull_rounds = max(1, settings.get_others_lot.high_dup_cull_rounds)
+        high_dup_threshold = float(settings.get_others_lot.high_dup_ratio_threshold)
         zero_output_cull_rounds = max(
             1, settings.get_others_lot.zero_output_cull_rounds
         )
+
         removed_items: list[TargetUserItem] = []
-        low_lot_removed: list[int] = []
+        no_new_orig_removed: list[int] = []
+        high_dup_removed: list[int] = []
         zero_output_removed: list[int] = []
         for item in uid_list:
             if item.uid in excluded:
                 continue
             stat = stat_map.get(item.uid)
-            if stat is not None and stat.total > 0:
-                # 口径一：抓到了动态，但命中抽奖数不足
-                if stat.lot <= threshold:
+            total_orig = stat.total_orig if stat is not None else 0
+            authored_new = authored_map.get(item.uid, 0)
+            new_orig = (stat.new_orig if stat is not None else 0) + authored_new
+            # 分母兜底：发布者没有 orig 记录，但自己产出了新抽奖，不能算重复
+            total = max(total_orig, new_orig)
+            item.new_orig_count = new_orig
+            item.dup_ratio = (
+                0.0 if total <= 0 else max(0.0, 1.0 - new_orig / total)
+            )
+            if total <= 0:
+                # 本轮完全没抓到可统计的动态：沿用连续无产出计数
+                if item.zero_output_rounds >= zero_output_cull_rounds:
                     removed_items.append(item)
-                    low_lot_removed.append(item.uid)
-            elif item.zero_output_rounds >= zero_output_cull_rounds:
-                # 口径二：连续多轮 total == 0（stat 缺失等价于 total == 0）
+                    zero_output_removed.append(item.uid)
+                continue
+            item.zero_new_orig_rounds = (
+                item.zero_new_orig_rounds + 1 if new_orig <= 0 else 0
+            )
+            item.high_dup_rounds = (
+                item.high_dup_rounds + 1 if item.dup_ratio > high_dup_threshold else 0
+            )
+            if item.zero_new_orig_rounds >= zero_new_orig_cull_rounds:
                 removed_items.append(item)
-                zero_output_removed.append(item.uid)
+                no_new_orig_removed.append(item.uid)
+            elif item.high_dup_rounds >= high_dup_cull_rounds:
+                removed_items.append(item)
+                high_dup_removed.append(item.uid)
 
         if excluded:
             get_others_lot_log.info(
                 f"[剔除阶段] 豁免{len(excluded)}个本轮因代理池不可用未取到数的用户"
             )
-        if low_lot_removed:
+        if no_new_orig_removed:
             get_others_lot_log.info(
-                f"[剔除阶段] 按{settings.get_others_lot.remove_check_days}天内"
-                f"命中抽奖数<={threshold}剔除: {low_lot_removed}"
+                f"[剔除阶段] 连续{zero_new_orig_cull_rounds}轮无新增原动态"
+                f"(new_orig=0)剔除: {no_new_orig_removed}"
+            )
+        if high_dup_removed:
+            get_others_lot_log.info(
+                f"[剔除阶段] 连续{high_dup_cull_rounds}轮重复率>{high_dup_threshold:.0%}"
+                f"剔除: {high_dup_removed}"
             )
         if zero_output_removed:
             get_others_lot_log.info(
@@ -216,22 +282,32 @@ class LotUserPoolService:
             uid_list = [item for item in uid_list if item.uid not in removed_uids]
 
         max_size = settings.get_others_lot.max_user_list_size
-        uid_list, summary.trimmed = self._trim_to_capacity(uid_list, stats, max_size)
+        coverage = await SqlHelper.getUserUpCoverage(
+            [item.uid for item in uid_list],
+            days=settings.get_others_lot.up_coverage_days,
+        )
+        # 裁剪用「已合并发布者产出」的口径，否则按 up_uid 入池的 UP 会被当成 0 产出裁掉
+        rank_stats = [
+            LotUserFetchStat(uid=item.uid, new_orig=item.new_orig_count)
+            for item in uid_list
+        ]
+        uid_list, summary.trimmed = self._trim_to_capacity(
+            uid_list,
+            rank_stats,
+            max_size,
+            coverage=coverage,
+            diversity_penalty=float(settings.get_others_lot.diversity_penalty),
+        )
         if summary.trimmed:
             get_others_lot_log.info(
-                f"[剔除阶段] 超过容量上限{max_size}，按窗口内命中抽奖数降序"
-                f"超容量裁剪: {len(summary.trimmed)}个 {summary.trimmed}"
+                f"[剔除阶段] 超过容量上限{max_size}，按新增原动态数降序 + "
+                f"UP 覆盖多样性惩罚裁剪: {len(summary.trimmed)}个 {summary.trimmed}"
             )
 
         await get_other_lot_redis_manager.set_target_uid_list(uid_list)
         summary.after_count = len(uid_list)
         # 活跃数按最终保留下来的列表统计，避免裁剪掉的用户仍被计入
-        summary.active_in_window = sum(
-            1
-            for item in uid_list
-            if (stat := stat_map.get(item.uid)) is not None
-            and stat.lot > threshold
-        )
+        summary.active_in_window = sum(1 for item in uid_list if item.new_orig_count > 0)
         get_others_lot_log.info(
             f"[剔除阶段] 完成: {summary.before_count} -> {summary.after_count}个用户 "
             f"(活跃: {summary.active_in_window}, 裁剪: {len(summary.trimmed)})"
@@ -239,37 +315,74 @@ class LotUserPoolService:
         return summary
 
     @staticmethod
+    def _jaccard(left: set[int], right: set[int]) -> float:
+        """两个 UP 覆盖集合的 Jaccard 相似度（都为空视为不相似）。"""
+        if not left or not right:
+            return 0.0
+        union = left | right
+        if not union:
+            return 0.0
+        return len(left & right) / len(union)
+
+    @classmethod
     def _trim_to_capacity(
+        cls,
         uid_list: list[TargetUserItem],
         stats: list[LotUserFetchStat],
         max_size: int,
+        coverage: dict[int, set[int]] | None = None,
+        diversity_penalty: float = 0.0,
     ) -> tuple[list[TargetUserItem], list[int]]:
         """把列表裁剪到容量上限，返回 ``(保留列表, 被裁掉的 uid 列表)``。
 
-        排序规则（明确且稳定，保证幂等）：
-        1. 主键：窗口内命中抽奖数 ``stat.lot`` 降序；统计缺失（含 ``total == 0`` 的
-           新补充 / 抓取失败用户）视为 ``lot = 0``，排在后面；
-        2. 同分：按 Redis 原列表顺序保留（``sorted`` 是稳定排序，先入池者优先），
-           保留结果也按原列表顺序输出，不改动既有顺序；
-        3. ``trimmed`` 按原列表顺序输出，便于日志 / 推送对照。
+        排序规则（贪心 + 稳定性，保证幂等）：
 
-        幂等：``len(uid_list) <= max_size`` 时原样返回且 ``trimmed`` 为空，
-        因此连续跑两轮时第二轮不会再触发裁剪。
+        1. 分值 = ``new_orig`` × (1 - ``diversity_penalty`` × 已选集合的最大 Jaccard)；
+           源池封闭的根因是「N 个账号翻同一批 UP」，所以两个账号覆盖越像，
+           后选的那个分值越低（``new_orig`` 全为 0 时退化为「先入池者优先」）；
+        2. 同分按 Redis 原列表顺序取（``new_orig`` 相同的账号保留先入池者）；
+        3. 保留结果 / ``trimmed`` 都按原列表顺序输出，便于日志 / 推送对照。
+
+        幂等：``len(uid_list) <= max_size`` 时原样返回且 ``trimmed`` 为空。
         """
         if len(uid_list) <= max_size:
             return uid_list, []
-        lot_map = {stat.uid: stat.lot for stat in stats}
-        ranked = sorted(
-            enumerate(uid_list), key=lambda pair: -lot_map.get(pair[1].uid, 0)
-        )
-        keep_indexes = {index for index, _ in ranked[:max_size]}
-        kept = [
-            item for index, item in enumerate(uid_list) if index in keep_indexes
-        ]
+        new_orig_map = {stat.uid: stat.new_orig for stat in stats}
+        coverage = coverage or {}
+        penalty_weight = max(0.0, diversity_penalty)
+
+        remaining = list(range(len(uid_list)))
+        selected_covs: list[set[int]] = []
+        keep_indexes: list[int] = []
+        while remaining and len(keep_indexes) < max_size:
+            best_key: tuple[float, int] | None = None
+            best_index = remaining[0]
+            for index in remaining:
+                item = uid_list[index]
+                base = float(new_orig_map.get(item.uid, 0))
+                score = base
+                if base > 0 and penalty_weight > 0:
+                    cand_cov = coverage.get(item.uid) or set()
+                    if cand_cov and selected_covs:
+                        max_similarity = max(
+                            cls._jaccard(cand_cov, cov) for cov in selected_covs
+                        )
+                        score = base * max(0.0, 1.0 - penalty_weight * max_similarity)
+                # 分值大优先；同分取原列表更靠前的位置（-index 更大）
+                key = (score, -index)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_index = index
+            keep_indexes.append(best_index)
+            remaining.remove(best_index)
+            cov = coverage.get(uid_list[best_index].uid)
+            if cov:
+                selected_covs.append(cov)
+
+        keep_set = set(keep_indexes)
+        kept = [item for index, item in enumerate(uid_list) if index in keep_set]
         trimmed = [
-            item.uid
-            for index, item in enumerate(uid_list)
-            if index not in keep_indexes
+            item.uid for index, item in enumerate(uid_list) if index not in keep_set
         ]
         return kept, trimmed
 
@@ -302,17 +415,53 @@ class LotUserPoolService:
             summary.round_useless = latest_round.uselessNum or 0
 
         max_size = settings.get_others_lot.max_user_list_size
-        need_count = max_size - len(uid_list)
-        if need_count > 0:
-            pick_count = min(
-                need_count, settings.get_others_lot.supplement_max_per_round
-            )
+        # 每轮固定探索配额：不再等「池子有缺口」才补。
+        # 池子满容量时也要换血 —— 历史问题就是容量已满、只剩自然淘汰，
+        # 120 人的池子 6 天只换了 8 个人。
+        exploration_count = min(
+            max(
+                int(settings.get_others_lot.min_exploration_users),
+                round(max_size * float(settings.get_others_lot.exploration_ratio)),
+            ),
+            max(1, settings.get_others_lot.supplement_max_per_round),
+        )
+        summary.exploration_count = exploration_count
+        if exploration_count > 0:
             existing = {item.uid for item in uid_list}
             new_users = await self._collect_supplement_users(
-                pick_count=pick_count, exclude_uids=existing
+                pick_count=exploration_count, exclude_uids=existing
             )
-            # 容量硬约束：即使来源返回多于缺口，也只补到上限
-            for user in new_users[:need_count]:
+            # 先拿到候选再腾位置：没有候选就不要白淘汰一批用户
+            # （来源全挂时把池子砍空，比「本轮没换血」糟糕得多）。
+            # 没有候选时超容量交给下面的防御性截断，不记成「探索淘汰」。
+            need_room = len(uid_list) + len(new_users) - max_size
+            if new_users and need_room > 0:
+                stats = await self._load_novelty_stats(
+                    [item.uid for item in uid_list]
+                )
+                coverage = await SqlHelper.getUserUpCoverage(
+                    [item.uid for item in uid_list],
+                    days=settings.get_others_lot.up_coverage_days,
+                )
+                target_size = max(0, max_size - len(new_users))
+                uid_list, evicted = self._trim_to_capacity(
+                    uid_list,
+                    stats,
+                    target_size,
+                    coverage=coverage,
+                    diversity_penalty=float(
+                        settings.get_others_lot.diversity_penalty
+                    ),
+                )
+                summary.evicted_for_exploration = evicted
+                if evicted:
+                    get_others_lot_log.info(
+                        f"[补充阶段] 为{len(new_users)}个探索用户腾位置，"
+                        f"按新增原动态数淘汰尾部: {len(evicted)}个 {evicted}"
+                    )
+            # 容量硬约束：即使来源返回多于配额，也只补到上限
+            room = max(0, max_size - len(uid_list))
+            for user in new_users[:room]:
                 uid_list.append(user)
                 summary.added.append(user.uid)
 
@@ -422,20 +571,55 @@ class LotUserPoolService:
                 f"[补充阶段] {len(no_uname_uids)}个用户未能获取到用户名: {no_uname_uids}"
             )
 
+    async def _load_novelty_stats(
+        self, uid_list: list[int]
+    ) -> list[LotUserFetchStat]:
+        """读取上一轮每个用户的「去重原动态 / 新增原动态」统计。
+
+        裁剪与探索换血共用同一口径：``new_orig`` 降序决定尾部淘汰顺序。
+        """
+        latest_round: TLotmaininfo | None = await SqlHelper.getLatestFinishedRound()
+        if latest_round is None or not uid_list:
+            return []
+        stats = await SqlHelper.getUserOrigNoveltyStatsByRound(
+            uid_list, latest_round.lotRound_id
+        )
+        authored_map = await SqlHelper.getUserAuthoredNewLotStatsByRound(
+            uid_list, latest_round.lotRound_id
+        )
+        if not authored_map:
+            return stats
+        stat_map = {stat.uid: stat for stat in stats}
+        merged: list[LotUserFetchStat] = []
+        for uid in uid_list:
+            stat = stat_map.get(uid) or LotUserFetchStat(uid=uid)
+            authored = authored_map.get(uid, 0)
+            merged.append(
+                LotUserFetchStat(
+                    uid=uid,
+                    total=stat.total,
+                    lot=stat.lot,
+                    total_orig=max(stat.total_orig, stat.new_orig + authored),
+                    new_orig=stat.new_orig + authored,
+                )
+            )
+        return merged
+
     async def _collect_supplement_users(
         self, pick_count: int, exclude_uids: set[int] | None = None
     ) -> list[TargetUserItem]:
-        """按「转发列表优先 + 评论区兜底」收集新用户，合并去重后截断到 ``pick_count``。
+        """按「抽奖发布者 UP → 转发列表 → 评论区」的优先级收集新用户。
 
-        转发列表来源失败 / 无结果时不会抛错，直接由评论区把剩余名额补齐，
-        因此轮次不会被转发列表接口拖住。
+        第一优先是「有效抽奖动态的 up_uid」：直接按 up_uid 建用户（不经过转发 /
+        评论），这是打破「只抓转发者」闭环的关键来源；转发列表 / 评论区只做补充。
+        任一来源失败都不会抛错，直接由下一个来源把剩余名额补齐。
         """
         seen: set[int] = set(exclude_uids or ())
         result: list[TargetUserItem] = []
-        sources = [self._get_users_from_latest_lot_dyn_comment]
+        sources = [self._get_users_from_lot_up, self._get_users_from_latest_lot_dyn_comment]
         if settings.get_others_lot.repost_user_fetch:
-            # 转发用户才是真实参与者：优先转发列表，评论区只做兜底
-            sources.insert(0, self._get_users_from_latest_lot_dyn_repost)
+            # 转发用户才是真实参与者：转发列表排在评论区之前
+            sources.insert(1, self._get_users_from_latest_lot_dyn_repost)
 
         for source in sources:
             remaining = pick_count - len(result)
@@ -450,6 +634,44 @@ class LotUserPoolService:
                 if len(result) >= pick_count:
                     break
         return result[:pick_count]
+
+    async def _get_users_from_lot_up(
+        self, pick_count: int = 5, exclude_uids: set[int] | None = None
+    ) -> list[TargetUserItem]:
+        """第一优先候选来源：近期有效抽奖动态的发布者（up_uid）。
+
+        直接按 up_uid 建 ``TargetUserItem(is_lot_up=True)``，不经过转发 / 评论：
+        源池封闭的根因是「一处抽奖被 60 个源账号共同转发」，继续从转发列表挖人
+        只会挖到同一批账号翻同一批 UP。把 UP 本身加入源池才能引入新的 up_uid。
+        """
+        if not settings.get_others_lot.lot_up_source_enabled:
+            return []
+        seen = set(exclude_uids or ())
+        # 多取一批：返回值里很多 UP 已经在池子里，按 pick_count 取会补不满
+        limit = max(
+            int(pick_count) * 3,
+            int(settings.get_others_lot.lot_up_source_count),
+        )
+        rows = await SqlHelper.getRecentLotUpUids(
+            days=int(settings.get_others_lot.lot_up_source_days), limit=limit
+        )
+        result: list[TargetUserItem] = []
+        for uid, uname in rows:
+            if uid in seen:
+                continue
+            # 发布者可能还没抓过用户名：这里放宽 uname 校验，由 _enrich_user_info 回填
+            if not self._is_valid_user(uid, uname or " "):
+                continue
+            seen.add(uid)
+            result.append(TargetUserItem(uid=uid, uname=uname, is_lot_up=True))
+            if len(result) >= pick_count:
+                break
+        if result:
+            get_others_lot_log.info(
+                f"[补充阶段] 从近期有效抽奖动态的发布者中收集到{len(result)}个UP: "
+                f"{[f'{u.uid}({u.uname})' for u in result]}"
+            )
+        return result
 
     async def _get_users_from_latest_lot_dyn_repost(
         self, pick_count: int = 5, exclude_uids: set[int] | None = None
@@ -512,22 +734,35 @@ class LotUserPoolService:
 
         seen: set[int] = set(exclude_uids or ())
         result: list[TargetUserItem] = []
+        page_limit = max(1, int(settings.get_others_lot.repost_page_limit))
         for dyn in hot_dyns:
             if len(result) >= pick_count:
                 break
-            resp_dict = await self._request_repost_list_with_retry(
-                int(dyn.dynId), headers, request_conf
-            )
             dyn_added = 0
-            for item in resp_dict.get("list") or []:
-                user = self._extract_repost_user(item)
-                if user is None or user.uid in seen:
-                    continue
-                seen.add(user.uid)
-                result.append(user)
-                dyn_added += 1
+            # 分页：RepostList 首页只有 20 条转发者，只取首页会把同一批热门动态的
+            # 参与者挖干净（源池里反复出现同一批账号）。offset 用上一页回包中的值。
+            offset = ""
+            for page in range(1, page_limit + 1):
+                resp_dict = await self._request_repost_list_with_retry(
+                    int(dyn.dynId), headers, request_conf, offset=offset
+                )
+                if not resp_dict:
+                    break
+                for item in resp_dict.get("list") or []:
+                    user = self._extract_repost_user(item)
+                    if user is None or user.uid in seen:
+                        continue
+                    seen.add(user.uid)
+                    result.append(user)
+                    dyn_added += 1
+                    if len(result) >= pick_count:
+                        break
                 if len(result) >= pick_count:
                     break
+                next_offset = str(resp_dict.get("offset") or "")
+                if not resp_dict.get("has_more") or not next_offset:
+                    break
+                offset = next_offset
             if dyn_added > 0:
                 get_others_lot_log.debug(
                     f"[补充阶段] 动态 dynamic_id={dyn.dynId} "
@@ -545,14 +780,18 @@ class LotUserPoolService:
         return result
 
     async def _request_repost_list_with_retry(
-        self, dynamic_id: int, headers: dict[str, str], request_conf: RequestConf
+        self,
+        dynamic_id: int,
+        headers: dict[str, str],
+        request_conf: RequestConf,
+        offset: str = "",
     ) -> dict:
         """带重试预算的转发列表请求：失败只记 warning，返回空 dict 由上层继续下一条。"""
         last_error: Exception | None = None
         for attempt in range(1, _REPOST_REQUEST_ATTEMPTS + 1):
             try:
                 return await self._request_repost_list(
-                    dynamic_id, headers, request_conf
+                    dynamic_id, headers, request_conf, offset=offset
                 )
             except Exception as e:
                 last_error = e
@@ -569,13 +808,19 @@ class LotUserPoolService:
         return {}
 
     async def _request_repost_list(
-        self, dynamic_id: int, headers: dict[str, str], request_conf: RequestConf
+        self,
+        dynamic_id: int,
+        headers: dict[str, str],
+        request_conf: RequestConf,
+        offset: str = "",
     ) -> dict:
         """构造并发送一条 RepostList gRPC 请求，返回解析后的响应 dict。"""
         resp = await request_with_proxy_internal.request_with_proxy(
             method="POST",
             url=_REPOST_LIST_URL,
-            data=self._encode_grpc_frame(self._build_repost_list_req(dynamic_id)),
+            data=self._encode_grpc_frame(
+                self._build_repost_list_req(dynamic_id, offset)
+            ),
             headers=headers,
             request_conf=request_conf,
         )
@@ -597,12 +842,16 @@ class LotUserPoolService:
         )
 
     @staticmethod
-    def _build_repost_list_req(dynamic_id: int) -> RepostListReq:
+    def _build_repost_list_req(dynamic_id: int, offset: str = "") -> RepostListReq:
         """构造转发列表请求：dynamic_id 已能唯一定位动态，不再传 rid / dyn_type，
-        避免评论业务类型与动态类型两套编码混用导致取不到数据。"""
+        避免评论业务类型与动态类型两套编码混用导致取不到数据。
+
+        ``offset`` 取上一页回包中的 ``offset`` 字段，第一页不传（空串）。
+        """
         return RepostListReq(
             dynamic_id=str(int(dynamic_id)),
             repost_type=repost_general,
+            offset=str(offset or ""),
         )
 
     @staticmethod
@@ -777,12 +1026,18 @@ class LotUserPoolService:
         lines = [
             f"轮次ID: {summary.round_id}",
             f"检查动态: {summary.round_all}条 (有效抽奖 {summary.round_lot}条, 无效 {summary.round_useless}条)",
+            f"新增原动态: {summary.round_new_orig}条 "
+            f"(dup_ratio={summary.round_dup_ratio:.0%})",
             f"用户列表: {summary.before_count} -> {summary.after_count}个",
             # 剔除 / 超容量裁剪 / 新补充三行恒定输出：池子收敛后（无剔除、无补充）
             # 的轮次也要能看到三个数字，便于确认「稳定在容量上限、没有反弹」。
-            f"剔除(低产出/连续无产出): {len(summary.removed)}个 {summary.removed}",
+            f"剔除(无新增原动态/高重复率/连续无产出): {len(summary.removed)}个 "
+            f"{summary.removed}",
             f"超容量裁剪(上限{settings.get_others_lot.max_user_list_size}): "
             f"{len(summary.trimmed)}个 {summary.trimmed}",
+            f"探索换血(配额{summary.exploration_count}): "
+            f"淘汰{len(summary.evicted_for_exploration)}个 "
+            f"{summary.evicted_for_exploration}",
             f"新补充: {len(summary.added)}个 {summary.added}",
         ]
         if summary.low_active_uids:

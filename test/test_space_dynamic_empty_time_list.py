@@ -61,7 +61,15 @@ def _make_response(items: list[dict]) -> dict:
     }
 
 
-async def _run_fetch(monkeypatch, response: dict, *, batch_side_effect=None):
+async def _run_fetch(
+    monkeypatch,
+    response: dict,
+    *,
+    batch_side_effect=None,
+    early_stop_known: int = 0,
+    max_pages: int = 0,
+    cold_start_hours: int = 0,
+):
     """带 mock 执行一轮空间动态获取，返回 (user, addLotUserInfo mock)"""
     user = BiliSpaceUserItem(lot_round_id=7, uid=_UID)
 
@@ -94,7 +102,13 @@ async def _run_fetch(monkeypatch, response: dict, *, batch_side_effect=None):
     # 避免单测真的进入第二轮逻辑（仍然保留 create_task + await 的调用链）。
     user.get_user_space_dynamic_id = AsyncMock(return_value=None)
 
-    await BiliSpaceUserItem.get_user_space_dynamic_id(user, SpareTime=5 * 86400)
+    await BiliSpaceUserItem.get_user_space_dynamic_id(
+        user,
+        SpareTime=5 * 86400,
+        early_stop_known=early_stop_known,
+        max_pages=max_pages,
+        cold_start_hours=cold_start_hours,
+    )
     return user, add_lot_user_info
 
 
@@ -152,3 +166,51 @@ async def test_batch_insert_exception_skips_warning(monkeypatch, log_messages) -
     assert not any(
         "本轮获取到的动态数量过少" in message for message in log_messages
     )
+
+
+@pytest.mark.asyncio
+async def test_early_stop_when_consecutive_orig_known(monkeypatch, log_messages) -> None:
+    """连续 K 条 orig 已入库 → 停止翻页（而不是翻到时间窗口才停）。"""
+    now_ts = int(datetime.datetime.now().timestamp())
+    # pub_ts 取当前时间，避免「超过 SpareTime」这条退出条件先命中，
+    # 让用例只验证 early_stop 本身；max_pages=2 作为兜底，失败时用例仍能结束。
+    items = [
+        _make_item(5101, pub_ts=now_ts),
+        _make_item(5102, pub_ts=now_ts),
+        _make_item(5103, pub_ts=now_ts),
+    ]
+    response = _make_response(items)
+    response["data"]["has_more"] = True
+
+    monkeypatch.setattr(
+        SqlHelper,
+        "get_existing_dyn_ids",
+        # _make_item 的 orig id = id_str + 1
+        AsyncMock(return_value={5102, 5103, 5104}),
+    )
+    user, _add_lot_user_info = await _run_fetch(
+        monkeypatch,
+        response,
+        early_stop_known=2,
+        max_pages=2,
+    )
+    # _run_fetch 内部已经把 api mock 掉了，这里用日志断言提前停止生效
+    assert any(
+        "连续2条原动态已入库，提前停止翻页" in message for message in log_messages
+    )
+    assert user.fetched_dyn_count == len(items)
+
+
+@pytest.mark.asyncio
+async def test_early_stop_disabled_keeps_paging(monkeypatch, log_messages) -> None:
+    """early_stop_known=0 时不查库、不提前停止（历史行为）。"""
+    now_ts = int(datetime.datetime.now().timestamp())
+    response = _make_response([_make_item(5201, pub_ts=now_ts)])
+    response["data"]["has_more"] = True
+    existing = AsyncMock(return_value={5202})
+    monkeypatch.setattr(SqlHelper, "get_existing_dyn_ids", existing)
+
+    await _run_fetch(monkeypatch, response, early_stop_known=0, max_pages=2)
+
+    existing.assert_not_awaited()
+    assert not any("提前停止翻页" in message for message in log_messages)

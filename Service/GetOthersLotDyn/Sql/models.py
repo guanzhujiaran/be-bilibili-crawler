@@ -4,6 +4,7 @@ from sqlalchemy import (
     BigInteger,
     Column,
     DateTime,
+    Float,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -30,6 +31,16 @@ class TLotmaininfo(Base):
     lotNum = mapped_column(Integer, comment="检查完成之后的总共的抽奖数量")
     uselessNum = mapped_column(Integer)
     isRoundFinished = mapped_column(TINYINT(1))
+    # ===== 源池新鲜度指标（每个轮次一行，用于对比基线 / 调优）=====
+    newOrigNum = mapped_column(
+        Integer, comment="本轮去重后首次入库的原动态数量（new_orig）"
+    )
+    dupRatio = mapped_column(
+        Float, comment="本轮重复率：1 - new_orig / 去重 orig 数（0~1）"
+    )
+    avgLagHours = mapped_column(
+        Float, comment="本轮新入库抽奖动态的「发布→收录」平均滞后（小时）"
+    )
     created_at = mapped_column(TIMESTAMP, server_default=text("(now())"))
     updated_at = mapped_column(
         TIMESTAMP, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")

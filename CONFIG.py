@@ -219,20 +219,81 @@ class GetOthersLotDynConfig(BaseModel):
     spare_time: int = 86400 * 7  # 多久以前的动态不再获取(秒)，默认7天
     get_dyn_interval: int = 86400 * 2  # 两次完整采集的最小间隔(秒)，默认2天
     dyn_time_limit: int = 1728000  # 返回数据的时间范围(秒)，默认20天
-    max_user_list_size: int = 40  # 用户列表最大长度（硬上限，超出会被裁剪）
+    max_user_list_size: int = 120  # 用户列表最大长度（硬上限，超出会被裁剪）
     remove_check_days: int = 7  # 剔除用户时检查最近N天内抓到的抽奖数
     # 统计口径：用户自己空间里转发的原动态命中抽奖数，<= 此值即剔除（N天内抓不到才会命中 0）
     min_valid_lot_threshold: int = 1
     # 单轮最多补充的新用户数，不得超过 max_user_list_size，避免语义不一致
-    supplement_max_per_round: int = 40
+    supplement_max_per_round: int = 30
     hot_lot_dyn_count: int = 5  # 从评论区 / 转发列表挖掘用户时选取的高互动动态数量
     hot_lot_dyn_days: int = 7  # 高互动动态的时间范围(天)
     # 连续多少轮「本轮抓到 0 条动态」才剔除；首轮 total==0 仍豁免，避免误杀
     # 新补用户 / 抓取失败（可用 GET_OTHERS_LOT__ZERO_OUTPUT_CULL_ROUNDS 覆盖）
     zero_output_cull_rounds: int = 3
     # 补充用户时优先从转发列表挖人（转发用户才是真实参与者），失败回退评论区。
-    # 默认关闭：灰度验证转发列表接口可用性与用户质量后再开启。
-    repost_user_fetch: bool = False
+    # 转发者是「还在参与」的活水，不开启候选只剩评论区。
+    repost_user_fetch: bool = True
+    # 转发列表分页上限（1 = 只取首页，历史行为）：源池封闭时单页 20 条转发者远远不够
+    repost_page_limit: int = 2
+
+    # ===== 源池新鲜度指标（30 天目标：dup_ratio<=0.5、当天发布占比>=0.5）=====
+    # 每轮固定探索配额占比：池子满容量时也要「换血」，按容量 × 本比例替换尾部用户。
+    # 0.2 = 120 人池子每天换 24 人（约 5 天轮一遍）；提到 0.3 会让账号寿命缩到 3 天，
+    # 而剔除口径需要 3 轮统计才能判断，太快等于「没评估就被换」。
+    exploration_ratio: float = 0.2
+    # 探索配额下限（容量很小时 ratio 可能取整为 0）
+    min_exploration_users: int = 1
+    # 剔除口径改成「新增原动态数 / 重复率」后，连续多少轮 new_orig=0 就下线。
+    # 剔除只在全量轮跑（每天 1 次），3 轮 = 3 天，避开隔天才有产出的账号。
+    zero_new_orig_cull_rounds: int = 3
+    # 重复率上限：dup_ratio 高于该值连续 high_dup_cull_rounds 轮即下线。
+    # 不要再调低（0.8 会误杀「某轮集中在 2-3 个 UP」的正常账号）。
+    high_dup_ratio_threshold: float = 0.9
+    high_dup_cull_rounds: int = 3
+    # 超容量裁剪时的 Jaccard 多样性惩罚权重（0 = 关闭，仅按 new_orig 降序）。
+    # 1.0 会让「覆盖完全重合」的账号得分归零，池子容易被极端打散；0.5 = 明显后排而非判死。
+    diversity_penalty: float = 0.5
+    # 计算「UP 覆盖集合」的时间窗口（轮），用于 Jaccard 惩罚。
+    # 窗口太短（3 轮）覆盖集合几乎总是新的，罚不动。
+    up_coverage_days: int = 7
+    # 新增用户（t_lotuserinfo 首次创建）的回溯窗口（小时）：
+    # 用 spare_time 全量回溯会让每轮新增用户都翻完整个空间，代价高且大多是老动态
+    cold_start_hours: int = 48
+    # 全量轮：连续多少条 orig 已入库就停止翻页（0 = 关闭，历史行为翻到时间窗口为止）
+    early_stop_known: int = 5
+
+    # ===== 增量轮（当天发布 → 当天收录）=====
+    # 只跑阶段一最新页 + 只判定最近 N 小时发布的动态
+    incremental_max_pages: int = 1
+    incremental_early_stop_known: int = 3
+    incremental_pub_hours: int = 24
+    # 增量调度的最小间隔（秒）：cron 每 2h 触发，留出余量避免被 is_need_to_execute 判掉
+    incremental_interval_seconds: int = 6600
+
+    # ===== 调度 cron（环境变量 GET_OTHERS_LOT__CRON_FULL / GET_OTHERS_LOT__CRON_INCREMENTAL）=====
+    # 全量轮提前到 07:00：给长轮次留出时间，避免撞掉上午的增量轮
+    cron_full: str = "0 7 * * *"
+    # 09:00-24:00 每 2h：只在 16:00 起跑的话，08:00-16:00 发布的抽奖要等次日全量轮，
+    # 最坏滞后 24h，「当天发布占比 >=50%」很难达标。
+    cron_incremental: str = "0 9-23/2 * * *"
+
+    # ===== 候选来源：有效抽奖动态的 up_uid（第一优先，按 up_uid 直接建用户）=====
+    lot_up_source_enabled: bool = True
+    # 源池封闭的根因是「同一批 UP 被几十个源账号重复转发」，这条是唯一能引入新 up_uid 的路径，
+    # 给足量；实现内部还会按 pick_count×3 再放大一次
+    lot_up_source_count: int = 40
+    # 3 天前的抽奖 UP 大概率已抽完/进冷却，新增覆盖价值低于近期
+    lot_up_source_days: int = 3
+    # 这些 UP 的空间按「发布抽奖用户」口径解析（收集其全部动态，不只转发）
+    lot_up_source_as_pub: bool = True
+
+    # ===== 过滤阈值（lottery_filter.is_need_lot）=====
+    # 刚发布的最短时间内一律不过滤（历史上是 2h，但时间基准错用 get_dyn_ts 恒真）
+    fast_publish_exempt_hours: int = 2
+    # 发布 <= N 小时的新动态直接豁免互动阈值（当天发布 → 当天可入库）
+    new_dyn_exempt_hours: int = 6
+    # 发布超过 N 天的普通抽奖动态直接丢弃（不再靠互动量兜底）
+    max_dyn_age_days: int = 7
     # 用户列表为空且无法从评论区补充时使用的默认用户 uid 列表
     default_user_uids: list[int] = [
         319857159,

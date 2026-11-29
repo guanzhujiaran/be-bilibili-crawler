@@ -439,16 +439,27 @@ class TestIsNeedLot:
         )
         assert is_need_lot(lot, self.get_dyn_ts) is False
 
-    def test_official_account_15_days_passes(self):
-        """官方号15天内的动态应通过"""
+    def test_official_account_within_7_days_passes(self):
+        """官方号 7 天内的动态应通过（>7 天统一丢弃）"""
         lot = _make_lot_dyn_info(
             officialLotType="",
             isOfficialAccount=1,
             commentCount=50,
             repostCount=50,
-            pubTime=datetime.datetime.now() - datetime.timedelta(days=12),
+            pubTime=datetime.datetime.now() - datetime.timedelta(days=6),
         )
         assert is_need_lot(lot, self.get_dyn_ts) is True
+
+    def test_over_7_days_discarded_regardless_of_engagement(self):
+        """>7 天的动态直接丢弃，不再靠互动量兜底（官方号也一样）"""
+        lot = _make_lot_dyn_info(
+            officialLotType="",
+            isOfficialAccount=1,
+            commentCount=500,
+            repostCount=500,
+            pubTime=datetime.datetime.now() - datetime.timedelta(days=8),
+        )
+        assert is_need_lot(lot, self.get_dyn_ts) is False
 
     def test_official_account_over_15_days_filtered(self):
         """官方号超过15天的动态应被过滤"""
@@ -766,13 +777,41 @@ class TestConstants:
     """测试模块常量"""
 
     def test_max_user_list_size(self):
-        """用户池容量为 40，且单轮补充上限不得超过容量"""
-        assert settings.get_others_lot.max_user_list_size == 40
-        assert (
-            0
-            < settings.get_others_lot.supplement_max_per_round
-            <= settings.get_others_lot.max_user_list_size
+        """用户池容量为 120，且单轮探索配额 / 补充上限都不得超过容量"""
+        cfg = settings.get_others_lot
+        assert cfg.max_user_list_size == 120
+        assert 0 < cfg.supplement_max_per_round <= cfg.max_user_list_size
+        assert round(cfg.max_user_list_size * cfg.exploration_ratio) <= (
+            cfg.supplement_max_per_round
         )
+
+    def test_novelty_tuning_defaults(self):
+        """新鲜度调优默认值（换血速度 / 剔除口径 / 来源优先级）。
+
+        这些值是按「轮次 390 基线（1143 去重 / 196 新 / dup 83%）」定的，
+        改动会直接影响池子周转速度，需要同步更新这里。
+        """
+        cfg = settings.get_others_lot
+        # 换血：120 人 × 0.2 = 每天 24 人（约 5 天轮一遍）
+        assert cfg.exploration_ratio == pytest.approx(0.2)
+        # 剔除：全量轮每天一次，3 轮 = 3 天，避开隔天才有产出的账号
+        assert cfg.zero_new_orig_cull_rounds == 3
+        assert cfg.high_dup_cull_rounds == 3
+        assert cfg.high_dup_ratio_threshold == pytest.approx(0.9)
+        # 裁剪：0.5 是「明显后排」而不是「判死」
+        assert cfg.diversity_penalty == pytest.approx(0.5)
+        assert cfg.up_coverage_days == 7
+        # 来源：UP 直采是第一优先，给足量；转发列表开启并翻 2 页
+        assert cfg.lot_up_source_enabled is True
+        assert cfg.lot_up_source_count >= 40
+        assert cfg.lot_up_source_days == 3
+        assert cfg.repost_user_fetch is True
+        assert cfg.repost_page_limit == 2
+        # 调度：全量 07:00、增量 09:00-24:00 每 2h
+        assert cfg.cron_full == "0 7 * * *"
+        assert cfg.cron_incremental == "0 9-23/2 * * *"
+        assert cfg.incremental_max_pages == 1
+        assert cfg.incremental_pub_hours == 24
 
     def test_min_valid_lot_threshold(self):
         """有效抽奖阈值应为正数"""
@@ -825,10 +864,10 @@ class _FakeTargetUidRedisManager:
 
 
 class _FakeUserPoolSqlHelper:
-    """只实现用户池管理用到的只读查询，返回预置的窗口命中统计。
+    """只实现用户池管理用到的只读查询，返回预置的统计。
 
-    ``latest_round`` / ``round_stats`` 用于验证 ``zero_output_rounds`` 的逐轮累计；
-    默认都是空，与历史用例（只验证剔除 / 容量）保持一致。
+    ``novelty_stats`` 是新口径（new_orig / total_orig）；
+    ``latest_round`` / ``round_stats`` 用于验证 ``zero_output_rounds`` 的逐轮累计。
     """
 
     def __init__(
@@ -836,16 +875,33 @@ class _FakeUserPoolSqlHelper:
         stats: list[LotUserFetchStat] | None = None,
         latest_round=None,
         round_stats: list[LotUserFetchStat] | None = None,
+        novelty_stats: list[LotUserFetchStat] | None = None,
+        authored: dict[int, int] | None = None,
+        coverage: dict[int, set[int]] | None = None,
+        lot_up_uids: list[tuple[int, str]] | None = None,
     ):
         self.stats = list(stats) if stats else []
         self.latest_round = latest_round
         self.round_stats = list(round_stats) if round_stats else []
+        self.novelty_stats = list(novelty_stats) if novelty_stats else []
+        self.authored = dict(authored) if authored else {}
+        self.coverage = dict(coverage) if coverage else {}
+        self.lot_up_uids = list(lot_up_uids) if lot_up_uids else []
 
-    async def getUserLotHitStats(
-        self, uid_list: list[int], days: int = 7
-    ) -> list[LotUserFetchStat]:
+    async def getUserOrigNoveltyStatsByRound(self, uid_list, lot_round_id):
         wanted = set(uid_list)
-        return [stat for stat in self.stats if stat.uid in wanted]
+        return [stat for stat in self.novelty_stats if stat.uid in wanted]
+
+    async def getUserAuthoredNewLotStatsByRound(self, uid_list, lot_round_id):
+        wanted = set(uid_list)
+        return {uid: value for uid, value in self.authored.items() if uid in wanted}
+
+    async def getUserUpCoverage(self, uid_list, days=3):
+        wanted = set(uid_list)
+        return {uid: cov for uid, cov in self.coverage.items() if uid in wanted}
+
+    async def getRecentLotUpUids(self, days=7, limit=10):
+        return list(self.lot_up_uids)[:limit]
 
     async def getLatestFinishedRound(self):
         return self.latest_round
@@ -871,78 +927,127 @@ def _patch_user_pool(
     comment_users: list[TargetUserItem] | None = None,
     latest_round=None,
     round_stats: list[LotUserFetchStat] | None = None,
+    novelty_stats: list[LotUserFetchStat] | None = None,
+    authored: dict[int, int] | None = None,
+    coverage: dict[int, set[int]] | None = None,
+    lot_up_uids: list[tuple[int, str]] | None = None,
 ) -> ups.LotUserPoolService:
     """把用户池服务的外部依赖替换成内存实现。"""
     monkeypatch.setattr(ups, "get_other_lot_redis_manager", redis)
     monkeypatch.setattr(
         ups,
         "SqlHelper",
-        _FakeUserPoolSqlHelper(stats, latest_round, round_stats),
+        _FakeUserPoolSqlHelper(
+            stats,
+            latest_round,
+            round_stats,
+            novelty_stats=novelty_stats,
+            authored=authored,
+            coverage=coverage,
+            lot_up_uids=lot_up_uids,
+        ),
     )
 
     async def _fake_comment_users(self, pick_count=5, exclude_uids=None):
         return list(comment_users) if comment_users else []
+
+    async def _fake_repost_users(self, pick_count=5, exclude_uids=None):
+        # 转发来源默认开启，用例里一律返回空，避免真的去打接口
+        return []
 
     monkeypatch.setattr(
         ups.LotUserPoolService,
         "_get_users_from_latest_lot_dyn_comment",
         _fake_comment_users,
     )
+    monkeypatch.setattr(
+        ups.LotUserPoolService,
+        "_get_users_from_latest_lot_dyn_repost",
+        _fake_repost_users,
+    )
     return ups.LotUserPoolService()
 
 
 class TestUserPoolCapacity:
-    """容量硬约束：194 用户裁剪到 40、高 lot 保留、幂等、补充后不越界。"""
+    """容量硬约束：超容量按 new_orig 降序裁剪、幂等、补充后不越界。"""
 
     @staticmethod
-    def _build_194_users() -> tuple[list[TargetUserItem], list[LotUserFetchStat]]:
-        """194 个 uid：30 个高命中 + 30 个 total==0 + 30 个低命中 + 104 个统计缺失。"""
-        items = [TargetUserItem(uid=1_000_000 + i) for i in range(194)]
+    def _build_users() -> tuple[list[TargetUserItem], list[LotUserFetchStat]]:
+        """容量 + 60 个 uid：30 高产出 + 30 total_orig==0 + 30 低产出 + 其余无统计。"""
+        max_size = settings.get_others_lot.max_user_list_size
+        items = [TargetUserItem(uid=1_000_000 + i) for i in range(max_size + 60)]
         stats: list[LotUserFetchStat] = []
         for index, item in enumerate(items):
             if index < 30:
-                stats.append(LotUserFetchStat(uid=item.uid, total=20, lot=100 - index))
+                stats.append(
+                    LotUserFetchStat(
+                        uid=item.uid, total_orig=100, new_orig=100 - index
+                    )
+                )
             elif index < 60:
-                # total == 0：新补入 / 抓取失败，豁免剔除，但不得因此突破容量
-                stats.append(LotUserFetchStat(uid=item.uid, total=0, lot=0))
+                # total_orig == 0：新补入 / 抓取失败，豁免剔除，但不得因此突破容量
+                stats.append(LotUserFetchStat(uid=item.uid, total_orig=0, new_orig=0))
             elif index < 90:
-                # total > 0 且 lot <= min_valid_lot_threshold，会被剔除
-                stats.append(LotUserFetchStat(uid=item.uid, total=5, lot=1))
+                # 产出偏低但重复率仍在阈值内（14/20）：排在最后，但不会被剔除
+                stats.append(LotUserFetchStat(uid=item.uid, total_orig=20, new_orig=6))
         return items, stats
 
-    def test_trim_194_users_to_capacity(self):
-        items, stats = self._build_194_users()
+    def test_trim_to_capacity(self):
+        items, stats = self._build_users()
         max_size = settings.get_others_lot.max_user_list_size
         kept, trimmed = ups.LotUserPoolService._trim_to_capacity(
             items, stats, max_size
         )
-        assert len(kept) == max_size == 40
-        assert len(trimmed) == 194 - max_size
-        # 保留窗口内命中抽奖数最高的 40 个：30 个 lot>1 的高命中 + lot=1 的前 10 个
-        top_n = {
-            stat.uid
-            for stat in sorted(stats, key=lambda s: -s.lot)[:max_size]
-        }
+        assert len(kept) == max_size
+        assert len(trimmed) == len(items) - max_size
         kept_uids = {item.uid for item in kept}
-        assert kept_uids == top_n
         assert set(trimmed).isdisjoint(kept_uids)
         assert kept_uids | set(trimmed) == {item.uid for item in items}
-        # total == 0 的用户因 lot=0 排在高命中用户之后，不会占掉名额
-        assert all(
-            item.uid not in {stat.uid for stat in stats if stat.total == 0}
-            for item in kept
+        # 裁剪一定是从尾部砍：保留者的 new_orig 不低于任何一个被裁者
+        new_orig_by_uid = {stat.uid: stat.new_orig for stat in stats}
+        assert min(new_orig_by_uid.get(i.uid, 0) for i in kept) >= max(
+            new_orig_by_uid.get(uid, 0) for uid in trimmed
+        )
+        # 保留结果维持原列表顺序（先入池者优先）
+        assert [item.uid for item in kept] == sorted(
+            (item.uid for item in kept)
         )
 
     def test_trim_ties_keep_original_order(self):
         items = [TargetUserItem(uid=7_000_000 + i) for i in range(30)]
-        stats = [LotUserFetchStat(uid=item.uid, total=3, lot=5) for item in items]
+        stats = [
+            LotUserFetchStat(uid=item.uid, total_orig=10, new_orig=3) for item in items
+        ]
         kept, trimmed = ups.LotUserPoolService._trim_to_capacity(items, stats, 20)
         # 同分按原列表顺序保留（先入池者优先），保留结果也维持原顺序
         assert [item.uid for item in kept] == [item.uid for item in items[:20]]
         assert trimmed == [item.uid for item in items[20:]]
 
+    def test_trim_prefers_diverse_up_coverage(self):
+        """同样 new_orig 时，UP 覆盖与已选账号高度重合的账号被后排。"""
+        items = [TargetUserItem(uid=8_100_000 + i) for i in range(3)]
+        stats = [
+            LotUserFetchStat(uid=item.uid, total_orig=10, new_orig=5) for item in items
+        ]
+        coverage = {
+            items[0].uid: set(range(1, 11)),  # 与 items[1] 完全重合
+            items[1].uid: set(range(1, 11)),
+            items[2].uid: set(range(100, 110)),  # 完全不同的 UP
+        }
+        kept, trimmed = ups.LotUserPoolService._trim_to_capacity(
+            items,
+            stats,
+            2,
+            coverage=coverage,
+            diversity_penalty=settings.get_others_lot.diversity_penalty,
+        )
+        kept_uids = {item.uid for item in kept}
+        assert items[0].uid in kept_uids, "先入池者按原顺序优先"
+        assert items[2].uid in kept_uids, "覆盖集合不同的账号应取代完全重合的账号"
+        assert trimmed == [items[1].uid]
+
     def test_trim_is_idempotent(self):
-        items, stats = self._build_194_users()
+        items, stats = self._build_users()
         max_size = settings.get_others_lot.max_user_list_size
         kept, _ = ups.LotUserPoolService._trim_to_capacity(items, stats, max_size)
         kept_again, trimmed_again = ups.LotUserPoolService._trim_to_capacity(
@@ -952,33 +1057,41 @@ class TestUserPoolCapacity:
         assert trimmed_again == []
 
     @pytest.mark.asyncio
-    async def test_manage_user_list_trims_194_and_is_stable(self, monkeypatch):
-        items, stats = self._build_194_users()
+    async def test_manage_user_list_trims_many_and_is_stable(self, monkeypatch):
+        items, stats = self._build_users()
+        round_obj = SimpleNamespace(
+            lotRound_id=401, allNum=100, lotNum=80, uselessNum=20
+        )
         redis = _FakeTargetUidRedisManager(items)
-        service = _patch_user_pool(monkeypatch, redis, stats)
+        service = _patch_user_pool(
+            monkeypatch, redis, stats, latest_round=round_obj, novelty_stats=stats
+        )
         max_size = settings.get_others_lot.max_user_list_size
 
         first = await service.manage_user_list()
-        assert first.before_count == 194
+        assert first.before_count == len(items)
         assert first.after_count == max_size
         assert len(redis.items) == max_size
-        assert len(first.removed) == 30
-        assert len(first.trimmed) == 194 - len(first.removed) - max_size
+        # 新口径不再按「命中抽奖数」剔除：只有连续 new_orig=0 才剔除，
+        # 本用例所有用户都是首轮（计数为 0 → 累加到 1），无人被剔除
+        assert first.removed == []
+        assert len(first.trimmed) == len(items) - max_size
         assert first.added == []
-        # 先剔除（total>0 且 lot<=阈值），再在存活用户里按 lot 降序保留前 max_size 个
-        threshold = settings.get_others_lot.min_valid_lot_threshold
-        survivors = [
-            stat
-            for stat in stats
-            if not (stat.total > 0 and stat.lot <= threshold)
-        ]
-        top_n = {
-            stat.uid
-            for stat in sorted(survivors, key=lambda s: -s.lot)[:max_size]
+        # 期望保留的是 new_orig 最高的 max_size 个（同分取原顺序）
+        new_orig_by_uid = {stat.uid: stat.new_orig for stat in stats}
+        expected = {
+            item.uid
+            for item in sorted(items, key=lambda i: -new_orig_by_uid.get(i.uid, 0))[
+                :max_size
+            ]
         }
-        assert {item.uid for item in redis.items} == top_n
+        assert {item.uid for item in redis.items} == expected
+        # 写回 Redis 时保持原列表顺序（不是评分顺序）
+        assert [item.uid for item in redis.items] == [
+            item.uid for item in items if item.uid in expected
+        ]
 
-        # 第二轮：不再触发裁剪 / 剔除 / 补充，池子稳定在 40
+        # 第二轮：不再触发裁剪 / 剔除 / 补充，池子稳定在容量上限
         second = await service.manage_user_list()
         assert second.before_count == max_size
         assert second.after_count == max_size
@@ -989,34 +1102,77 @@ class TestUserPoolCapacity:
 
     @pytest.mark.asyncio
     async def test_supplement_added_never_exceeds_capacity(self, monkeypatch):
+        """每轮固定探索配额补充，不再按「缺口」补满。"""
         items = [TargetUserItem(uid=8_000_000 + i) for i in range(3)]
-        stats = [LotUserFetchStat(uid=item.uid, total=10, lot=50) for item in items]
+        stats = [LotUserFetchStat(uid=item.uid, total_orig=10, new_orig=5) for item in items]
         redis = _FakeTargetUidRedisManager(items)
-        # 评论区故意返回 50 个用户，远超 37 个缺口
+        # 评论区故意返回 50 个用户，远超探索配额
         comment_users = [TargetUserItem(uid=9_000_000 + i) for i in range(50)]
         service = _patch_user_pool(
             monkeypatch, redis, stats, comment_users=comment_users
         )
         summary = await service.supplement_users()
         max_size = settings.get_others_lot.max_user_list_size
-        assert summary.after_count == max_size
-        assert len(summary.added) == max_size - len(items)
+        assert summary.exploration_count == max(
+            1, round(max_size * settings.get_others_lot.exploration_ratio)
+        )
+        assert summary.after_count == len(items) + summary.exploration_count
+        assert len(summary.added) == summary.exploration_count
         assert summary.trimmed == []
-        assert len(redis.items) == max_size
+        assert len(redis.items) == summary.after_count
 
     @pytest.mark.asyncio
-    async def test_supplement_defensive_trim_when_start_over_capacity(
-        self, monkeypatch
-    ):
-        """即便上游没走裁剪，补充阶段也不能让 Redis 列表超过容量。"""
-        items = [TargetUserItem(uid=6_000_000 + i) for i in range(194)]
-        stats = [LotUserFetchStat(uid=item.uid, total=2, lot=9) for item in items]
+    async def test_supplement_trims_tail_for_exploration_quota(self, monkeypatch):
+        """池子已满时：先拿到探索候选，再按 new_orig 淘汰尾部腾位置。"""
+        max_size = settings.get_others_lot.max_user_list_size
+        items = [TargetUserItem(uid=6_000_000 + i) for i in range(max_size)]
+        stats = [
+            LotUserFetchStat(uid=item.uid, total_orig=10, new_orig=max_size - i)
+            for i, item in enumerate(items)
+        ]
+        # 候选要够探索配额（容量 × exploration_ratio）
+        comment_users = [
+            TargetUserItem(uid=9_100_000 + i) for i in range(max_size)
+        ]
         redis = _FakeTargetUidRedisManager(items)
-        service = _patch_user_pool(monkeypatch, redis, stats)
+        round_obj = SimpleNamespace(
+            lotRound_id=402, allNum=100, lotNum=80, uselessNum=20
+        )
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            stats,
+            comment_users=comment_users,
+            latest_round=round_obj,
+            novelty_stats=stats,
+        )
         summary = await service.supplement_users()
         max_size = settings.get_others_lot.max_user_list_size
         assert summary.after_count == max_size
-        assert len(summary.trimmed) == 194 - max_size
+        assert len(summary.added) == summary.exploration_count
+        assert len(summary.evicted_for_exploration) == summary.exploration_count
+        # 淘汰的是 new_orig 最低的尾部用户
+        assert set(summary.evicted_for_exploration) == {
+            item.uid for item in items[-summary.exploration_count :]
+        }
+        assert len(redis.items) == max_size
+
+    @pytest.mark.asyncio
+    async def test_supplement_keeps_pool_when_no_candidates(self, monkeypatch):
+        """来源全挂时不得把池子砍空（没有候选就不腾位置）。"""
+        max_size = settings.get_others_lot.max_user_list_size
+        items = [TargetUserItem(uid=6_000_000 + i) for i in range(max_size + 74)]
+        stats = [
+            LotUserFetchStat(uid=item.uid, total_orig=2, new_orig=2) for item in items
+        ]
+        redis = _FakeTargetUidRedisManager(items)
+        service = _patch_user_pool(monkeypatch, redis, stats)
+        summary = await service.supplement_users()
+        assert summary.added == []
+        assert summary.evicted_for_exploration == []
+        # 超容量的部分仍由防御性截断兜住（不能突破硬上限）
+        assert len(summary.trimmed) == len(items) - max_size
+        assert summary.after_count == max_size
         assert len(redis.items) == max_size
 
     @pytest.mark.asyncio
@@ -1026,10 +1182,11 @@ class TestUserPoolCapacity:
         service = _patch_user_pool(monkeypatch, redis)
         summary = await service.supplement_users()
         max_size = settings.get_others_lot.max_user_list_size
-        assert summary.after_count == max_size
-        assert len(summary.added) == max_size
-        assert summary.added == settings.get_others_lot.default_user_uids[:max_size]
-        assert len(redis.items) == max_size
+        expected = settings.get_others_lot.default_user_uids[:max_size]
+        assert summary.added == expected
+        assert summary.after_count == len(expected)
+        assert [item.uid for item in redis.items] == expected
+        assert len(redis.items) <= max_size
 
     @pytest.mark.asyncio
     async def test_push_round_summary_shows_three_counts(self, monkeypatch):
@@ -1061,42 +1218,86 @@ class TestUserPoolCapacity:
 
 
 class TestUserPoolZeroOutputCull:
-    """连续 total=0 的存量用户按 zero_output_rounds 阈值剔除，首轮仍豁免。"""
+    """剔除口径：连续 new_orig=0 / 高重复率 / 连续无产出，首轮均豁免。"""
 
     @pytest.mark.asyncio
-    async def test_cull_zero_output_users_after_threshold(self, monkeypatch):
-        threshold = max(1, settings.get_others_lot.zero_output_cull_rounds)
-        # 阈值至少为 2 才能同时覆盖「首轮豁免」和「未达阈值」；环境把它调到 1 时跳过
-        if threshold < 2:
-            pytest.skip("zero_output_cull_rounds < 2，无法覆盖首轮豁免语义")
+    async def test_cull_zero_new_orig_and_high_dup(self, monkeypatch):
+        n_new = max(1, settings.get_others_lot.zero_new_orig_cull_rounds)
+        n_dup = max(1, settings.get_others_lot.high_dup_cull_rounds)
+        n_zero = max(1, settings.get_others_lot.zero_output_cull_rounds)
+        dup_threshold = float(settings.get_others_lot.high_dup_ratio_threshold)
+        if min(n_new, n_dup, n_zero) < 2:
+            pytest.skip("剔除阈值 < 2，无法覆盖「首轮豁免」语义")
 
-        stale = TargetUserItem(uid=1_001, zero_output_rounds=threshold)
-        borderline = TargetUserItem(uid=1_002, zero_output_rounds=threshold - 1)
-        fresh = TargetUserItem(uid=1_003, zero_output_rounds=0)
-        # 统计缺失等价于 total == 0，同样按连续轮次剔除
-        no_stat = TargetUserItem(uid=1_004, zero_output_rounds=threshold)
-        # 老口径：窗口内抓到过动态但命中不足
-        low_lot = TargetUserItem(uid=1_005)
-        # 本轮因代理池不可用未取到数：两个口径都豁免
-        excluded = TargetUserItem(uid=1_006, zero_output_rounds=threshold)
+        # 连续 new_orig=0，本轮再 +1 到阈值
+        no_new = TargetUserItem(uid=1_001, zero_new_orig_rounds=n_new - 1)
+        # 首次 new_orig=0：累加到 1，未达阈值
+        first_empty = TargetUserItem(uid=1_002)
+        # 有新增原动态：计数清零
+        productive = TargetUserItem(uid=1_003, zero_new_orig_rounds=5)
+        # 完全没有可统计动态：按连续无产出剔除
+        no_stat = TargetUserItem(uid=1_004, zero_output_rounds=n_zero)
+        # 完全没有可统计动态但首轮：豁免
+        fresh = TargetUserItem(uid=1_005)
+        # 本轮因代理池不可用未取到数：全部口径豁免
+        excluded = TargetUserItem(uid=1_006, zero_output_rounds=n_zero)
+        # 重复率长期贴着 1：再 +1 到阈值
+        high_dup = TargetUserItem(uid=1_007, high_dup_rounds=n_dup - 1)
 
-        items = [stale, borderline, fresh, no_stat, low_lot, excluded]
-        stats = [
-            LotUserFetchStat(uid=1_001, total=0, lot=0),
-            LotUserFetchStat(uid=1_002, total=0, lot=0),
-            LotUserFetchStat(uid=1_003, total=0, lot=0),
-            LotUserFetchStat(uid=1_005, total=5, lot=1),
-            LotUserFetchStat(uid=1_006, total=0, lot=0),
+        items = [no_new, first_empty, productive, no_stat, fresh, excluded, high_dup]
+        novelty_stats = [
+            LotUserFetchStat(uid=1_001, total_orig=10, new_orig=0),
+            LotUserFetchStat(uid=1_002, total_orig=10, new_orig=0),
+            LotUserFetchStat(uid=1_003, total_orig=10, new_orig=3),
+            LotUserFetchStat(uid=1_007, total_orig=20, new_orig=1),
         ]
+        assert 1 - 1 / 20 > dup_threshold, "用例前提：1/20 的重复率要高于阈值"
+        round_obj = SimpleNamespace(
+            lotRound_id=403, allNum=100, lotNum=80, uselessNum=20
+        )
         redis = _FakeTargetUidRedisManager(items)
-        service = _patch_user_pool(monkeypatch, redis, stats)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            latest_round=round_obj,
+            novelty_stats=novelty_stats,
+        )
 
         summary = await service.cull_users(exclude_uids={1_006})
 
-        assert set(summary.removed) == {1_001, 1_004, 1_005}
-        assert summary.before_count == 6
-        assert summary.after_count == 3
-        assert {item.uid for item in redis.items} == {1_002, 1_003, 1_006}
+        assert set(summary.removed) == {1_001, 1_004, 1_007}
+        assert summary.before_count == 7
+        assert summary.after_count == 4
+        assert {item.uid for item in redis.items} == {
+            1_002,
+            1_003,
+            1_005,
+            1_006,
+        }
+
+    @pytest.mark.asyncio
+    async def test_cull_keeps_publisher_with_authored_new_lot(self, monkeypatch):
+        """按 up_uid 入池的发布者：空间里没有转发，但自己发布的抽奖算产出。"""
+        publisher = TargetUserItem(uid=1_101, is_lot_up=True, zero_new_orig_rounds=5)
+        item_list = [publisher]
+        round_obj = SimpleNamespace(
+            lotRound_id=404, allNum=10, lotNum=8, uselessNum=2
+        )
+        redis = _FakeTargetUidRedisManager(item_list)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            latest_round=round_obj,
+            novelty_stats=[LotUserFetchStat(uid=1_101, total_orig=0, new_orig=0)],
+            authored={1_101: 2},
+        )
+
+        summary = await service.cull_users()
+
+        assert summary.removed == []
+        assert redis.items[0].new_orig_count == 2
+        assert redis.items[0].dup_ratio == 0.0
+        assert redis.items[0].zero_new_orig_rounds == 0
 
     @pytest.mark.asyncio
     async def test_enrich_counts_zero_output_rounds(self, monkeypatch):
@@ -1136,14 +1337,13 @@ class TestUserPoolZeroOutputCull:
 
 
 class TestUserPoolSupplementSources:
-    """补充来源：转发列表优先、评论区兜底、合并去重后按 pick_count 截断。"""
+    """补充来源：UP 发布者优先、转发列表次之、评论区兜底、合并去重后截断。"""
 
     @pytest.mark.asyncio
     async def test_supplement_prefers_repost_then_comment(self, monkeypatch):
         monkeypatch.setattr(settings.get_others_lot, "repost_user_fetch", True)
         redis = _FakeTargetUidRedisManager([])
         service = _patch_user_pool(monkeypatch, redis)
-        max_size = settings.get_others_lot.max_user_list_size
 
         repost_users = [
             TargetUserItem(uid=7_001, uname="转发用户1"),
@@ -1176,16 +1376,47 @@ class TestUserPoolSupplementSources:
 
         summary = await service.supplement_users()
 
-        # 转发列表先跑满额，评论区只拿剩余名额，并且已经排除转发用户
+        # UP 来源为空 → 转发列表先跑满探索配额，评论区只拿剩余名额
         assert [c[0] for c in calls] == ["repost", "comment"]
-        assert calls[0][1] == max_size
-        assert calls[1][1] == max_size - len(repost_users)
+        assert calls[0][1] == summary.exploration_count
+        assert calls[1][1] == summary.exploration_count - len(repost_users)
         assert {7_001, 7_002}.issubset(calls[1][2])
         assert summary.added == [7_001, 7_002, 7_003]
         assert summary.after_count == 3
         assert [item.uid for item in redis.items] == [7_001, 7_002, 7_003]
         # 新补用户都回填了入池时间
         assert all(item.added_ts > 0 for item in redis.items)
+
+    @pytest.mark.asyncio
+    async def test_supplement_prefers_lot_up_publishers(self, monkeypatch):
+        """第一优先来源是「有效抽奖动态的 up_uid」，且标记为发布者口径。"""
+        monkeypatch.setattr(settings.get_others_lot, "lot_up_source_enabled", True)
+        redis = _FakeTargetUidRedisManager([])
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            lot_up_uids=[(5_001, "抽奖UP1"), (5_002, "抽奖UP2")],
+            comment_users=[TargetUserItem(uid=5_002, uname="重复")],
+        )
+        calls: list[str] = []
+
+        async def _fake_comment(self, pick_count=5, exclude_uids=None):
+            calls.append("comment")
+            return []
+
+        monkeypatch.setattr(
+            ups.LotUserPoolService,
+            "_get_users_from_latest_lot_dyn_comment",
+            _fake_comment,
+        )
+
+        summary = await service.supplement_users()
+
+        assert summary.added == [5_001, 5_002]
+        # UP 出来 2 个、配额 12 个，评论区作为兜底仍会被调用（这里返回空）
+        assert calls == ["comment"]
+        up_items = [item for item in redis.items if item.is_lot_up]
+        assert {item.uid for item in up_items} == {5_001, 5_002}
 
     @pytest.mark.asyncio
     async def test_repost_failure_falls_back_to_comment(self, monkeypatch):

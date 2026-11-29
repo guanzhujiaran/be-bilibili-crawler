@@ -101,6 +101,14 @@ class BiliSpaceUserItem:
     # 需要改档位时只改 GetOthersLotDynRobotConfig.proxy_tier。
     proxy_tier: ProxyTier = field(default=ProxyTier.FAST)
     params: BiliSpaceUserParamsType | None = field(default=None)
+    # 是否按「发布抽奖用户」口径解析空间（收集其全部动态，而不只转发）：
+    # 有效抽奖动态的 UP 直接入池时置 True，否则这类账号的空间永远解析不出东西。
+    is_pub_lot: bool = field(default=False)
+    # 最近一页解析出的原动态 id（按页面顺序，供「连续 K 条已入库」提前停止判断）。
+    # 轮次级的新鲜度指标由 SqlHelper.getRoundNoveltyStats 统一按库统计，
+    # 这里只保留判断所需的页面顺序，不在内存里重复维护一份统计。
+    _last_page_orig_ids: list[int] = field(default_factory=list)
+    _consecutive_known_orig: int = field(default=0)
 
     def __post_init__(self):
         if self.params is None:
@@ -129,10 +137,21 @@ class BiliSpaceUserItem:
         isPreviousRoundFinished=False,
         SpareTime=5 * 86400,
         succ_counter=None,
+        early_stop_known: int = 0,
+        max_pages: int = 0,
+        cold_start_hours: int = 0,
+        enable_second_round: bool = True,
     ) -> None:
         """
         支持了断点续爬
         根据时间和获取过的动态来判断是否结束爬取别人的空间主页
+
+        :param early_stop_known: 连续 K 条 orig 动态已在 t_lotdyninfo 中即停止翻页
+            （0 = 关闭）。源池账号的页面里前几条几乎必然是已入库的老动态，
+            靠时间窗口翻到 SpareTime 才能停，既慢又只产出重复数据。
+        :param max_pages: 单用户最多翻几页（0 = 不限）。增量轮只看最新页。
+        :param cold_start_hours: 新增用户（t_lotuserinfo 首次创建）的回溯窗口(小时)，
+            0 = 与 SpareTime 一致。一入池就全量回溯代价高且几乎全是老动态。
         """
         n = 0
         first_get_dynamic_flag = True
@@ -140,6 +159,16 @@ class BiliSpaceUserItem:
         lot_user_info: TLotuserinfo | None = await SqlHelper.getLotUserInfoByUid(
             self.uid
         )
+        # 首次创建的用户走冷启动窗口：只在「库里还没有这个用户」时成立，
+        # 之后同一用户的后续轮次仍按 SpareTime 回溯。
+        is_new_user = lot_user_info is None
+        effective_spare_time = (
+            min(SpareTime, cold_start_hours * 3600)
+            if is_new_user and cold_start_hours > 0
+            else SpareTime
+        )
+        self._consecutive_known_orig = 0
+        page_no = 0
         first_dynamic_id = 0
         self.offset = lot_user_info.offset if lot_user_info else 0
         # region 这部分是主要逻辑，包括断点续爬，需要注意逻辑是否正确
@@ -298,6 +327,22 @@ class BiliSpaceUserItem:
                 )
                 break
             n += len(repost_dynamic_id_list)
+            page_no += 1
+            # 「连续 K 条 orig 已入库就停止翻页」：源池封闭时越往下翻越是重复数据，
+            # 翻到时间窗口才停会白烧代理额度。只有开启阈值时才查库。
+            stop_by_known = False
+            if early_stop_known > 0 and self._last_page_orig_ids:
+                known_ids = await SqlHelper.get_existing_dyn_ids(
+                    self._last_page_orig_ids
+                )
+                for orig_id in self._last_page_orig_ids:
+                    if orig_id in known_ids:
+                        self._consecutive_known_orig += 1
+                        if self._consecutive_known_orig >= early_stop_known:
+                            stop_by_known = True
+                            break
+                    else:
+                        self._consecutive_known_orig = 0
             dyreq_data = dyreq_dict.get("data") or {}
             if dyreq_data.get("offset") is not None:
                 offset_str = dyreq_data.get("offset")
@@ -333,6 +378,17 @@ class BiliSpaceUserItem:
                 )
                 await SqlHelper.addLotUserInfo(lot_user_info)
             self.lot_user_info = lot_user_info
+            if stop_by_known:
+                get_others_lot_log.info(
+                    f"用户uid={self.uid}连续{early_stop_known}条原动态已入库，"
+                    f"提前停止翻页（第{page_no}页，offset={cur_offset}）"
+                )
+                break
+            if max_pages > 0 and page_no >= max_pages:
+                get_others_lot_log.debug(
+                    f"用户uid={self.uid}已达单用户翻页上限({max_pages}页)，停止获取"
+                )
+                break
             if len(time_list) == 0:
                 get_others_lot_log.error(
                     f"空间动态响应中未提取到任何发布时间戳，uid={self.uid}，"
@@ -343,9 +399,11 @@ class BiliSpaceUserItem:
                         f"uid={self.uid} 空间动态完整响应：{format_full_response(dyreq_dict)}"
                     )
                 break
-            if time_list and time.time() - time_list[-1] >= SpareTime:
+            if time_list and time.time() - time_list[-1] >= effective_spare_time:
                 get_others_lot_log.info(
-                    f"用户uid={self.uid}空间动态已超过时间限制({SpareTime // 86400}天)，获取结束，当前时间={BAPI.timeshift(time.time())}"
+                    f"用户uid={self.uid}空间动态已超过时间限制"
+                    f"({effective_spare_time // 3600}小时)，获取结束，"
+                    f"当前时间={BAPI.timeshift(time.time())}"
                 )
                 break
             if cur_offset and cur_offset <= lot_user_info.latestFinishedOffset:
@@ -381,7 +439,8 @@ class BiliSpaceUserItem:
                 isPubLotUser=isPubLotUser,
             )
         )
-        if not secondRound:
+        if not secondRound and enable_second_round:
+            # 第二轮只是「补一遍发布抽奖用户」，增量轮只看最新页，跑它纯属浪费代理额度
             get_others_lot_log.debug(f"更新lot_user_info最终状态")
             await asyncio.create_task(
                 self.get_user_space_dynamic_id(
@@ -405,7 +464,7 @@ class BiliSpaceUserItem:
             )
         elif (
             n <= 50
-            and time.time() - time_list[-1] >= SpareTime
+            and time.time() - time_list[-1] >= effective_spare_time
             and secondRound == False
             and not isPubLotUser
         ):
@@ -489,6 +548,10 @@ class BiliSpaceUserItem:
         from Service.GetOthersLotDyn.core.bili_dynamic_item import BiliDynamicItem
 
         ret_list = []
+        # 本页解析出的原动态 id（按页面顺序、去重）：供「连续 K 条已入库」判断，
+        # 必须在这里按顺序收集 —— 页面里越靠前越新，越靠后越老。
+        page_orig_ids: list[int] = []
+        self._last_page_orig_ids = page_orig_ids
         try:
             data = space_req_dict.get("data") or {}
             items = data.get("items") or []
@@ -523,6 +586,12 @@ class BiliSpaceUserItem:
                             orig_dynamic_id_str
                             and orig_dynamic_item.get("type") != "DYNAMIC_TYPE_NONE"
                         ):
+                            try:
+                                orig_id_int = int(orig_dynamic_id_str)
+                            except (TypeError, ValueError):
+                                orig_id_int = 0
+                            if orig_id_int and orig_id_int not in page_orig_ids:
+                                page_orig_ids.append(orig_id_int)
                             orig_bili_dynamic_item = BiliDynamicItem(
                                 dynamic_id=orig_dynamic_id_str,
                                 dynamic_raw_resp=orig_single_dynamic_resp,

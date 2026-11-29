@@ -23,29 +23,38 @@ from Utils.推送.push_log import log_push_failure
 from Utils.数据库.SqlalchemyTool import sqlalchemy_model_2_dict
 
 
-def is_need_lot(lot_det: TLotdyninfo, get_dyn_ts: int) -> bool:
+def is_need_lot(lot_det: TLotdyninfo, get_dyn_ts: int = 0) -> bool:
     """过滤抽奖函数，只保留一般抽奖 最长大概是判断20天
 
     从 GetOthersLotDyn.__is_need_lot 提取的独立函数。
 
-    优化：缓存 time.time() 和各字段值，减少重复属性访问和系统调用
+    新鲜度口径（2.72.0 修正）：
+
+    - 时间基准一律用 ``now_ts - pub_ts``。此前用 ``get_dyn_ts``（上次采集时间），
+      而定时任务从不更新它（Redis 里还停在 2025-09-27），导致「2 小时豁免」恒真、
+      所有动态都跳过互动阈值判断；
+    - 发布 <= ``new_dyn_exempt_hours``（默认 6h）的新动态豁免互动阈值：
+      刚发布的抽奖还没攒到 20 条评论，按阈值过滤会把「当天发布」全部丢掉；
+    - 发布 > ``max_dyn_age_days``（默认 7d）直接丢弃，不再靠互动量兜底。
 
     :param lot_det: 抽奖动态信息
-    :param get_dyn_ts: 上次获取动态的时间戳
+    :param get_dyn_ts: 已废弃，仅保留位置参数兼容（时间判断改用当前时间）
     :return: True 表示需要保留，False 表示过滤掉
     """
     if lot_det.pubTime.year < 2000:
         return False
     now_ts = int(time.time())  # 缓存当前时间，避免多次调用
     pub_ts = int(lot_det.pubTime.timestamp())
+    age_seconds = now_ts - pub_ts
     official_verify = lot_det.isOfficialAccount
     lot_type = lot_det.officialLotType
     comment_count = lot_det.commentCount
     rep_count = lot_det.repostCount
+    cfg = settings.get_others_lot
 
     # 抽奖动态的源动态放宽到20天
     if lot_type == OfficialLotType.lot_dyn_origin_dyn.value:
-        if now_ts - pub_ts >= 20 * 24 * 3600:
+        if age_seconds >= 20 * 24 * 3600:
             return False
         return True
 
@@ -57,21 +66,29 @@ def is_need_lot(lot_det: TLotdyninfo, get_dyn_ts: int) -> bool:
     ]:
         return False
 
-    # 获取时间和发布时间间隔小于2小时的不按照评论转发数量过滤
-    if int(get_dyn_ts - pub_ts) <= 2 * 3600:
+    # 刚发布（默认 2 小时）的动态不按评论转发数量过滤
+    if age_seconds <= max(0, int(cfg.fast_publish_exempt_hours)) * 3600:
         return True
 
-    # 评论和转发数都少于20的过滤掉
-    if comment_count is not None and comment_count > 0:
+    # 发布太久（默认 7 天）直接丢弃
+    if age_seconds >= max(1, int(cfg.max_dyn_age_days)) * 24 * 3600:
+        return False
+
+    # 评论和转发数都少于 20 的过滤掉；但对 <= 6h 的新动态豁免（还没攒够互动量）
+    if (
+        age_seconds > max(0, int(cfg.new_dyn_exempt_hours)) * 3600
+        and comment_count is not None
+        and comment_count > 0
+    ):
         if int(comment_count) < 20 and int(rep_count) < 20:
             return False
 
     # 非官方号超过10天不抽，官方号放宽到15天
     if official_verify != 1:
-        if now_ts - pub_ts >= 10 * 24 * 3600:
+        if age_seconds >= 10 * 24 * 3600:
             return False
     else:
-        if now_ts - pub_ts >= 15 * 24 * 3600:
+        if age_seconds >= 15 * 24 * 3600:
             return False
     return True
 

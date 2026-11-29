@@ -9,7 +9,18 @@ from typing import List, Sequence, Optional, Tuple
 from pydantic import BaseModel
 
 from Service.MQ.base.MQClient.BiliLotDataPublisher import BiliLotDataPublisher
-from sqlalchemy import BigInteger, Row, select, and_, func, text, or_, exists, case
+from sqlalchemy import (
+    BigInteger,
+    Row,
+    select,
+    and_,
+    func,
+    text,
+    or_,
+    exists,
+    case,
+    literal_column,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from CONFIG import CONFIG
 from Utils.通用.dynamic_id_caculate import ts_2_fake_dynamic_id
@@ -42,6 +53,15 @@ class TargetUserItem(BaseModel):
     zero_output_rounds: int = 0
     # 入池时间（Unix 秒）：旧 Redis JSON 没有该字段，由 _enrich_user_info 首次回填
     added_ts: int = 0
+    # ===== 新鲜度产出（剔除 / 裁剪的主口径）=====
+    # 上一轮该用户贡献的「首次入库原动态数」与重复率（dup_ratio = 1 - new/total）
+    new_orig_count: int = 0
+    dup_ratio: float = 0.0
+    # 连续多少轮 new_orig=0 / dup_ratio 过高（连续到阈值即下线）
+    zero_new_orig_rounds: int = 0
+    high_dup_rounds: int = 0
+    # 是否「有效抽奖动态的 UP」：按其 up_uid 直接建的用户，空间按发布者口径解析
+    is_lot_up: bool = False
 
 
 class LotUserFetchStat(BaseModel):
@@ -49,11 +69,37 @@ class LotUserFetchStat(BaseModel):
 
     total：窗口内抓到的、原动态在 t_lotdyninfo 中的转发动态数
     lot：其中原动态被判定为抽奖的数量
+    new_orig / total_orig：窗口内去重原动态中「首次入库」的数量与总数
     """
 
     uid: int
     total: int = 0
     lot: int = 0
+    total_orig: int = 0
+    new_orig: int = 0
+
+    @property
+    def dup_ratio(self) -> float:
+        """重复率：库里已存在的原动态占比（0~1，无可统计动态时为 0）"""
+        if self.total_orig <= 0:
+            return 0.0
+        return max(0.0, 1.0 - self.new_orig / self.total_orig)
+
+
+class RoundNoveltyStat(BaseModel):
+    """单轮「新增原动态 / 重复率 / 发布→收录滞后」聚合指标"""
+
+    lot_round_id: int
+    total_orig: int = 0
+    new_orig: int = 0
+    distinct_up: int = 0
+    avg_lag_hours: float = 0.0
+
+    @property
+    def dup_ratio(self) -> float:
+        if self.total_orig <= 0:
+            return 0.0
+        return max(0.0, 1.0 - self.new_orig / self.total_orig)
 
 
 class GetOtherLotRedisManager(RedisManagerBase):
@@ -384,62 +430,19 @@ class __SqlHelper(SqlHelperBase):
         )
 
     @log_sql_retry_wrapper()
-    async def getUserLotHitStats(
-        self, uid_list: list[int | str], days: int = 7
-    ) -> list[LotUserFetchStat]:
-        """统计每个用户「自己空间里转发的原动态命中抽奖」的数量，用于剔除低产出用户。
-
-        口径说明：t_lotuserspaceresp 记录的是用户空间里抓到的动态（spaceOffset 为外层
-        转发动态 id，各用户互不冲突），通过 spaceRespJson.orig.id_str 关联 t_lotdyninfo，
-        判断该原动态是否为抽奖。这正是「参与者」的产出，而不是原动态作者（up_uid）。
-
-        时间窗口按「最近 days 轮」计算（正常每天一轮）：参与者的空间里大量是几天前
-        发布的抽奖动态，用原动态 pubTime 过滤会把「今天才被抓到的老抽奖」漏掉。
-
-        total 为 0 表示该用户在窗口内没有可统计的抓取记录（新用户或抓取失败），
-        调用方应跳过这类用户的剔除判断，避免误杀。
-        """
-        latest_round = select(func.max(TLotmaininfo.lotRound_id)).scalar_subquery()
-        async with self.async_session() as session:
-            stmt = (
-                select(
-                    TLotuserspaceresp.spaceUid,
-                    func.count(TLotuserspaceresp.spaceOffset).label("total"),
-                    func.coalesce(
-                        func.sum(
-                            case(
-                                (self._fetched_orig_lot_condition(), 1),
-                                else_=0,
-                            )
-                        ),
-                        0,
-                    ).label("lot"),
-                )
-                .join(
-                    TLotdyninfo,
-                    TLotdyninfo.dynId == self._space_orig_dyn_id_expr(),
-                )
-                .where(
-                    and_(
-                        TLotuserspaceresp.spaceUid.in_(uid_list),
-                        TLotuserspaceresp.dynLotRound_id > latest_round - days,
-                    )
-                )
-                .group_by(TLotuserspaceresp.spaceUid)
-            )
-            res = await session.execute(stmt)
-            return [
-                LotUserFetchStat(
-                    uid=int(row[0]), total=int(row[1]), lot=int(row[2])
-                )
-                for row in res.all()
-            ]
-
-    @log_sql_retry_wrapper()
     async def getUserLotHitStatsByRound(
         self, uid_list: list[int | str], lot_round_id: int
     ) -> list[LotUserFetchStat]:
-        """同 ``getUserLotHitStats``，但按轮次统计（用于用户列表的展示字段）"""
+        """按轮次统计每个用户「空间里转发的原动态命中抽奖」的数量。
+
+        口径说明：t_lotuserspaceresp 记录的是用户空间里抓到的动态（spaceOffset 为外层
+        转发动态 id，各用户互不冲突），通过 spaceRespJson.orig.id_str 关联 t_lotdyninfo，
+        判断该原动态是否为抽奖。
+
+        只用于用户列表的展示字段（``last_round_lot_count`` / ``last_round_total_count``）；
+        **剔除 / 裁剪口径已改为 new_orig / dup_ratio**（见
+        ``getUserOrigNoveltyStatsByRound``），不再用这里的命中数做淘汰判断。
+        """
         async with self.async_session() as session:
             stmt = (
                 select(
@@ -474,6 +477,247 @@ class __SqlHelper(SqlHelperBase):
                 )
                 for row in res.all()
             ]
+
+    @staticmethod
+    def _round_start_expr(lot_round_id: int):
+        """取某轮次的创建时间（标量子查询）：判断「动态是否本轮首次入库」的基准。
+
+        ``t_lotdyninfo.created_at`` 是**首次** merge 时写入的时间（merge 只覆盖
+        显式赋值过的字段，重复抓同一条动态不会刷新它），因此
+        ``created_at >= 轮次创建时间`` 就等于「本轮首次入库」。
+        """
+        return (
+            select(TLotmaininfo.created_at)
+            .where(TLotmaininfo.lotRound_id == lot_round_id)
+            .scalar_subquery()
+        )
+
+    @log_sql_retry_wrapper()
+    async def getUserOrigNoveltyStatsByRound(
+        self, uid_list: list[int | str], lot_round_id: int
+    ) -> list[LotUserFetchStat]:
+        """按轮次统计每个用户「去重原动态数 / 其中首次入库数」，用于剔除与裁剪。
+
+        口径（与基线一致）：用户在空间里转发出去的原动态（去重），
+        ``new_orig`` = 这些原动态里本轮首次入库的数量（原动态尚未入库也算新）。
+        ``dup_ratio = 1 - new_orig / total_orig``，即「库里已存在」的占比。
+
+        只统计原动态（``spaceRespJson.orig.id_str`` 非空）；纯原创动态不参与，
+        因为源池账号的产出就是「替我们翻到别人的新抽奖」。
+        """
+        if not uid_list:
+            return []
+        round_start = self._round_start_expr(lot_round_id)
+        orig_id_expr = self._space_orig_dyn_id_expr()
+        is_new = or_(
+            TLotdyninfo.created_at.is_(None),
+            TLotdyninfo.created_at >= round_start,
+        )
+        async with self.async_session() as session:
+            stmt = (
+                select(
+                    TLotuserspaceresp.spaceUid,
+                    func.count(func.distinct(orig_id_expr)).label("total_orig"),
+                    func.count(
+                        func.distinct(case((is_new, orig_id_expr)))
+                    ).label("new_orig"),
+                )
+                .outerjoin(
+                    TLotdyninfo,
+                    TLotdyninfo.dynId == orig_id_expr,
+                )
+                .where(
+                    and_(
+                        TLotuserspaceresp.spaceUid.in_(uid_list),
+                        TLotuserspaceresp.dynLotRound_id == lot_round_id,
+                    )
+                )
+                .group_by(TLotuserspaceresp.spaceUid)
+            )
+            res = await session.execute(stmt)
+            return [
+                LotUserFetchStat(
+                    uid=int(row[0]),
+                    total_orig=int(row[1] or 0),
+                    new_orig=int(row[2] or 0),
+                )
+                for row in res.all()
+            ]
+
+    @log_sql_retry_wrapper()
+    async def getUserAuthoredNewLotStatsByRound(
+        self, uid_list: list[int | str], lot_round_id: int
+    ) -> dict[int, int]:
+        """按轮次统计每个用户「自己发布、本轮首次入库的有效抽奖动态」数量。
+
+        补充 ``getUserOrigNoveltyStatsByRound`` 的盲区：按 up_uid 直接入池的发布者，
+        空间里没有转发，``orig`` 口径恒为 0；它们的产出体现在「自己发布的抽奖」
+        被本轮首次收录，因此单独统计，避免被当成零产出误剔除。
+        """
+        if not uid_list:
+            return {}
+        round_start = self._round_start_expr(lot_round_id)
+        async with self.async_session() as session:
+            stmt = (
+                select(TLotdyninfo.up_uid, func.count(TLotdyninfo.dynId))
+                .filter(
+                    and_(
+                        TLotdyninfo.up_uid.in_(uid_list),
+                        TLotdyninfo.created_at >= round_start,
+                        self._is_lot_condition(),
+                    )
+                )
+                .group_by(TLotdyninfo.up_uid)
+            )
+            res = await session.execute(stmt)
+            return {int(row[0]): int(row[1]) for row in res.all() if row[0] is not None}
+
+    @log_sql_retry_wrapper()
+    async def getRoundNoveltyStats(self, lot_round_id: int) -> RoundNoveltyStat:
+        """聚合单轮指标：去重 orig / 新增 orig / dup_ratio / 覆盖 UP 数 / 收录滞后。
+
+        - ``new_orig`` / ``total_orig`` 口径同 ``getUserOrigNoveltyStatsByRound``；
+        - ``distinct_up``：本轮翻到的原动态涉及多少个不同的 UP（源池覆盖广度）；
+        - ``avg_lag_hours``：本轮新入库的**抽奖**动态从发布到收录的平均小时数。
+        """
+        round_start = self._round_start_expr(lot_round_id)
+        orig_id_expr = self._space_orig_dyn_id_expr()
+        is_new = or_(
+            TLotdyninfo.created_at.is_(None),
+            TLotdyninfo.created_at >= round_start,
+        )
+        async with self.async_session() as session:
+            stmt = (
+                select(
+                    func.count(func.distinct(orig_id_expr)).label("total_orig"),
+                    func.count(
+                        func.distinct(case((is_new, orig_id_expr)))
+                    ).label("new_orig"),
+                    func.count(func.distinct(TLotdyninfo.up_uid)).label("distinct_up"),
+                )
+                .outerjoin(
+                    TLotdyninfo,
+                    TLotdyninfo.dynId == orig_id_expr,
+                )
+                .where(TLotuserspaceresp.dynLotRound_id == lot_round_id)
+            )
+            row = (await session.execute(stmt)).first()
+            lag_stmt = select(
+                func.avg(
+                    func.timestampdiff(
+                        literal_column("SECOND"),
+                        TLotdyninfo.pubTime,
+                        TLotdyninfo.created_at,
+                    )
+                )
+            ).filter(
+                and_(
+                    TLotdyninfo.dynLotRound_id == lot_round_id,
+                    TLotdyninfo.created_at >= round_start,
+                    self._is_lot_condition(),
+                )
+            )
+            lag_seconds = (await session.execute(lag_stmt)).scalar()
+        total_orig = int(row[0] or 0) if row else 0
+        new_orig = int(row[1] or 0) if row else 0
+        distinct_up = int(row[2] or 0) if row else 0
+        return RoundNoveltyStat(
+            lot_round_id=lot_round_id,
+            total_orig=total_orig,
+            new_orig=new_orig,
+            distinct_up=distinct_up,
+            avg_lag_hours=round(float(lag_seconds or 0) / 3600, 2),
+        )
+
+    @log_sql_retry_wrapper()
+    async def getUserUpCoverage(
+        self, uid_list: list[int | str], days: int = 3
+    ) -> dict[int, set[int]]:
+        """统计每个源账号在最近 N 轮里「翻到了哪些 UP 的原动态」，用于多样性惩罚。
+
+        返回 ``{uid: {up_uid, ...}}``：两个账号的 UP 覆盖集合越接近（Jaccard 越高），
+        说明它们在翻同一批人，裁剪时应优先保留覆盖不同的账号。
+        """
+        if not uid_list:
+            return {}
+        latest_round = select(func.max(TLotmaininfo.lotRound_id)).scalar_subquery()
+        async with self.async_session() as session:
+            stmt = (
+                select(
+                    TLotuserspaceresp.spaceUid,
+                    TLotdyninfo.up_uid,
+                )
+                .outerjoin(
+                    TLotdyninfo,
+                    TLotdyninfo.dynId == self._space_orig_dyn_id_expr(),
+                )
+                .where(
+                    and_(
+                        TLotuserspaceresp.spaceUid.in_(uid_list),
+                        TLotuserspaceresp.dynLotRound_id > latest_round - days,
+                        TLotdyninfo.up_uid.isnot(None),
+                        TLotdyninfo.up_uid > 0,
+                    )
+                )
+                .group_by(TLotuserspaceresp.spaceUid, TLotdyninfo.up_uid)
+            )
+            res = await session.execute(stmt)
+            coverage: dict[int, set[int]] = {}
+            for row in res.all():
+                coverage.setdefault(int(row[0]), set()).add(int(row[1]))
+            return coverage
+
+    @log_sql_retry_wrapper()
+    async def getRecentLotUpUids(
+        self, days: int = 7, limit: int = 10
+    ) -> list[tuple[int, str]]:
+        """取最近 N 天有效抽奖动态的 UP（按最近发布排序），作为第一优先候选来源。
+
+        源池长期封闭的直接原因是「只抓转发者」：一处抽奖被 60 个源账号共同转发，
+        翻来翻去都是同一批原动态。直接把「抽奖发布者」加入源池，才能引入新的
+        up_uid 覆盖。返回 ``[(up_uid, author_name), ...]``。
+        """
+        cutoff_time = datetime.fromtimestamp(int(time.time()) - days * 86400)
+        async with self.async_session() as session:
+            stmt = (
+                select(
+                    TLotdyninfo.up_uid,
+                    func.max(TLotdyninfo.authorName).label("author"),
+                    func.max(TLotdyninfo.pubTime).label("latest_pub"),
+                )
+                .filter(
+                    and_(
+                        self._is_lot_condition(),
+                        TLotdyninfo.pubTime >= cutoff_time,
+                        TLotdyninfo.up_uid.isnot(None),
+                        TLotdyninfo.up_uid > 0,
+                    )
+                )
+                .group_by(TLotdyninfo.up_uid)
+                .order_by(func.max(TLotdyninfo.pubTime).desc())
+                .limit(limit)
+            )
+            res = await session.execute(stmt)
+            return [
+                (int(row[0]), str(row[1] or ""))
+                for row in res.all()
+                if row[0] is not None
+            ]
+
+    @log_sql_retry_wrapper()
+    async def get_existing_dyn_ids(
+        self, dyn_ids: Sequence[int | str]
+    ) -> set[int]:
+        """批量判断动态是否已入库（主键 IN，只取 dynId 小字段）。
+
+        用于空间翻页的「提前停止」：连续 K 条 orig 都已在库里，说明后续都是老数据。
+        """
+        if not dyn_ids:
+            return set()
+        async with self.async_session() as session:
+            stmt = select(TLotdyninfo.dynId).filter(TLotdyninfo.dynId.in_(dyn_ids))
+            res = await session.execute(stmt)
+            return {int(x) for x in res.scalars().all()}
 
     @log_sql_retry_wrapper()
     async def getUserLotStatsByRound(
