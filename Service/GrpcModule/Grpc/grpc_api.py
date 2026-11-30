@@ -43,6 +43,7 @@ from Utils.推送.PushMe import a_push_error
 from log.base_log import BiliGrpcApi_logger, Voucher352_logger
 from Service.GrpcModule.Models.CustomRequestErrorModel import Request352Error
 from Service.GrpcModule.Models.GrpcApiBaseModel import MetaDataWrapper
+from Utils.GrpcUtils.metadata.device_env import DeviceEnv
 from Utils.GrpcUtils.metadata.device_pool import get_pool
 from Utils.GrpcUtils.metadata.makeMetaData import (
     make_metadata,
@@ -438,13 +439,20 @@ class BiliGrpc:
                 device=metadat_basic_info.device,
             )
             self.metadata_list.append(metadata)
-            # 回写设备：本次请求可能让它学到了新的 region 等信息（失败不影响主流程）
-            try:
-                await asyncio.wait_for(get_pool().save(device), timeout=10)
-            except Exception as pool_err:
-                self.grpc_api_any_log.error(
-                    f"设备池回写失败：{type(pool_err).__name__} {pool_err}"
-                )
+            # 回写设备：本次请求可能让它学到了新的 region 等信息（失败不影响主流程）。
+            # 池取设备失败会降级为 make_metadata 内部新建（device is None），此时回写的是
+            # 「本次实际使用的那台设备」（metadat_basic_info.device），下次仍能从池里复用，
+            # 绝不能拿 None 去 save（历史日志：AttributeError 'NoneType' ... 'buvid'）。
+            write_back_device = device or metadat_basic_info.device
+            if isinstance(write_back_device, DeviceEnv):
+                try:
+                    await asyncio.wait_for(
+                        get_pool().save(write_back_device), timeout=10
+                    )
+                except Exception as pool_err:
+                    self.grpc_api_any_log.error(
+                        f"设备池回写失败：{type(pool_err).__name__} {pool_err}"
+                    )
         # self.grpc_api_any_log.debug(f'当前metadata池数量：{len(self.metadata_list)}')
         return metadata
 

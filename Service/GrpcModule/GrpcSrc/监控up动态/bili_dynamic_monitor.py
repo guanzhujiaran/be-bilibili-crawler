@@ -350,6 +350,9 @@ def _monitor_state_dir() -> str:
 
 
 class BiliSpaceMonitor:
+    #: 「空响应」告警的限流间隔（秒）：同一个 up 每小时最多一条，避免每轮都刷屏
+    _EMPTY_RESP_WARN_INTERVAL = 3600
+
     def __init__(self):
         self.dir_path = _monitor_state_dir()
         os.makedirs(self.dir_path, exist_ok=True)
@@ -382,9 +385,20 @@ class BiliSpaceMonitor:
         self.grpc_api = bili_grpc
         # 间隔时间默认 3 分钟，一天总共 20 * 24 = 480 次，间隔比较适中
         self.sep_time = CONFIG.space_monitor.interval_seconds
+        # 空响应告警的限流时间戳（uid → 上次告警时刻）
+        self._empty_resp_warn_ts: dict[str, float] = {}
 
     def _state_path(self) -> str:
         return os.path.join(self.dir_path, "monitor_uid_list.json")
+
+    def _should_warn_empty_response(self, uid: str) -> bool:
+        """空响应告警限流：同一个 up 每个窗口最多告警一次（``_pull_once`` 会被反复调用）。"""
+        now = time.time()
+        last = self._empty_resp_warn_ts.get(uid, 0.0)
+        if now - last < self._EMPTY_RESP_WARN_INTERVAL:
+            return False
+        self._empty_resp_warn_ts[uid] = now
+        return True
 
     def timeshift(self, timestamp):
         local_time = time.localtime(timestamp)
@@ -450,6 +464,17 @@ class BiliSpaceMonitor:
             return None
         if not isinstance(resp, dict):
             log.warning(f"拉取 up={uid} 空间动态返回非预期结构，本轮跳过")
+            return None
+        if not resp:
+            # 空响应 ``{}``：既没有 code 也没有 list，属于「本轮没有可返回的内容」，
+            # 与业务错误（风控 / cookie 失效）区分开：
+            # - 已有基线 → 按「本轮无动态」返回 []，不推送、不改基线；
+            # - 还没有基线 → 返回 None（跳过本轮），否则首轮会被错误地建成空集，
+            #   下一条历史动态就会被当成新动态推送。
+            if self._known_dynamic_ids(uid):
+                return []
+            if self._should_warn_empty_response(uid):
+                log.warning(f"拉取 up={uid} 空间动态返回空响应，本轮按无动态处理")
             return None
         resp_list = resp.get("list")
         if resp_list is None:

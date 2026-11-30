@@ -32,6 +32,9 @@ DEVICE_LRU_KEY = "bili:devices:lru"
 DEVICE_RISK_PREFIX_KEY = "bili:device:risk_prefixes:"
 # 池子上限：超过就按 LRU 淘汰最久未使用的设备
 DEFAULT_MAX_DEVICES = 500
+#: ``acquire()`` 单次取设备的最大尝试次数：池子再大也不会在一次取设备上空转太久
+#: （历史 bug：``while True`` 遇到孤儿 member 会无限 ZRANDMEMBER，直到调用方超时）
+ACQUIRE_MAX_ATTEMPTS = 20
 
 
 class DevicePool(RedisManagerBase):
@@ -51,17 +54,38 @@ class DevicePool(RedisManagerBase):
     def _key(buvid: str) -> str:
         return f"{DEVICE_KEY_PREFIX}{buvid}"
 
-    async def save(self, device: DeviceEnv, trim: bool = True) -> None:
-        """保存设备并更新其"最后使用时间"；必要时按上限淘汰。"""
+    async def save(self, device: DeviceEnv | None, trim: bool = True) -> None:
+        """保存设备并更新其"最后使用时间"；必要时按上限淘汰。
+
+        ``device`` 允许为空：调用方在「池取设备失败 → 降级新建」时也会回写一次，
+        这里对非 :class:`DeviceEnv` 直接短路，避免 ``None.buvid`` 抛 AttributeError
+        （历史线上日志：``设备池回写失败：AttributeError 'NoneType' object has no
+        attribute 'buvid'``）。
+        """
+        if not isinstance(device, DeviceEnv):
+            BiliGrpcApi_logger.debug(
+                f"设备池回写跳过：不是 DeviceEnv（{type(device).__name__}）"
+            )
+            return
         await self._set(self._key(device.buvid), json.dumps(device.to_dict()))
         await self._zadd(DEVICE_LRU_KEY, {device.buvid: int(time.time())})
         if trim:
             await self.trim()
 
     async def get(self, buvid: str) -> DeviceEnv | None:
-        """按 buvid 取设备；不存在或数据损坏时返回 None（损坏的顺手删掉）。"""
+        """按 buvid 取设备；不存在或数据损坏时返回 None（损坏的顺手删掉）。
+
+        设备 key 缺失时**同时把 LRU 成员剔除**（孤儿自愈）：Redis 淘汰 / 手工清理 /
+        旧版本写入中断都会留下「zset 有 member、设备本体不在」的孤儿，留在池子里只会
+        让 :meth:`acquire` 反复抽到空设备。
+        """
         raw = await self._get(self._key(buvid))
         if not raw:
+            await self._zrem(DEVICE_LRU_KEY, buvid)
+            BiliGrpcApi_logger.warning(
+                f"设备池 LRU 成员 {buvid} 缺少设备数据（{self._key(buvid)} 不存在），"
+                f"已从设备池剔除"
+            )
             return None
         try:
             return DeviceEnv.from_dict(json.loads(raw))
@@ -168,8 +192,16 @@ class DevicePool(RedisManagerBase):
         build: int = 9130500,
         channel: str | None = None,
     ) -> DeviceEnv:
-        """优先从池里随机复用一台；池空（或取到的数据坏了）则新建一台并入池。"""
-        while True:
+        """优先从池里随机复用一台；池空（或取到的数据坏了）则新建一台并入池。
+
+        尝试次数**有界**（``max(1, min(size, ACQUIRE_MAX_ATTEMPTS))``）：历史上这里是
+        ``while True``，一旦 zset 里残留孤儿 member（设备 key 不存在 / 数据损坏），
+        ZRANDMEMBER 会一直抽到同一台空设备、永远走不到下面「新建」分支
+        （线上表现：3 秒发出 3159 次 ZRANDMEMBER 后被调用方 TimeoutError 掐掉）。
+        每次 :meth:`get` 都会把孤儿 member 剔除，所以重试次数就是「最多清掉几台坏设备」。
+        """
+        attempts = max(1, min(await self.size(), ACQUIRE_MAX_ATTEMPTS))
+        for _ in range(attempts):
             buvid = await self._zrandmember(DEVICE_LRU_KEY, count=1)
             if isinstance(buvid, (list, tuple)):
                 buvid = buvid[0] if buvid else None
