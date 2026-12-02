@@ -62,6 +62,10 @@ class BreakerSnapshot(BaseModel):
 
     state: ProxyCircuitState = Field(default=ProxyCircuitState.CLOSED)
     consecutive_pool_failures: int = Field(default=0, description="连续代理池级失败次数")
+    pool_failures_in_window: int = Field(
+        default=0,
+        description="滑动窗口内的代理池级失败次数（并发成功会清零连续计数，这里是第二道触发依据）",
+    )
     samples: int = Field(default=0, description="成功率窗口内的样本数")
     success_rate: float = Field(default=0.0, description="成功率窗口内的成功率（0~1）")
     open_count: int = Field(default=0, description="本轮连续熔断次数（用于退避递增）")
@@ -113,6 +117,10 @@ class ProxyCircuitBreaker:
         # CPU 计算占用事件循环（async 函数里的纯计算同样会阻塞 loop）。
         self._window_ok = 0
         self._last_open_log_ts = 0.0
+        # 池级失败的时间戳（滑动窗口）：
+        # 只用「连续计数」时，多 worker 并发下任何一次成功都会把计数清零，
+        # 实测 913 次池级失败仍然一次都没熔断（2026-12-02）。窗口计数是第二道触发条件。
+        self._pool_fail_window: deque[float] = deque()
 
     # region 观测
     @property
@@ -127,6 +135,22 @@ class ProxyCircuitBreaker:
     @property
     def is_open(self) -> bool:
         return self._state is ProxyCircuitState.OPEN
+
+    @property
+    def consecutive_pool_failures(self) -> int:
+        return self._consecutive_pool_failures
+
+    @property
+    def pool_failures_in_window(self) -> int:
+        """窗口内池级失败次数（读时顺带裁剪，保持 O(1)）。"""
+        self._prune_pool_fail_window(self._clock())
+        return len(self._pool_fail_window)
+
+    def remaining_seconds(self) -> float:
+        """距离半开探测还需等待的秒数（非 OPEN 时返回 0）。"""
+        if self._state is not ProxyCircuitState.OPEN:
+            return 0.0
+        return max(0.0, self._opened_until - self._clock())
 
     def _logger(self):
         return self._log
@@ -181,6 +205,18 @@ class ProxyCircuitBreaker:
                 if success:
                     self._window_ok = max(0, self._window_ok - 1)
 
+    def _prune_pool_fail_window(self, now: float) -> None:
+        """裁剪池级失败窗口：deque 按时间递增，只从左侧弹出过期项（O(1)）。"""
+        window = max(
+            0.0, float(getattr(self.cfg, "pool_failure_window_seconds", 300.0))
+        )
+        if window <= 0:
+            self._pool_fail_window.clear()
+            return
+        cutoff = now - window
+        while self._pool_fail_window and self._pool_fail_window[0] < cutoff:
+            self._pool_fail_window.popleft()
+
     async def snapshot(self) -> BreakerSnapshot:
         """熔断状态快照（异步接口：显式让出一次事件循环，避免调用方同步阻塞）。
 
@@ -198,6 +234,7 @@ class ProxyCircuitBreaker:
         return BreakerSnapshot(
             state=self._state,
             consecutive_pool_failures=self._consecutive_pool_failures,
+            pool_failures_in_window=len(self._pool_fail_window),
             samples=samples,
             success_rate=round(rate, 4),
             open_count=self._open_count,
@@ -244,6 +281,8 @@ class ProxyCircuitBreaker:
         self._prune_window(now)
         if pool_level:
             self._consecutive_pool_failures += 1
+            self._pool_fail_window.append(now)
+            self._prune_pool_fail_window(now)
         if self._state is ProxyCircuitState.HALF_OPEN:
             self._open(f"半开探测失败：{reason}")
             return
@@ -256,6 +295,15 @@ class ProxyCircuitBreaker:
                     f"（阈值 {threshold}），最后一次：{reason}"
                 )
                 return
+            # 第二道触发条件：窗口内池级失败次数（不受「中间夹一次成功」影响）
+            window_hits = len(self._pool_fail_window)
+            if threshold > 0 and window_hits >= threshold:
+                self._open(
+                    f"{self.cfg.pool_failure_window_seconds:.0f}s 内 {window_hits} 次"
+                    f"代理池级失败（阈值 {threshold}，连续计数被成功打断但故障持续），"
+                    f"最后一次：{reason}"
+                )
+                return
             min_samples = max(1, int(self.cfg.min_samples))
             if samples >= min_samples and rate < float(self.cfg.min_success_rate):
                 self._open(
@@ -266,6 +314,14 @@ class ProxyCircuitBreaker:
     def _release_probe(self) -> None:
         if self._probes_in_flight > 0:
             self._probes_in_flight -= 1
+
+    def release_probe(self) -> None:
+        """归还一个半开探测名额（调用方拿到名额但最终没有发请求时必须调用）。
+
+        例如：``wait_until_ready`` 抢到名额后，熔断器又被别的探测失败打回 OPEN，
+        调用方于是跳过取数 —— 不归还名额就会占着 ``probe_limit`` 直到租约过期。
+        """
+        self._release_probe()
 
     def _cooldown_seconds(self) -> float:
         low = max(1.0, float(self.cfg.open_seconds_min))
@@ -282,12 +338,20 @@ class ProxyCircuitBreaker:
         self._probes_in_flight = 0
         self._last_open_log_ts = now
         samples, rate = self._window_stats(now)
-        self._log_warning(
+        message = (
             f"代理池熔断开启：{reason}；暂停取数与重试 {cooldown:.0f}s"
             f"（第 {self._open_count} 次，成功 {rate:.0%}/{samples} 次样本，"
-            f"连续池级失败 {self._consecutive_pool_failures}）；"
+            f"连续池级失败 {self._consecutive_pool_failures}，"
+            f"窗口内池级失败 {len(self._pool_fail_window)}）；"
             f"退避到期后进入半开探测，连续 {self.cfg.probe_successes} 次成功才恢复"
         )
+        # 只有**本轮第一次**熔断打 WARNING：半开探测失败会反复重新熔断，
+        # 每次都打 WARNING 会让「熔断开启」在日志里刷成几十条，
+        # 反而看不出「到底开了几次」（验收要求：一次事故只出现一次）。
+        if self._open_count <= 1:
+            self._log_warning(message)
+        else:
+            self._log_info(f"{message}（本轮第 {self._open_count} 次熔断，降级为 INFO）")
 
     def _enter_half_open(self) -> None:
         self._state = ProxyCircuitState.HALF_OPEN
@@ -307,6 +371,7 @@ class ProxyCircuitBreaker:
         self._probe_successes = 0
         self._probes_in_flight = 0
         self._consecutive_pool_failures = 0
+        self._pool_fail_window.clear()
         self._log_warning("代理池熔断解除：半开探测连续成功，恢复正常取数（失败计数已清零）")
 
     # endregion

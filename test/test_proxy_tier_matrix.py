@@ -107,7 +107,7 @@ async def test_pool_only_never_touches_local_exit(monkeypatch) -> None:
     async def _local(*args, **kwargs):
         raise AssertionError("pool_only 请求不允许走自建出口")
 
-    async def _pool(tier):
+    async def _pool(tier, allow_cold_probe=False):
         pool_calls.append(tier)
         return pool_proxy
 
@@ -133,7 +133,7 @@ async def test_custom_proxy_falls_back_to_fast_pool_when_local_unavailable(
     async def _local(tier, request_conf=None):
         return LocalExitGate(reason="自建出口本次失败")
 
-    async def _pool(tier):
+    async def _pool(tier, allow_cold_probe=False):
         pool_calls.append(tier)
         return pool_proxy
 

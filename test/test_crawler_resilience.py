@@ -256,6 +256,54 @@ async def test_half_open_probe_lease_releases_leaked_slot():
     assert (await breaker.snapshot()).probes_in_flight == 1
 
 
+async def test_breaker_opens_on_window_pool_failures_despite_successes():
+    """连续计数被「夹在中间的成功」清零时，窗口内池级失败达标仍必须熔断。
+
+    2026-12-02 事故：913 次池级失败、零次熔断 —— 多 worker 并发下任何一次成功
+    都会把 ``consecutive_pool_failures`` 清零，连续计数永远到不了阈值。
+    """
+    clock = _FakeClock(0.0)
+    config = CrawlerBreakerConfig(
+        enabled=True,
+        consecutive_proxy_failures=3,
+        pool_failure_window_seconds=300.0,
+        window_seconds=1000.0,
+        min_samples=1000,
+        min_success_rate=0.0,
+        open_seconds_min=10.0,
+        open_seconds_max=20.0,
+        log_interval=1.0,
+    )
+    log = _FakeLog()
+    breaker = ProxyCircuitBreaker("window", config, log, clock=clock)
+
+    for _ in range(2):
+        await breaker.record_failure("重试预算耗尽", pool_level=True)
+        await breaker.record_success()  # 并发成功：连续计数被清零
+    assert breaker.state is ProxyCircuitState.CLOSED
+
+    await breaker.record_failure("重试预算耗尽", pool_level=True)
+    assert breaker.state is ProxyCircuitState.OPEN
+    assert (await breaker.snapshot()).pool_failures_in_window == 3
+    assert sum("熔断开启" in msg for msg in log.warnings) == 1
+
+
+async def test_breaker_open_warning_only_once_per_episode():
+    """一次事故只应出现一次「熔断开启」WARNING：半开探测失败重新熔断降级为 INFO。"""
+    clock = _FakeClock(0.0)
+    breaker, log = _breaker(clock)
+    for _ in range(3):
+        await breaker.record_failure("重试预算耗尽", pool_level=True)
+    assert sum("熔断开启" in msg for msg in log.warnings) == 1
+
+    clock.now += 10.5
+    await breaker.wait_until_ready()  # 占用探测名额 → 半开
+    await breaker.record_failure("探测失败", pool_level=True)  # 再次熔断
+    assert breaker.state is ProxyCircuitState.OPEN
+    assert sum("熔断开启" in msg for msg in log.warnings) == 1, log.warnings
+    assert sum("熔断开启" in msg for msg in log.infos) == 1, log.infos
+
+
 async def test_breaker_opens_on_low_success_rate():
     config = CrawlerBreakerConfig(
         enabled=True,

@@ -37,6 +37,7 @@ from Service.GrpcModule.Models.CustomRequestErrorModel import (
     Request412Error,
     Request352Error,
     RequestKnownError,
+    RequestProxyDeadError,
     RequestProxyNetworkError,
     RequestProxyResponseError,
     RequestProxyUnavailableError,
@@ -65,6 +66,7 @@ from Utils.代理.数据库操作.ProxyCommOp import get_available_proxy_detaile
 from Utils.代理.数据库操作.ProxyEvent import (
     handle_proxy_412,
     handle_proxy_352,
+    handle_proxy_dead,
     handle_proxy_request_fail,
     handle_proxy_succ,
 )
@@ -145,6 +147,9 @@ class LocalExitGate:
     reason: str = ""
     channel: str = ""
     qps: float = 0.0
+    #: 该通道已知的恢复时间（unix 秒；0 = 未知）。冷却中被挡时由
+    #: ``prefix_cooldown_until`` 填充，供上层 fail-fast 带上到期时间。
+    retry_after_ts: int = 0
 
 
 class LocalExitGateStats(BaseModel):
@@ -401,7 +406,10 @@ class RequestWithProxy:
             )
 
         if prefix and self._check_risk_cooldown(request_conf):
-            cooling = await proxy_health_store.is_prefix_cooling(prefix, scope)
+            # 与 is_prefix_cooling 同样是单次 HGET，但带回**到期时间**：
+            # 上层 fail-fast 时能把「什么时候再试」写进异常，而不是让调用方空等重试预算。
+            cooling_until = await proxy_health_store.prefix_cooldown_until(prefix, scope)
+            cooling = cooling_until > 0
             # 冷却开始 / 结束各一条 WARNING（状态迁移才打，不刷屏）
             self._note_local_exit_gate(
                 cooling,
@@ -410,14 +418,20 @@ class RequestWithProxy:
             )
             if cooling:
                 self._local_gate_stats.blocked_risk_cooldown += 1
+                remain = max(0, cooling_until - int(time.time()))
                 self._warn_local_gate(
-                    f"自建出口前缀 {prefix} 在风控域 {scope_name} 处于风控冷却中，本次不使用"
+                    f"自建出口前缀 {prefix} 在风控域 {scope_name} 处于风控冷却中"
+                    f"（到期 {self._timeshift(cooling_until)}，剩余 {remain}s），本次不使用"
                     f"（不换地址绕 412/352，等该接口的冷却自然到期）"
                 )
                 return LocalExitGate(
-                    reason=f"自建出口前缀 {prefix} 在风控域 {scope_name} 处于风控冷却中",
+                    reason=(
+                        f"自建出口前缀 {prefix} 在风控域 {scope_name} 处于风控冷却中"
+                        f"（到期 {self._timeshift(cooling_until)}，剩余 {remain}s）"
+                    ),
                     channel=channel,
                     qps=qps,
+                    retry_after_ts=cooling_until,
                 )
 
         # qps<=0 = 业务通道不限速：跳过 Redis 计数，也不产生 blocked_quota / 配额告警
@@ -437,45 +451,58 @@ class RequestWithProxy:
             )
         return LocalExitGate(proxy=proxy, channel=channel, qps=qps)
 
-    async def _pool_proxy(self, tier: ProxyTier) -> ProxyTab | None:
+    async def _pool_proxy(
+        self, tier: ProxyTier, allow_cold_probe: bool = False
+    ) -> ProxyTab | None:
         """从代理池按档位取一条（池内已按前缀去重 / 配额）。
 
         同时把本次选择的**诊断计数**写进 ``ContextVar``：任务级排除 / 段冷却 /
         fast 闸门各挡掉多少条，供 ``_unavailable_error`` 给出真实归因。
+
+        :param allow_cold_probe: 显式探活才允许取 cold（未验证）代理，默认不允许。
         """
         proxy, stats = await get_available_proxy_detailed(
-            tier=tier, exclude=excluded_proxy_keys()
+            tier=tier,
+            exclude=excluded_proxy_keys(),
+            allow_cold_probe=allow_cold_probe,
         )
         _pool_diag_ctx.set(stats)
         return proxy
 
     async def _local_exit_state(
         self, scope: str | None = None
-    ) -> tuple[bool, str]:
-        """自建出口（专线）当前状态：``(是否可用, 人话原因)``。
+    ) -> tuple[bool, str, int]:
+        """自建出口（专线）当前状态：``(是否可用, 人话原因, 冷却到期 unix 秒)``。
 
         用于把「出口不可用」与「池子没货」两类故障在异常信息里彻底分开
         （历史文案把两者合成一句，线上只能看到「没有可用代理」，无法判断该修哪边）。
+        第三个返回值只在「风控冷却中」时非 0，用来给 fail-fast 带上恢复时间。
         """
         cfg = CONFIG.proxy_health
         scope_name = scope_label(scope)
         local_addr = (CONFIG.my_ipv6_addr or "").strip()
         if not local_addr:
-            return False, "自建出口未配置（CONFIG.my_ipv6_addr 为空）"
+            return False, "自建出口未配置（CONFIG.my_ipv6_addr 为空）", 0
         proxy_key = to_proxy_key(CONFIG.custom_proxy) or local_addr
         prefix = proxy_prefix_of(proxy_key)
-        if prefix and await proxy_health_store.is_prefix_cooling(prefix, scope):
+        cooling_until = (
+            await proxy_health_store.prefix_cooldown_until(prefix, scope) if prefix else 0
+        )
+        if cooling_until > 0:
+            remain = max(0, cooling_until - int(time.time()))
             return (
                 False,
                 f"自建出口在风控域 {scope_name} 风控冷却中"
-                f"（前缀 {prefix}，冷却期内不换地址绕行；其他接口不受影响）",
+                f"（前缀 {prefix}，到期 {self._timeshift(cooling_until)}，剩余 {remain}s；"
+                f"冷却期内不换地址绕行，其他接口不受影响）",
+                cooling_until,
             )
         quota = (
             f"QPS 配额 {cfg.local_ipv6_qps:g}/s 已满"
             if cfg.local_ipv6_qps > 0
             else "QPS 配额不限"
         )
-        return True, f"自建出口未取到（{quota}；本任务内已失败或前缀被排除）"
+        return True, f"自建出口未取到（{quota}；本任务内已失败或前缀被排除）", 0
 
     async def _unavailable_error(
         self,
@@ -492,7 +519,7 @@ class RequestWithProxy:
         「候选全部被本任务排除」拼在一起（自相矛盾）。按 tier + scope 给出：
         fast 闸门挡掉多少（ewma / 冷却 / 在途）、段冷却挡掉多少、本任务排除多少。
         """
-        local_ok, local_reason = await self._local_exit_state(scope)
+        local_ok, local_reason, retry_after_ts = await self._local_exit_state(scope)
         counts = await proxy_health_store.get_counts()
         scope_name = scope_label(scope)
         pool_empty = (counts.prefix_hot + counts.prefix_warm) <= 0
@@ -535,8 +562,16 @@ class RequestWithProxy:
         )
         if extra:
             message += f"；{extra}"
+        if retry_after_ts > 0:
+            message += (
+                f"；已知最早恢复时间 {self._timeshift(retry_after_ts)}"
+                f"（剩余 {max(0, retry_after_ts - int(time.time()))}s）"
+            )
         return RequestProxyUnavailableError(
-            message, tier=tier.value, reason=reason
+            message,
+            tier=tier.value,
+            reason=reason,
+            retry_after_ts=retry_after_ts,
         )
 
     @staticmethod
@@ -573,7 +608,10 @@ class RequestWithProxy:
         )
         self._warn_local_gate(message)
         return RequestProxyUnavailableError(
-            message, tier=tier.value, reason=reason
+            message,
+            tier=tier.value,
+            reason=reason,
+            retry_after_ts=gate.retry_after_ts,
         )
 
     async def _select_proxy(
@@ -623,6 +661,8 @@ class RequestWithProxy:
         抛 ``RequestProxyUnavailableError`` 让上层快速失败 / 延迟重入队，后台补池照常进行。
         """
         cfg = CONFIG.proxy_health
+        # cold（未验证）代理只有显式探活才放进来：全局开关用于「池子刚建立」的过渡期
+        allow_cold_probe = bool(request_conf.allow_cold_probe or cfg.cold_probe_enabled)
 
         # 只要池、不走自建出口：GetOthersLotDyn 这类必须换 IP 的批量任务。
         # 池空时明确失败，不回落自建出口（否则又会变成固定出口高频请求）。
@@ -632,7 +672,7 @@ class RequestWithProxy:
             and not request_conf.local_exit_only
             and not request_conf.is_use_custom_proxy
         ):
-            proxy = await self._pool_proxy(tier)
+            proxy = await self._pool_proxy(tier, allow_cold_probe)
             if proxy is not None:
                 return proxy, False
             raise await self._unavailable_error(
@@ -655,7 +695,7 @@ class RequestWithProxy:
                     extra="按配置 local_ipv6_cooling_pool_fallback=false，不降级到代理池",
                     scope=scope,
                 )
-            fallback = await self._pool_proxy(tier)
+            fallback = await self._pool_proxy(tier, allow_cold_probe)
             if fallback is not None:
                 self._local_gate_stats.degraded_to_pool += 1
                 self._local_exit_degraded_in_cooldown += 1
@@ -684,7 +724,7 @@ class RequestWithProxy:
             if gate.proxy is not None:
                 return gate.proxy, True
 
-        proxy = await self._pool_proxy(tier)
+        proxy = await self._pool_proxy(tier, allow_cold_probe)
         if proxy is not None:
             return proxy, False
 
@@ -759,6 +799,46 @@ class RequestWithProxy:
                 if prefix:
                     await proxy_health_store.release_prefix_in_flight(prefix)
 
+    @staticmethod
+    def _parse_json_body(
+        req, req_text: str, proxy_key: str, local_tag: str
+    ) -> dict | list:
+        """解析响应体；空 body / 非 JSON / 非对象-数组一律判「该代理已死」。
+
+        免费代理返回错误页、空包、纯文本是最常见的形态（2026-12-02：933 次失败的
+        异常主体全是 ``JSONDecodeError: unexpected character``）。它既不是业务错误，
+        也不是「上游返回真实错误」，只能说明这条出口不可用 —— 因此抛
+        ``RequestProxyDeadError``，由 ``request_wrapper`` 立即换代理，**不消耗**
+        fast / slow 的重试预算。
+
+        :raises RequestProxyDeadError: 响应体不可用（调用方按「换代理」处理）。
+        """
+        raw = req_text.strip()
+        status = getattr(req, "status_code", "?")
+        if not raw:
+            raise RequestProxyDeadError(
+                f"代理返回空 body（HTTP {status}）{local_tag}",
+                proxy_key=proxy_key,
+                body_brief="<empty>",
+            )
+        try:
+            data = req.json()
+        except ValueError as parse_err:
+            raise RequestProxyDeadError(
+                f"代理返回非 JSON（HTTP {status}，{type(parse_err).__name__}: "
+                f"{parse_err}）：{_clip(req_text, 200)}{local_tag}",
+                proxy_key=proxy_key,
+                body_brief=_clip(req_text, 200),
+            ) from parse_err
+        if not isinstance(data, (dict, list)):
+            raise RequestProxyDeadError(
+                f"代理返回的 JSON 不是对象/数组（HTTP {status}，{type(data).__name__}）："
+                f"{_clip(req_text, 200)}{local_tag}",
+                proxy_key=proxy_key,
+                body_brief=_clip(req_text, 200),
+            )
+        return data
+
     async def _dispatch_request(
         self,
         proxy: ProxyTab,
@@ -815,18 +895,16 @@ class RequestWithProxy:
                     proxy_key=proxy_key,
                     curl_code=_PROXY_AUTH_FAILED_STATUS,
                 )
-            if "code" not in req_text and "bili" in str(
-                req.url
-            ):  # 如果返回的不是json那么就打印出来看看是什么
-                # self.log.info(req_text.replace('\n', ''))
-                ...
             if (
                 '<div class="txt-item err-text">由于触发哔哩哔哩安全风控策略，该次访问请求被拒绝。</div>'
                 in req_text
             ):
                 raise Request412Error(req_text + local_tag, -412)
             if not is_return_raw_response:
-                req_dict = req.json()
+                # 空 body / 非 JSON = 免费代理返回了错误页 / 固件页 / 空包，
+                # 判定「该代理已死」：立即摘除并换代理，**不占** fast / slow 的重试预算
+                # （以前它会走 8~9 次慢档重试、累计 180~250s 才抛预算耗尽）。
+                req_dict = self._parse_json_body(req, req_text, proxy_key, local_tag)
                 if type(req_dict) is list:
                     if account_health and proxy:
                         await handle_proxy_succ(
@@ -938,6 +1016,20 @@ class RequestWithProxy:
                 f"\n{type(_err)}\n{_err}"
             )
             raise RequestKnownError(_err)
+        except RequestProxyDeadError as _err:
+            # 响应体不可用（空 / 非 JSON）：摘除该代理（地址级直接置 dead + MySQL status=-1），
+            # 原样上抛给 ``request_wrapper`` 立即换下一条，不走「网络错误 + 冷却重试」那套。
+            self.log.debug(
+                f"\n代理：{str(proxy)}\n返回体不可用，判为死代理并摘除：{_err}"
+            )
+            if account_health and pool_proxy:
+                await handle_proxy_dead(
+                    proxy_tab=pool_proxy,
+                    scope=scope,
+                    reason=_err.body_brief or type(_err).__name__,
+                )
+            note_failed_proxy(proxy_key)
+            raise
         except (
             TooManyRedirects,
             SSLError,

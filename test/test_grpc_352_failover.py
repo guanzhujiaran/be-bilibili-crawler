@@ -72,6 +72,11 @@ class _FakeHealthStore:
     async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
         return self.cooling
 
+    async def prefix_cooldown_until(
+        self, prefix: str, scope: str | None = None
+    ) -> int:
+        return int(time.time()) + 3600 if self.cooling else 0
+
     async def record_failure(
         self, key: str, kind: object, *, scope: str | None = None
     ) -> None:

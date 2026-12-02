@@ -650,6 +650,7 @@ class SQLHelperClass(SqlHelperBase):
         tier: ProxyTier,
         exclude_prefixes: frozenset[str] = frozenset(),
         exclude_keys: frozenset[str] | set[str] = frozenset(),
+        allow_cold_probe: bool = False,
     ) -> ProxyPickResult:
         """在一批候选行里按档位挑一条，并返回诊断信息。
 
@@ -662,11 +663,13 @@ class SQLHelperClass(SqlHelperBase):
           （warm → cold 探测），而不是直接抛「没有可用代理」——
           线上 24h 里 176 次 fast 空池，绝大多数是「自建出口 -352 冷却 + 可用网段被
           前缀冷却压到接近 0」，此时用 warm/cold 兜底远比让整条车道停摆划算；
-        - ``slow``（免费池默认车道）：默认口径对齐老版本 ``select_proxy("rand")`` ——
-          随机取一条 status 可用的就用。地址冷却**优先规避但不空池**（全在冷却时回退到
+        - ``slow``（免费池默认车道）：地址冷却**优先规避但不空池**（全在冷却时回退到
           最快解冻的候选），EWMA / 段级冷却 / 段级在途 / dead 只记账与排序
           （开关见 ``ProxyHealthConfig.slow_skip_*``）；
-          仍按 hot → warm → cold 排序偏好、并按 ``cold_probe_ratio`` 掺入探测。
+        - **状态优先序：hot → warm → suspect**；``cold``（无健康记录 = 未验证）
+          只有 ``allow_cold_probe=True``（显式探活）时才进入候选。
+          池内 99.6% 的行都是 cold，随机取用等于让业务流量替代理池做验证
+          （2026-12-02：usable 48 万 / hot 22 条，业务请求成功率 0）。
         """
         keys = [self._proxy_key_of(row) for row in rows]
         prefixes = [proxy_prefix_of(key) for key in keys]
@@ -719,7 +722,7 @@ class SQLHelperClass(SqlHelperBase):
                     task_excluded=task_excluded,
                     gate_blocked=gate_blocked,
                 )
-            degraded = self._fast_degrade(scored, now)
+            degraded = self._fast_degrade(scored, now, allow_cold_probe=allow_cold_probe)
             if degraded is not None:
                 proxy, stage = degraded
                 return ProxyPickResult(
@@ -743,9 +746,8 @@ class SQLHelperClass(SqlHelperBase):
                 gate_blocked=gate_blocked,
             )
 
-        # slow 档（默认口径 = 老版本 select_proxy("rand")）：status 可用就用。
-        # 地址冷却默认**优先规避**（412/352 保护），但绝不因为「全在冷却」而空池：
-        # 冷却候选会被留作兜底，宁可慢一点也要取到代理。
+        # slow 档：地址冷却**优先规避**（412/352 保护），但绝不因为「全在冷却」而空池。
+        # 状态优先序 hot → warm → suspect；cold（未验证）只在显式探活时参与。
         # EWMA / 段级冷却 / 段级在途 / dead 只记账与排序，不参与过滤。
         fresh = [
             item
@@ -753,21 +755,34 @@ class SQLHelperClass(SqlHelperBase):
             if not (cfg.slow_skip_cooled_address and item[2].is_cooling(now))
             and not (cfg.slow_skip_dead and item[2].state is ProxyHealthState.DEAD)
         ]
-        usable = fresh
-        if not usable and scored:
-            # 回退时优先「最快解冻」的候选（dead 排最后），避免反复挑到还要冷却几小时的
-            usable = sorted(
-                scored,
-                key=lambda item: (
-                    item[2].state is ProxyHealthState.DEAD,
-                    item[2].remaining_cooldown(now),
-                ),
-            )[:3]
-            sql_log.debug(
-                f"slow 档候选 {len(scored)} 条全部在冷却 / dead，回退使用其中"
-                f"{len(usable)} 条最快解冻的候选（取到代理优先于规避冷却；"
-                f"tier={tier.value}）"
-            )
+        verified = [
+            item for item in fresh if item[2].state is not ProxyHealthState.COLD
+        ]
+        unverified = [
+            item for item in fresh if item[2].state is ProxyHealthState.COLD
+        ]
+        usable = verified if verified else (unverified if allow_cold_probe else [])
+        if not usable:
+            # 回退时优先「最快解冻」的候选项（dead 排最后）；cold 仍然受
+            # ``allow_cold_probe`` 约束 —— 冷却中的未验证代理既不可信又要再赌一次。
+            fallback_pool = [
+                item
+                for item in scored
+                if item[2].state is not ProxyHealthState.COLD or allow_cold_probe
+            ]
+            if fallback_pool:
+                usable = sorted(
+                    fallback_pool,
+                    key=lambda item: (
+                        item[2].state is ProxyHealthState.DEAD,
+                        item[2].remaining_cooldown(now),
+                    ),
+                )[:3]
+                sql_log.debug(
+                    f"slow 档候选 {len(scored)} 条全部在冷却 / dead，回退使用其中"
+                    f"{len(usable)} 条最快解冻的候选（取到代理优先于规避冷却；"
+                    f"tier={tier.value}）"
+                )
         if not usable:
             return ProxyPickResult(
                 proxy=None,
@@ -775,8 +790,8 @@ class SQLHelperClass(SqlHelperBase):
                 blocked_by_prefix=blocked_by_prefix,
                 task_excluded=task_excluded,
             )
-        # 探测抽签：按比例放行 cold（完全没记录）/ suspect，用来把新代理「养」成 hot
-        if random.random() < cfg.cold_probe_ratio:
+        # 显式探活：按比例把 cold / suspect 掺进来，用来把新代理「养」成 hot
+        if allow_cold_probe and random.random() < cfg.cold_probe_ratio:
             probes = [
                 item
                 for item in usable
@@ -795,41 +810,44 @@ class SQLHelperClass(SqlHelperBase):
                     task_excluded=task_excluded,
                     fallback_stage="cold",
                 )
-        hot = [item for item in usable if item[2].state is ProxyHealthState.HOT]
-        if hot:
-            return ProxyPickResult(
-                proxy=random.choice(hot)[0],
-                candidates=len(rows),
-                blocked_by_prefix=blocked_by_prefix,
-                task_excluded=task_excluded,
-            )
-        warm = [item for item in usable if item[2].state is ProxyHealthState.WARM]
-        if warm:
-            return ProxyPickResult(
-                proxy=random.choice(warm)[0],
-                candidates=len(rows),
-                blocked_by_prefix=blocked_by_prefix,
-                task_excluded=task_excluded,
-                fallback_stage="warm",
-            )
+        # 严格优先序：hot → warm → suspect（suspect 只降级、不直接排除，
+        # 它是「连续失败到阈值、但仍可能恢复」的那一档，slow 档允许低频复用）
+        for state, stage in (
+            (ProxyHealthState.HOT, ""),
+            (ProxyHealthState.WARM, "warm"),
+            (ProxyHealthState.SUSPECT, "suspect"),
+        ):
+            bucket = [item for item in usable if item[2].state is state]
+            if bucket:
+                return ProxyPickResult(
+                    proxy=random.choice(bucket)[0],
+                    candidates=len(rows),
+                    blocked_by_prefix=blocked_by_prefix,
+                    task_excluded=task_excluded,
+                    fallback_stage=stage,
+                )
         return ProxyPickResult(
             proxy=random.choice(usable)[0],
             candidates=len(rows),
             blocked_by_prefix=blocked_by_prefix,
             task_excluded=task_excluded,
-            fallback_stage="cold",
+            fallback_stage="cold" if allow_cold_probe else "degraded",
         )
 
     def _fast_degrade(
         self,
         scored: list[tuple[ProxyTab, str, ProxyHealthRecord, int]],
         now: int,
+        allow_cold_probe: bool = False,
     ) -> tuple[ProxyTab, str] | None:
         """fast 档取不到「达标」代理时的分级降级：warm → cold 探测。
 
         只降级到「未冷却 + 在途未打满」的候选：坏出口已经在健康状态里被扣分了，
         这里放宽的只是 EWMA 门槛（历史成功率略低于 0.9 的老代理），而不是冷却闸门。
         返回 ``(代理行, 降级阶段)``，阶段用于日志与 ``fallback_stage`` 观测。
+
+        ``cold``（无健康记录）降级只在 ``allow_cold_probe=True`` 时可用：
+        未验证代理必须显式探活，不能靠 fast 车道被动带进来。
         """
         cfg = CONFIG.proxy_health
         max_in_flight = max(1, cfg.fast_max_in_flight)
@@ -846,7 +864,7 @@ class SQLHelperClass(SqlHelperBase):
                     f"fast 档无达标代理，降级到 warm 兜底（{len(warm)} 条候选）"
                 )
                 return random.choice(warm)[0], "warm"
-        if cfg.fast_fallback_to_cold:
+        if allow_cold_probe and cfg.fast_fallback_to_cold:
             cold = [
                 item
                 for item in scored
@@ -865,25 +883,31 @@ class SQLHelperClass(SqlHelperBase):
         self,
         tier: ProxyTier = ProxyTier.FAST,
         exclude: frozenset[str] | set[str] | None = None,
+        allow_cold_probe: bool = False,
     ) -> ProxyTab | None:
         """按档位从 MySQL 随机取一条可用代理（只返回代理，兼容老调用点）。"""
-        proxy, _ = await self.select_random_proxy_detailed(tier=tier, exclude=exclude)
+        proxy, _ = await self.select_random_proxy_detailed(
+            tier=tier, exclude=exclude, allow_cold_probe=allow_cold_probe
+        )
         return proxy
 
     async def select_random_proxy_detailed(
         self,
         tier: ProxyTier = ProxyTier.FAST,
         exclude: frozenset[str] | set[str] | None = None,
+        allow_cold_probe: bool = False,
     ) -> tuple[ProxyTab | None, SelectionStats]:
         """按档位从 MySQL 随机取一条可用代理，并返回**全链路诊断计数**。
 
-        :param tier: ``slow``（爬虫默认车道）口径对齐老版本 ``select_proxy("rand")``：
-            随机取一条 status 可用的就用。地址冷却优先规避、但全在冷却时回退（不空池），
+        :param tier: ``slow`` 地址冷却优先规避、但全在冷却时回退（不空池），
             EWMA / 段级冷却 / 段级在途 / dead 只记账与排序
             （见 ``ProxyHealthConfig.slow_skip_*``）；``fast`` 保持严格准入
-            （EWMA + 冷却 + 在途）。
+            （EWMA + 冷却 + 在途）。两档的状态优先序都是 hot → warm → suspect。
         :param exclude: 本次任务已失败的代理串（换代理用）。这里会**按其前缀归并**：
             同 /64、/24 内换地址不重试（风控按段聚合）。两个档位都会排除它。
+        :param allow_cold_probe: 显式探活：允许把 cold（无健康记录 = 未验证）代理
+            放进本次请求。默认 False —— 池内 99.6% 的行都是 cold，
+            业务流量不该替代理池做验证（2026-12-02 事故）。
 
         ``SelectionStats`` 里分别记录「本任务排除 / 段冷却 / fast 闸门」挡掉的条数：
         任务级排除**不再在查询前提前过滤**，否则会从 ``candidates`` 与扩样比例里消失。
@@ -901,39 +925,58 @@ class SQLHelperClass(SqlHelperBase):
         batch = max(1, cfg.candidate_batch)
         attempts = max(1, cfg.pick_attempts)
 
-        # 第一步：从「已验证分档集合」直接取样。
+        # 第一步：从「已验证分档集合」（hot → warm → suspect）直接取样。
         # 代理池 68 万行里已验证的只有几千条，随机主键起点几乎抽不到（实测 80 次中 1 次），
         # 不先从这里取，就等于「名义上优先好代理、实际全用冷代理」。
-        if tier is ProxyTier.FAST or random.random() >= cfg.cold_probe_ratio:
-            verified, vstats = await self._pick_from_verified_pool_detailed(
-                tier, excluded, excluded_prefixes
+        verified, vstats = await self._pick_from_verified_pool_detailed(
+            tier, excluded, excluded_prefixes
+        )
+        stats.merge(vstats)
+        if verified is not None:
+            return verified, stats
+        # 8 条已验证取样全被挡 → 允许扩样一次（否则 fast 空池只能等下一轮）
+        if (
+            tier is ProxyTier.FAST
+            and vstats.candidates > 0
+            and vstats.blocked_ratio >= cfg.prefix_block_expand_ratio
+            and vstats.candidates < cfg.candidate_batch_max
+        ):
+            expanded_size = min(
+                cfg.candidate_batch_max,
+                max(cfg.verified_sample * 2, vstats.candidates * 2),
             )
-            stats.merge(vstats)
+            verified, v2 = await self._pick_from_verified_pool_detailed(
+                tier, excluded, excluded_prefixes, sample_size=expanded_size
+            )
+            v2.expanded = True
+            stats.merge(v2)
+            sql_log.debug(
+                f"已验证取样 {vstats.candidates} 条全部被挡"
+                f"（段冷却 {vstats.prefix_blocked} / 本任务排除 {vstats.task_excluded}），"
+                f"扩大取样到 {expanded_size} 条"
+            )
             if verified is not None:
                 return verified, stats
-            # 8 条已验证取样全被挡 → 允许扩样一次（否则 fast 空池只能等下一轮）
-            if (
-                tier is ProxyTier.FAST
-                and vstats.candidates > 0
-                and vstats.blocked_ratio >= cfg.prefix_block_expand_ratio
-                and vstats.candidates < cfg.candidate_batch_max
-            ):
-                expanded_size = min(
-                    cfg.candidate_batch_max,
-                    max(cfg.verified_sample * 2, vstats.candidates * 2),
-                )
-                verified, v2 = await self._pick_from_verified_pool_detailed(
-                    tier, excluded, excluded_prefixes, sample_size=expanded_size
-                )
-                v2.expanded = True
-                stats.merge(v2)
-                sql_log.debug(
-                    f"已验证取样 {vstats.candidates} 条全部被挡"
-                    f"（段冷却 {vstats.prefix_blocked} / 本任务排除 {vstats.task_excluded}），"
-                    f"扩大取样到 {expanded_size} 条"
-                )
-                if verified is not None:
-                    return verified, stats
+
+        # 分档集合里一条都没有 = Redis 还没播种（进程刚起 / Redis 被清空）：
+        # 这时允许用随机采样做一次**冷启动兜底**，否则整条车道会一直「无候选」，
+        # 而播种是后台任务，等它完成前完全取不到代理更糟。
+        cold_bootstrap = vstats.verified_samples <= 0
+        if cold_bootstrap:
+            # 分档集合为空（Redis 刚起 / 被清空 / 明细全部过期）：懒触发一次播种，
+            # 让 hot/warm 名单尽快可用，业务请求不必长期靠冷启动采样兜底。
+            self._ensure_health_bootstrapped()
+        if not allow_cold_probe and not cold_bootstrap and tier is not ProxyTier.FAST:
+            # slow 档（爬虫默认车道）未验证代理不得进入业务请求：直接判「无候选」，
+            # 让上层快速失败 / 等池子恢复，而不是拿 99.6% 的 cold 行去赌。
+            # fast 档仍保留随机采样：它的准入闸门（EWMA + 冷却 + 在途）本身就会
+            # 把 cold 挡在外面，采样只是给「Redis 分档集合漏掉的好代理」留一条兜底。
+            sql_log.debug(
+                f"已验证分档（hot/warm/suspect）本次无合格候选，且未开显式探活："
+                f"不使用 cold 代理（tier={tier.value}，{stats.to_log_str()}）"
+            )
+            return None, stats
+        effective_cold_probe = bool(allow_cold_probe or cold_bootstrap)
 
         fetched_any = False
         # 自适应采样：当候选里「被前缀冷却 / 在途打满 / 本任务排除」挡掉的比例很高时，
@@ -963,6 +1006,7 @@ class SQLHelperClass(SqlHelperBase):
                 tier,
                 exclude_prefixes=excluded_prefixes,
                 exclude_keys=excluded,
+                allow_cold_probe=effective_cold_probe,
             )
             stats.absorb(result)
             if result.proxy is not None:
@@ -992,6 +1036,7 @@ class SQLHelperClass(SqlHelperBase):
                 tier,
                 exclude_prefixes=excluded_prefixes,
                 exclude_keys=excluded,
+                allow_cold_probe=effective_cold_probe,
             )
             stats.absorb(result)
             if result.proxy is not None:
@@ -1022,8 +1067,9 @@ class SQLHelperClass(SqlHelperBase):
         exclude: frozenset[str] | set[str],
         exclude_prefixes: frozenset[str] = frozenset(),
         sample_size: int | None = None,
+        _resample_left: int = 2,
     ) -> tuple[ProxyTab | None, SelectionStats]:
-        """从「已验证分档」（hot → warm）里取样，并返回诊断计数。
+        """从「已验证分档」（hot → warm → suspect）里取样，并返回诊断计数。
 
         为什么不能只靠随机主键起点：已验证代理只占池子的极小比例（实测几千 / 68 万），
         32 行候选里出现一条的概率约 0.4%，相当于「名义上优先、实际上全用冷代理」。
@@ -1043,7 +1089,11 @@ class SQLHelperClass(SqlHelperBase):
         enforce_prefix_health = (
             tier is ProxyTier.FAST or cfg.slow_skip_cooled_prefix
         )
+        # 状态优先序 hot → warm → suspect：suspect 只对 slow 档有意义
+        # （fast 档 EWMA 门槛本来就会把它挡在外面，抽样里带上只会浪费名额）
         states = (ProxyHealthState.HOT, ProxyHealthState.WARM)
+        if tier is not ProxyTier.FAST:
+            states = (*states, ProxyHealthState.SUSPECT)
         sample_count = max(1, int(sample_size or cfg.verified_sample))
         raw_keys = await proxy_health_store.sample_state_keys(states, sample_count)
         stats.candidates = len(raw_keys)
@@ -1097,11 +1147,35 @@ class SQLHelperClass(SqlHelperBase):
                 f"slow 档已验证分档 {len(cooling)} 条全部在冷却，回退使用其中"
                 f"{len(candidates)} 条最快解冻的候选"
             )
+        if not candidates and stale and _resample_left > 0:
+            # 抽到的成员全是「明细已过期」的残留（分档集合与明细不同步）：
+            # 清掉后立即重抽，避免把「簿记残留」误判成「池子没货」。
+            return await self._pick_from_verified_pool_detailed(
+                tier,
+                exclude,
+                exclude_prefixes,
+                sample_size=sample_size,
+                _resample_left=_resample_left - 1,
+            )
+        if not candidates and len(stale) >= 3:
+            # 连续几轮抽到的**全部**是残留（>=3 条，排除单条脏数据）：分档簿记不可用，
+            # 而不是「代理都不可用」。把 verified_samples 归零 = 让调用方走冷启动
+            # 播种 + 采样自愈（boot 会把 MySQL 里真正成功过的代理写回 warm 集合）。
+            stats.verified_samples = 0
         if not candidates:
             return None, stats
 
-        # 同档内按 EWMA 加权：成功率越高的越先被抽到，但不会把流量全压在少数几条上
-        chosen_pool = [c for c in candidates if c[1].state is ProxyHealthState.HOT]
+        # 状态优先序 hot → warm → suspect；同档内按 EWMA 加权（成功率越高的越先抽到，
+        # 但不会把流量全压在少数几条上）
+        chosen_pool: list[tuple[str, ProxyHealthRecord]] = []
+        for state in (
+            ProxyHealthState.HOT,
+            ProxyHealthState.WARM,
+            ProxyHealthState.SUSPECT,
+        ):
+            chosen_pool = [c for c in candidates if c[1].state is state]
+            if chosen_pool:
+                break
         if not chosen_pool:
             chosen_pool = candidates
         weights = [max(0.05, record.ewma_success) for _, record in chosen_pool]
@@ -1217,10 +1291,13 @@ class SQLHelperClass(SqlHelperBase):
         channel="bili",
         tier: ProxyTier = ProxyTier.FAST,
         exclude: frozenset[str] | set[str] | None = None,
+        allow_cold_probe: bool = False,
     ) -> tuple[ProxyTab | List[ProxyTab] | None, SelectionStats]:
         """``select_proxy`` 的诊断版：额外返回闸门挡掉的计数（取不到代理时用于文案归因）。"""
         if mode == "rand":
-            return await self.select_random_proxy_detailed(tier=tier, exclude=exclude)
+            return await self.select_random_proxy_detailed(
+                tier=tier, exclude=exclude, allow_cold_probe=allow_cold_probe
+            )
         proxy = await self.select_proxy(
             mode=mode, channel=channel, tier=tier, exclude=exclude
         )
@@ -1930,24 +2007,31 @@ class SQLHelperClass(SqlHelperBase):
         ):
             return self._proxy_status_cache
 
-        total_count, black_count, usable_count, unknown_count, latest_add_ts = (
-            await asyncio_gather(
-                self.get_all_proxy_nums(),
-                self.get_black_proxy_num(),
-                self.get_usable_proxy_num(),
-                self.get_unknown_proxy_num(),
-                self.get_latest_add_ts(),
-                log=sql_log,
-            )
+        (
+            total_count,
+            black_count,
+            usable_count,
+            unknown_count,
+            cold_count,
+            latest_add_ts,
+        ) = await asyncio_gather(
+            self.get_all_proxy_nums(),
+            self.get_black_proxy_num(),
+            # usable 口径 = **有成功记录的可用行（已验证）**。
+            # 以前是「status=0 且非僵尸」，把 48 万条从未验证过的行也算进 usable，
+            # 与 hot/warm 的真实可用量差 4 个数量级（2026-12-02：usable 484098 / hot 22）。
+            self.get_usable_proxy_num(),
+            self.get_unknown_proxy_num(),
+            self.get_cold_proxy_num(),
+            self.get_latest_add_ts(),
+            log=sql_log,
         )
-        # 健康分档来自 Redis 热缓存（自带 10s 进程内缓存，失败时返回全 0，不影响本接口）
+        # 健康分档来自 Redis 热缓存（自带 10s 进程内缓存，失败时返回全 0，不影响本接口）；
+        # cold 用 MySQL 的「status=0 且从未成功过」口径，不再用「可用行 - 已播种数」估算
+        # （播种只覆盖有成功记录的行，估算值没有独立含义）。
         health_counts = await proxy_health_store.get_counts()
-        # cold 没有 Redis 记录（=未验证），用「MySQL 可用行数 - 已有记录的代理数」估算，
-        # 这样接口能同时看到 hot / warm / suspect / quarantine / dead / cold 六个口径。
         # 用 model_copy 而不是原地改：counts 是带缓存的共享对象，不能污染其它读取方。
-        health_counts = health_counts.model_copy(
-            update={"cold": max(0, (usable_count or 0) - health_counts.known_total)}
-        )
+        health_counts = health_counts.model_copy(update={"cold": max(0, cold_count or 0)})
         resp = ProxyStatusResp(
             proxy_total_count=total_count or 0,
             proxy_black_count=black_count or 0,
@@ -1969,18 +2053,19 @@ class SQLHelperClass(SqlHelperBase):
         return resp
 
     async def get_usable_proxy_num(self) -> int:
-        """可参与随机取用的行数（status=0 且非僵尸）。
+        """**已验证**可用的行数（status=0 且至少有 1 次成功记录）。
 
-        条件必须写成可走索引的形式（``success_times IS NULL OR success_times >= 0``）：
-        原写法 ``coalesce(success_times, 0) >= 0`` 是函数调用，MySQL 无法用
-        ``(status, success_times)`` 索引做范围定位，只能全表扫描（实测 1.99s）。
+        口径变更（2026-12-02）：旧口径是「status=0 且非僵尸」，把 48 万条
+        ``success_times`` 为 NULL / 0 的未验证行也算成「可用」，接口报 usable=484098
+        而 hot 只有 22 条，运维据此判断「池子有货」是错的。
+        现在冷/热分开：可用 = 有成功记录，未验证的行由 ``get_cold_proxy_num`` 单独统计。
+
+        条件保持可走 ``(status, success_times)`` 索引：``success_times >= 1``
+        是范围条件，不能写成 ``coalesce(...)``（函数调用会导致全表扫描）。
         """
         sql = select(func.count(ProxyTab.proxy_id)).where(
             ProxyTab.status == 0,
-            or_(
-                ProxyTab.success_times.is_(None),
-                ProxyTab.success_times >= ZOMBIE_SUCCESS_TIMES_MAX,
-            ),
+            ProxyTab.success_times >= 1,
         )
         async with self.async_session() as session:
             res = await session.execute(sql)
@@ -1993,6 +2078,23 @@ class SQLHelperClass(SqlHelperBase):
                 ProxyTab.success_times.is_(None),
                 ProxyTab.success_times == 0,
             )
+        )
+        async with self.async_session() as session:
+            res = await session.execute(sql)
+        return res.scalars().first() or 0
+
+    async def get_cold_proxy_num(self) -> int:
+        """``status=0`` 但从未成功过（``success_times`` 为 NULL / 0）的行数。
+
+        这是「cold / 未验证」的真实口径：它们不是「可用代理」，只是还没被验证过
+        （或验证过但从没成功）。业务请求默认不取它们，只能由显式探活带入。
+        """
+        sql = select(func.count(ProxyTab.proxy_id)).where(
+            ProxyTab.status == 0,
+            or_(
+                ProxyTab.success_times.is_(None),
+                ProxyTab.success_times == 0,
+            ),
         )
         async with self.async_session() as session:
             res = await session.execute(sql)

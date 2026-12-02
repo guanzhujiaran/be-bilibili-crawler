@@ -37,15 +37,19 @@ def _trigger_proxy_fetch() -> None:
 async def get_available_proxy(
     tier: ProxyTier | None = None,
     exclude: frozenset[str] | set[str] | None = None,
+    allow_cold_probe: bool = False,
 ) -> tuple[ProxyTab | None, bool]:
     """按档位从 MySQL 随机取一条代理（兼容旧调用签名）。"""
-    proxy_tab, _ = await get_available_proxy_detailed(tier=tier, exclude=exclude)
+    proxy_tab, _ = await get_available_proxy_detailed(
+        tier=tier, exclude=exclude, allow_cold_probe=allow_cold_probe
+    )
     return proxy_tab, False
 
 
 async def get_available_proxy_detailed(
     tier: ProxyTier | None = None,
     exclude: frozenset[str] | set[str] | None = None,
+    allow_cold_probe: bool = False,
 ) -> tuple[ProxyTab | None, SelectionStats]:
     """按档位从 MySQL 随机取一条代理，并返回选择过程的诊断计数。
 
@@ -59,11 +63,16 @@ async def get_available_proxy_detailed(
 
     :param tier: 代理档位；None = 跟随当前上下文的档位（无上下文默认 slow）
     :param exclude: 本次任务内已失败的代理串（换代理用）
+    :param allow_cold_probe: 显式探活：允许取用 cold（未验证）代理；
+        默认 False，业务请求只在 hot / warm / suspect 里取
     """
     effective_tier = tier or current_proxy_tier()
     try:
         proxy_tab, stats = await SQLHelper.select_proxy_detailed(
-            "rand", tier=effective_tier, exclude=exclude
+            "rand",
+            tier=effective_tier,
+            exclude=exclude,
+            allow_cold_probe=allow_cold_probe,
         )
     except Exception as e:  # noqa: BLE001 取代理失败不能直接把异常抛进请求路径
         sql_log.exception(f"从 MySQL 随机取代理失败：{type(e).__name__} {e}")

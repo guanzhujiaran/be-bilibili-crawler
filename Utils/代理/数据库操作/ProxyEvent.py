@@ -139,6 +139,36 @@ async def handle_proxy_request_fail(
         await proxy_health_store.record_failure(key, kind, scope=scope)
 
 
+async def handle_proxy_dead(
+    proxy_tab: ProxyTab | None,
+    scope: str | None = None,
+    reason: str = "",
+):
+    """「该代理已死」：返回体不是 JSON / 空 body（``RequestProxyDeadError``）。
+
+    与 ``handle_proxy_request_fail`` 的区别只在**地址级**健康记账：
+
+    - MySQL 仍写 ``status=-1`` + ``fail_response_times``（复用 RESPONSE 计数列，
+      不新增列），让候选查询（``status==0``）立刻摘掉这条代理；
+    - Redis 地址级**直接置 dead**（长冷却，默认 6h），不走「累计 18 次才降档」——
+      返回垃圾体的代理再放回去重试，只会把执行时间耗在同一个坏出口上；
+    - 前缀级仍按 RESPONSE 的正常阈值记账：单条代理返回垃圾不代表整个 /24 坏了。
+    """
+    if not proxy_tab:
+        sql_log.warning("handle_proxy_dead called with None proxy_tab.")
+        return
+    proxy_tab.status = NETWORK_FAIL_STATUS
+    await SQLHelper.update_to_proxy_list(
+        proxy_tab, change_score_num=-10, kind=ProxyFailureKind.RESPONSE
+    )
+    key = _pool_proxy_key(proxy_tab)
+    if key:
+        await proxy_health_store.record_failure(
+            key, ProxyFailureKind.RESPONSE, scope=scope, force_dead=True
+        )
+        sql_log.debug(f"代理已摘除（返回体不可用，{reason}）：{key}")
+
+
 async def handle_proxy_unknown_err(proxy_tab: ProxyTab | None):
     """未知错误：按未知失败处理（status=-1，按 unknown 计数，冷却策略与网络层一致）。"""
     if not proxy_tab:

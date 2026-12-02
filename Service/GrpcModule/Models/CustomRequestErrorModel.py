@@ -58,6 +58,30 @@ class RequestProxyNetworkError(RequestProxyResponseError):
         self.curl_code = curl_code
 
 
+class RequestProxyDeadError(RequestProxyNetworkError):
+    """代理返回体不可用（非 JSON / 空 body）——判定「该代理已死」，立即摘除换代理。
+
+    为什么单独成类：这类失败与「代理连通但上游返回业务错误」完全不同。
+    以前它和普通网络错误共用同一份重试预算，结果是每个任务都要把 slow 档
+    8~9 次重试（累计 180~250s）走满才抛 ``ProxyRetryBudgetExhausted``。
+    现在 ``request_wrapper`` 对它的处理是：**不计入已知错误预算**、立即换下一条代理，
+    只在连续换够 ``dead_switch_max_attempts`` 条仍然非 JSON 时才按池级失败收敛。
+
+    ``body_brief`` 只保留响应体开头一小段，便于排查「代理返回了什么」而不刷屏。
+    """
+
+    def __init__(
+        self,
+        message="",
+        code=-1,
+        proxy_key: str | None = None,
+        curl_code: int | None = None,
+        body_brief: str = "",
+    ):
+        super().__init__(message, code, proxy_key=proxy_key, curl_code=curl_code)
+        self.body_brief = body_brief
+
+
 class RequestProxyUnavailableError(RequestKnownError):
     """当前档位取不到可用代理（全部冷却 / fast 池为空）。
 
@@ -84,11 +108,20 @@ class RequestProxyUnavailableError(RequestKnownError):
     REASON_BOTH = "both"
 
     def __init__(
-        self, message="", code=-4, tier: str = "", reason: str = ""
+        self,
+        message="",
+        code=-4,
+        tier: str = "",
+        reason: str = "",
+        retry_after_ts: int = 0,
     ):
         super().__init__(message, code)
         self.tier = tier
         self.reason = reason or self.REASON_BOTH
+        #: 已知的「什么时候才会有可用出口」（专线风控冷却到期 unix 秒；0 = 未知）。
+        #: 带上它，``request_wrapper`` 就能立即 fail-fast（毫秒级失败），
+        #: 而不是用 180s 的慢档重试预算去等一个已知不会恢复的通道。
+        self.retry_after_ts = int(retry_after_ts or 0)
 
 
 class ProxyRetryBudgetExhausted(RequestKnownError):
@@ -96,8 +129,14 @@ class ProxyRetryBudgetExhausted(RequestKnownError):
 
     **不可再被 request_wrapper 重试**：它在 wrapper 内部抛出，
     用途是把「坏代理无限重试」截断成一次失败，交给队列延迟重入队。
+
+    ``retry_after_ts`` 非 0 时表示「这次失败是 fail-fast 决策」：调用方已知
+    通道要到该 unix 秒才可能恢复（如专线风控冷却），不要再用重试预算空转。
     """
 
-    def __init__(self, message="", code=-5, attempts: int = 0):
+    def __init__(
+        self, message="", code=-5, attempts: int = 0, retry_after_ts: int = 0
+    ):
         super().__init__(message, code)
         self.attempts = attempts
+        self.retry_after_ts = int(retry_after_ts or 0)

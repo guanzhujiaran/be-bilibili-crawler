@@ -27,6 +27,11 @@ class _AlwaysDenyQuotaStore:
     async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
         return False
 
+    async def prefix_cooldown_until(
+        self, prefix: str, scope: str | None = None
+    ) -> int:
+        return 0
+
     async def acquire_qps(
         self, channel: str, per_second: float, max_wait: float = 1.0
     ) -> bool:

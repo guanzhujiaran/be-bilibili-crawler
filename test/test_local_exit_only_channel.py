@@ -8,6 +8,8 @@
 4. 专线独占请求不写池健康 / 前缀冷却（失败记账被跳过），但本任务内去重仍保留。
 """
 
+import time
+
 import curl_cffi
 import pytest
 
@@ -37,6 +39,11 @@ class _FakeHealthStore:
 
     async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
         return self.cooling
+
+    async def prefix_cooldown_until(
+        self, prefix: str, scope: str | None = None
+    ) -> int:
+        return int(time.time()) + 3600 if self.cooling else 0
 
     async def acquire_qps(
         self, channel: str, per_second: float, max_wait: float = 1.0
@@ -247,7 +254,7 @@ async def test_business_request_still_falls_back_to_pool(monkeypatch):
     )
     pool_calls: list[ProxyTier] = []
 
-    async def _pool(tier):
+    async def _pool(tier, allow_cold_probe=False):
         pool_calls.append(tier)
         return pool_proxy
 

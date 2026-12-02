@@ -433,6 +433,69 @@ async def test_slow_tier_falls_back_when_all_candidates_cooling(monkeypatch):
     assert proxy in (cooling_a, cooling_b)
 
 
+async def test_slow_tier_prefers_hot_then_warm_then_suspect(monkeypatch):
+    """slow 档状态优先序：有 hot 就不取 warm / suspect（2026-12-02 候选排序口径）。"""
+    hot = _FakeProxyRow(key="http://hot:1")
+    warm = _FakeProxyRow(key="http://warm:1")
+    suspect = _FakeProxyRow(key="http://suspect:1")
+    session = _FakeSession([[hot, warm, suspect]])
+    _stub_health(
+        monkeypatch,
+        mapping={
+            "http://hot:1": ProxyHealthRecord(
+                state=ProxyHealthState.HOT, ewma_success=1.0
+            ),
+            "http://warm:1": ProxyHealthRecord(
+                state=ProxyHealthState.WARM, ewma_success=0.5
+            ),
+            "http://suspect:1": ProxyHealthRecord(
+                state=ProxyHealthState.SUSPECT, ewma_success=0.2
+            ),
+        },
+    )
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(SQLHelper, "async_session", lambda: session)
+    # 关掉「探活抽签」：本用例只验证严格优先序
+    monkeypatch.setattr(CONFIG.proxy_health, "cold_probe_ratio", 0.0)
+
+    assert await SQLHelper.select_random_proxy(tier=ProxyTier.SLOW) is hot
+
+
+async def test_slow_tier_refuses_cold_without_explicit_probe(monkeypatch):
+    """cold（未验证）默认不进入业务请求：已播种分档集合时直接判空，不再扫描。"""
+    cold = _FakeProxyRow(key="http://cold:1", success_times=0, score=10)
+    session = _FakeSession([[cold]])
+    _stub_health(
+        monkeypatch,
+        mapping={"http://cold:1": ProxyHealthRecord(state=ProxyHealthState.COLD)},
+        # 分档集合里有成员（说明 Redis 已播种），只是该成员已过期
+        verified=["http://stale:1"],
+    )
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(SQLHelper, "async_session", lambda: session)
+
+    assert await SQLHelper.select_random_proxy(tier=ProxyTier.SLOW) is None
+    assert session.statements == [], "未开显式探活时不该再去随机扫描 cold 行"
+
+
+async def test_slow_tier_accepts_cold_when_explicit_probe(monkeypatch):
+    """显式探活（allow_cold_probe=True）才允许把 cold 代理带进请求。"""
+    cold = _FakeProxyRow(key="http://cold:2", success_times=0, score=10)
+    session = _FakeSession([[cold]])
+    _stub_health(
+        monkeypatch,
+        mapping={"http://cold:2": ProxyHealthRecord(state=ProxyHealthState.COLD)},
+        verified=["http://stale:1"],
+    )
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(SQLHelper, "async_session", lambda: session)
+
+    proxy = await SQLHelper.select_random_proxy(
+        tier=ProxyTier.SLOW, allow_cold_probe=True
+    )
+    assert proxy is cold
+
+
 async def test_fast_uses_verified_pool_without_sql_scan(monkeypatch):
     """fast 档优先从已验证分档取样：命中时不走「随机主键起点采样」，省掉两次 MySQL 往返。"""
     row = _FakeProxyRow(key="http://good:1")
@@ -508,7 +571,8 @@ async def test_verified_pool_stale_member_is_forgotten(monkeypatch):
 
     proxy = await SQLHelper.select_random_proxy(tier=ProxyTier.FAST)
 
-    assert forgotten == ["http://stale:1"]
+    # 残留成员会被清掉；分档集合全是残留时会重抽（同一成员多次 SREM 是幂等的）
+    assert forgotten and set(forgotten) == {"http://stale:1"}
     assert proxy is row  # 回退到采样后仍能拿到可用代理
 
 

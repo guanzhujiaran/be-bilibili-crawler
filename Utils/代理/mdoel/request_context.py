@@ -15,7 +15,7 @@
 import asyncio
 from collections import deque
 from contextvars import ContextVar, Token
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Protocol
 
 from log.base_log import request_with_proxy_logger
 from Utils.代理.mdoel.ProxyTier import ProxyTier
@@ -66,6 +66,69 @@ _attempt_ctx: ContextVar[ProxyAttemptState | None] = ContextVar(
 _retry_yield_ctx: ContextVar[RetryYieldHook | None] = ContextVar(
     "proxy_retry_yield_ctx", default=None
 )
+
+
+class PoolEventSink(Protocol):
+    """「代理池级失败」事件接收方（爬虫侧 ``ProxyCircuitBreaker``）。
+
+    为什么用 ``Protocol`` 而不是直接 import 熔断器：本模块同时被请求层
+    （``RedisRequestProxy`` / ``BapiUtils``）与爬虫层（``CrawlerType``）依赖，
+    反向 import ``Service.BaseCrawler`` 会形成循环依赖。
+
+    背景（2026-12-02）：熔断器原先只在 ``_execute_fetch`` 的异常分支里记账，
+    而很多爬虫会把请求层异常**吞掉**（``handle_fetch`` 返回 ``fail``），
+    于是 933 次池级失败一次都没进熔断计数器 —— 必须在**请求层**抛出
+    ``ProxyRetryBudgetExhausted`` 时就把事件送到熔断器。
+    """
+
+    async def record_failure(self, reason: str, *, pool_level: bool = False) -> None: ...
+
+    async def record_success(self) -> None: ...
+
+
+_pool_event_sink_ctx: ContextVar[PoolEventSink | None] = ContextVar(
+    "proxy_pool_event_sink", default=None
+)
+
+
+# region 代理池级事件上报
+def bind_pool_event_sink(sink: PoolEventSink) -> Token[PoolEventSink | None]:
+    """绑定本任务的熔断器（由爬虫 worker 在任务开始前调用）。"""
+    return _pool_event_sink_ctx.set(sink)
+
+
+def reset_pool_event_sink(token: Token[PoolEventSink | None]) -> None:
+    _pool_event_sink_ctx.reset(token)
+
+
+def current_pool_event_sink() -> PoolEventSink | None:
+    return _pool_event_sink_ctx.get()
+
+
+async def report_pool_failure(
+    reason: str, err: BaseException | None = None
+) -> bool:
+    """把一次「代理池级失败」上报给当前任务的熔断器。
+
+    :param err: 触发该失败的异常。同一个异常对象只会被上报一次
+        （请求层已上报 → 爬虫层 ``_execute_fetch`` 不再重复计数），
+        避免「换代理失败 + 任务失败」把同一次故障算成两次。
+    :return: True = 已上报给熔断器；False = 当前上下文没有熔断器
+        （HTTP 路由 / RPC / 脚本直接调用），调用方按原有逻辑自行处理。
+    """
+    sink = _pool_event_sink_ctx.get()
+    if sink is None:
+        return False
+    if err is not None:
+        if getattr(err, "_pool_event_reported", False):
+            return True
+        try:
+            setattr(err, "_pool_event_reported", True)
+        except (AttributeError, TypeError):  # 少数内建异常不支持设置属性
+            pass
+    await sink.record_failure(reason, pool_level=True)
+    return True
+# endregion
 
 
 # region tier

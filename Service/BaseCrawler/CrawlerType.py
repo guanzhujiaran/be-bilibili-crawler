@@ -38,8 +38,11 @@ from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.request_context import (
     ProxyAttemptState,
     bind_attempt_state,
+    bind_pool_event_sink,
     bind_retry_yield,
+    report_pool_failure,
     reset_attempt_state,
+    reset_pool_event_sink,
     reset_retry_yield,
     set_proxy_tier,
     reset_proxy_tier,
@@ -277,6 +280,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         self._pool_level_error_kinds: Counter[str] = Counter()
         # 池级失败重入队的日志节流计数（避免代理故障期间每条任务刷一行 INFO）
         self._pool_requeue_logs: int = 0
+        # 熔断期间「跳过取数」的日志节流（熔断期内每个任务都会走到这条分支）
+        self._breaker_skip_logs: int = 0
+        self._breaker_skip_log_ts: float = 0.0
 
         self._plugins = []
         for plugin_cfg in self.config.plugins:
@@ -357,6 +363,35 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         worker_model.pool_level_fail = True
         self._pool_level_fail_count += 1
         self._pool_level_error_kinds[reason] += 1
+
+    def _log_breaker_open_skip(self, worker_model: WorkerModel) -> None:
+        """熔断期间「跳过取数」的日志节流（默认每个 ``log_interval`` 一条 WARNING）。
+
+        熔断开启后每个任务都会走到这条分支，逐条打日志会把「熔断」这个信号淹没；
+        第一条说明原因 + 恢复条件，其余降到 DEBUG（保留可追溯性，不占 ERROR 额度）。
+        """
+        self._breaker_skip_logs += 1
+        now = time.monotonic()
+        interval = max(30.0, float(CONFIG.crawler_breaker.log_interval))
+        snapshot = (
+            f"连续池级失败 {self._breaker.consecutive_pool_failures} 次，"
+            f"窗口内 {self._breaker.pool_failures_in_window} 次，"
+            f"还需等待 {self._breaker.remaining_seconds():.0f}s 进入半开探测"
+        )
+        if now - self._breaker_skip_log_ts >= interval:
+            self._breaker_skip_log_ts = now
+            self.log.warning(
+                self.format_log(
+                    f"代理池熔断中，跳过取数（已跳过 {self._breaker_skip_logs} 个任务，"
+                    f"{snapshot}）：{worker_model.params}"
+                )
+            )
+            return
+        self.log.debug(
+            self.format_log(
+                f"代理池熔断中，跳过一个任务（{snapshot}）：{worker_model.params}"
+            )
+        )
 
     async def _wait_for_pool(self, worker_model: WorkerModel) -> bool:
         """熔断退避等待（``await asyncio.sleep``，绝不阻塞事件循环）。
@@ -862,6 +897,10 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             tier_token = set_proxy_tier(self.proxy_tier)
             attempt_token = bind_attempt_state(ProxyAttemptState())
             yield_token = bind_retry_yield(retry_yield)
+            # 把本爬虫的熔断器绑进请求上下文：请求层（request_wrapper）在抛出
+            # 「预算耗尽 / 连续死代理」时可直接上报，即使 handle_fetch 把异常吞掉，
+            # 池级失败也不会漏计（2026-12-02：913 次池级失败、零次熔断）。
+            sink_token = bind_pool_event_sink(self._breaker)
 
             try:
                 async with gate:
@@ -916,6 +955,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                 reset_retry_yield(yield_token)
                 reset_attempt_state(attempt_token)
                 reset_proxy_tier(tier_token)
+                reset_pool_event_sink(sink_token)
 
             await self.on_worker_end(worker_model)
 
@@ -940,8 +980,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
     async def _execute_fetch(self, worker_model: WorkerModel) -> WorkerStatus:
         """执行 fetch 操作，处理超时和异常，返回任务状态。
 
-        代理池整体不可用时（熔断开启）先 ``await`` 退避等待，**继续取数**
-        只会制造失败风暴；退避结束后再走正常流程。
+        代理池整体不可用时（熔断开启）先 ``await`` 退避等待，**绝不继续取数**：
+        等待结束仍未恢复就直接按池级失败返回（跳过 ``handle_fetch``、不打 exception），
+        否则每个任务失败一次就刷一条 ERROR（历史 26 条/分钟）。
 
         池级失败（``is_pool_level_error``）与业务失败严格区分：
         - 打标 ``worker_model.pool_level_fail``，供 ``_should_requeue`` 走
@@ -956,6 +997,15 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         if not await self._wait_for_pool(worker_model):
             self._note_pool_level_failure(worker_model, "wait_budget_exhausted")
             return WorkerStatus.fail
+        # 等待结束仍未恢复（单次等待超时 / 退避中途被判定再次熔断）：
+        # 直接按池级失败返回，**不再发任何一个请求**，也不打 exception ——
+        # 熔断期每个任务都失败一次会把日志刷成 26 条/分钟 ERROR。
+        if self._breaker.state is ProxyCircuitState.OPEN:
+            # 半开阶段抢到的探测名额要归还，否则会占着 probe_limit 直到租约过期
+            self._breaker.release_probe()
+            self._note_pool_level_failure(worker_model, "breaker_open")
+            self._log_breaker_open_skip(worker_model)
+            return WorkerStatus.fail
         try:
             async with asyncio.timeout(self.worker_max_timeout):
                 fetch_result = await self.handle_fetch(worker_model.params)
@@ -968,11 +1018,17 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             return WorkerStatus.timeoutError
         except Exception as e:
             pool_level = is_pool_level_error(e)
-            await self._breaker.record_failure(
-                f"{type(e).__name__}: {e}", pool_level=pool_level
-            )
+            reason = f"{type(e).__name__}: {e}"
             if pool_level:
+                # 请求层（request_wrapper）已经上报过的异常不会重复计数
+                # （report_pool_failure 用 ``_pool_event_reported`` 去重）；
+                # 没有绑定熔断器（非 worker 上下文）时退回本地记账。
+                reported = await report_pool_failure(reason, e)
+                if not reported:
+                    await self._breaker.record_failure(reason, pool_level=True)
                 self._note_pool_level_failure(worker_model, type(e).__name__)
+            else:
+                await self._breaker.record_failure(reason, pool_level=False)
             if self.log_error:
                 self.log.exception(self.format_log(f"爬取异常：{e}"))
                 await self._push_failure_alert(worker_model, e)

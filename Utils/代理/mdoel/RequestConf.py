@@ -88,6 +88,12 @@ class RequestConf(CustomBaseModel):
         "适合「必须换 IP、不希望固定出口」的批量任务。"
         "与 local_exit_only / is_use_custom_proxy 同时开启时，后者优先",
     )
+    allow_cold_probe: bool = Field(
+        default=False,
+        description="显式探活：允许本次请求取用 cold（无健康记录 = 未验证）代理。"
+        "默认关闭 —— 池内 99.6% 的行从未成功过，业务流量不该替代理池做验证；"
+        "只有专门的探活 / 播种链路才打开它（与站点无关的通用通道语义）",
+    )
     ignore_risk_cooldown: bool = Field(
         default=False,
         description="本次请求不因「自建出口前缀风控冷却」被拒（自建出口的闸门语义，"

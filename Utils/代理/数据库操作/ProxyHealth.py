@@ -1250,6 +1250,7 @@ class ProxyHealthStore:
         previous: ProxyHealthRecord | None = None,
         *,
         scope: str | None = None,
+        force_dead: bool = False,
     ) -> ProxyHealthRecord:
         """失败：地址级降档 + **前缀级冷却**。
 
@@ -1258,6 +1259,11 @@ class ProxyHealthStore:
         - 风控层（``RISK_CONTROL``）只记在 ``(scope, 前缀)`` 上，阶梯按 scope 独立推进；
         - 网络层（``NETWORK`` / ``RESPONSE`` / ``UNKNOWN``）仍记在全局前缀上，
           与风控域无关（scope 只影响风控冷却维度）。
+
+        :param force_dead: 直接把地址级状态置为 ``dead``（长冷却）。
+            用于「代理返回非 JSON / 空 body」这类**确定不可用**的信号：
+            这类失败不该累计 18 次才降档，第一条就应该把它从候选里摘掉。
+            前缀级仍按 ``kind`` 的正常规则记账（单条代理返回垃圾不代表整段网段坏）。
         """
         if not proxy_key:
             return ProxyHealthRecord()
@@ -1268,7 +1274,7 @@ class ProxyHealthStore:
             proxy_key, prefix, scopes, previous
         )
         previous_state = record.state
-        self._failure_transition(record, kind, now)
+        self._failure_transition(record, kind, now, force_dead=force_dead)
         prefix_previous = {name: item.state for name, item in prefix_records.items()}
         prefix_write_state = {name: True for name in prefix_records}
         if prefix:
@@ -1359,9 +1365,19 @@ class ProxyHealthStore:
         record.risk_level = max(0, record.risk_level - 1)
 
     def _failure_transition(
-        self, record: ProxyHealthRecord, kind: ProxyFailureKind, now: int
+        self,
+        record: ProxyHealthRecord,
+        kind: ProxyFailureKind,
+        now: int,
+        *,
+        force_dead: bool = False,
     ) -> None:
-        """地址级失败迁移（纯计算）：降档 + 指数冷却，风控层按 IP 长冷却。"""
+        """地址级失败迁移（纯计算）：降档 + 指数冷却，风控层按 IP 长冷却。
+
+        ``force_dead`` 时直接落到 ``dead``（长冷却），并把连续失败计数抬到
+        ``dead_after_fails``：否则下一次成功前的状态仍是 warm/suspect，
+        候选查询还会把这条已确定不可用的代理放回来。
+        """
         alpha = min(max(self.cfg.ewma_alpha, 0.01), 1.0)
         record.ewma_success = max(0.0, record.ewma_success * (1 - alpha))
         record.consecutive_fail += 1
@@ -1373,6 +1389,12 @@ class ProxyHealthStore:
         else:
             state = self._state_for_fails(record.consecutive_fail)
             cooldown = self._network_cooldown(record.consecutive_fail, state)
+            if force_dead and state is not ProxyHealthState.DEAD:
+                record.consecutive_fail = max(
+                    record.consecutive_fail, int(self.cfg.dead_after_fails)
+                )
+                state = ProxyHealthState.DEAD
+                cooldown = self._network_cooldown(record.consecutive_fail, state)
         record.state = state
         record.cooldown_until = now + cooldown
         record.last_kind = kind

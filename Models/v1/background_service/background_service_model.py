@@ -80,21 +80,25 @@ class BaseScrapyStatusResp(CustomBaseModel):
 class ProxyStatusResp(CustomBaseModel):
     """代理池概览（口径全部来自 MySQL ``proxy_tab``；Redis 代理池已整体废弃）。
 
-    ``proxy_unknown_count`` 是「从未被真实业务请求用过」的代理数
-    （``success_times IS NULL OR success_times = 0``），
-    与 ``proxy_usable_count``（``status=0`` 且未被判死）**不是互斥口径**：
-    可用池里同时包含「从未使用」和「用过且成功过」两部分。
-    因此 ``total != black + usable + unknown``，不要按旧口径（Redis zset 成员数）理解。
+    ``proxy_usable_count`` 的口径是**已验证可用**（``status=0`` 且 ``success_times>=1``）：
+    2026-12-02 之前它把「从未成功过」的行也算进来（报 usable=484098、hot 仅 22 条），
+    会让人误判「池子里有 48 万可用代理」。未验证的行现在单独记在
+    ``proxy_cold_count``（``status=0`` 且 ``success_times`` 为 NULL / 0），
+    它们只能被显式探活带入业务请求。
     """
 
     proxy_total_count: int = 0
     proxy_black_count: int = 0
     proxy_unknown_count: int = Field(
         default=0,
-        description="从未被业务请求使用过的代理数（success_times IS NULL OR success_times = 0），"
-        "与 proxy_usable_count 非互斥：可用池里既有从未使用的，也有用过且成功过的",
+        description="从未被业务请求使用过的代理数（success_times IS NULL OR success_times = 0，"
+        "不区分 status）；与 proxy_usable_count 非互斥口径",
     )
-    proxy_usable_count: int = 0
+    proxy_usable_count: int = Field(
+        default=0,
+        description="已验证可用（status=0 且 success_times>=1）的代理数；"
+        "未验证的行不计入，见 proxy_cold_count",
+    )
     free_proxy_fetch_ts: int = Field(
         default=0, description="最近一次入库代理的 add_ts（代理源最新产出时间，unix 秒）"
     )
@@ -113,7 +117,8 @@ class ProxyStatusResp(CustomBaseModel):
     proxy_cooling_count: int = Field(default=0, description="当前处于冷却中的代理数")
     proxy_cold_count: int = Field(
         default=0,
-        description="cold：无健康记录（未验证）的代理数，由「MySQL 可用行数 - 已有记录」估算",
+        description="cold：status=0 但从未成功过的行数（MySQL 直算，未验证代理），"
+        "业务请求默认不取用，只能由显式探活（allow_cold_probe）带入",
     )
 
 

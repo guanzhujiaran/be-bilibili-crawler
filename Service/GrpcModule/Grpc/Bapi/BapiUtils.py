@@ -1,4 +1,5 @@
 import hashlib
+import time
 import urllib.parse
 import uuid
 from typing import Callable
@@ -10,6 +11,7 @@ from Service.GrpcModule.Models.CustomRequestErrorModel import (
     Request352Error,
     Request412Error,
     RequestKnownError,
+    RequestProxyDeadError,
     RequestProxyResponseError,
     RequestProxyUnavailableError,
 )
@@ -18,6 +20,7 @@ from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.RequestConf import RequestConf, RequestRetryPolicy
 from Utils.代理.mdoel.request_context import (
     begin_retry_round,
+    report_pool_failure,
     resolve_tier,
     retry_sleep,
     set_proxy_tier,
@@ -99,13 +102,20 @@ def request_wrapper(
 ):
     """通用请求重试装饰器（按档位分级，重试期间不占 worker 并发额度）。
 
+    - **死代理**（代理返回非 JSON / 空 body，``RequestProxyDeadError``）：**不计入**
+      档位预算、不 sleep，立即换下一条代理；连续换满
+      ``PROXY_RETRY__DEAD_SWITCH_MAX_ATTEMPTS`` 条仍不可用才按池级失败收敛
+      （2026-12-02：以前这类错误和慢档预算共用，单任务要等 180~250s 才失败）；
     - **已知可忽略错误**（代理失败 / 412 / 352 / 取不到代理）按 ``tier`` 的预算重试：
       * ``fast``：换 2 轮代理、每轮 3 次（共 6 次），退避 0.2~1s。预算耗尽后
         **自动降档 slow 再走一轮完整预算**（只降一次，日志打一条 ``fast→slow``），
         slow 也耗尽才抛 ``ProxyRetryBudgetExhausted`` 交回队列延迟重入队
         （历史 bug：坏代理让 20 个 worker 长期空转）；
       * ``slow``：大预算 + 指数退避封顶 60s（``PROXY_RETRY__SLOW__*``），
-        允许慢慢等代理池恢复，但同样不阻塞并发；
+        允许慢慢等代理池恢复，但同样不阻塞并发。
+      其中 ``RequestProxyUnavailableError.retry_after_ts > 0`` 表示「通道已知要到该时刻
+      才恢复」（如专线风控冷却）：直接 fail-fast 抛预算异常并带上到期时间，
+      不再用重试预算空等；
     - **其它异常**（接口返回 -500 等业务错误）最多重试 ``max_error_retries`` 次，
       仍然失败则抛出，由上层标记任务失败并跳过。
 
@@ -118,6 +128,9 @@ def request_wrapper(
             error_retry_count = 0
             known_error_retry_count = 0
             waited_seconds = 0.0
+            # 「代理已死 → 立即换号」的次数：独立于档位预算，不产生等待
+            dead_switch_count = 0
+            max_dead_switches = max(1, int(CONFIG.proxy_retry.dead_switch_max_attempts))
             # 是否发生过 fast→slow 降档：只降一次，slow 也耗尽才抛预算异常
             downgraded_from_fast = False
             effective_tier, policy = _resolve_policy(args, kwargs, tier)
@@ -135,7 +148,53 @@ def request_wrapper(
                 except ProxyRetryBudgetExhausted:
                     # 已经在本 wrapper 内部判定过预算，绝不能再套一层无限重试
                     raise
+                except RequestProxyDeadError as dead_err:
+                    # 代理返回非 JSON / 空 body：**该代理已死**，立即换下一条。
+                    # 不累加 known_error_retry_count / waited_seconds，也不 sleep ——
+                    # 这类失败不是「等一等就好」，让慢档预算去等纯属浪费 180~250s。
+                    dead_switch_count += 1
+                    if dead_switch_count % log_interval == 1:
+                        bapi_log.warning(
+                            f"方法：【{fn.__name__}】 代理返回不可用响应体，已摘除并换代理"
+                            f"（第 {dead_switch_count}/{max_dead_switches} 次，"
+                            f"tier={effective_tier.value}）：{_describe(dead_err)}"
+                        )
+                    if dead_switch_count > max_dead_switches:
+                        # 连续换满 N 条都是非 JSON：不是个别坏代理，而是池子整体不可用，
+                        # 按池级失败收敛（触发熔断计数），避免继续空转
+                        exhausted = ProxyRetryBudgetExhausted(
+                            f"{fn.__name__} 连续 {dead_switch_count} 条代理返回不可用响应体"
+                            f"（非 JSON / 空 body），判定代理池整体不可用："
+                            f"{_describe(dead_err)}",
+                            attempts=dead_switch_count,
+                        )
+                        await report_pool_failure(
+                            f"连续 {dead_switch_count} 条死代理", exhausted
+                        )
+                        bapi_log.error(str(exhausted))
+                        raise exhausted from dead_err
+                    continue
                 except _KNOWN_ERRORS as known_err:
+                    # 「通道已知要到 retry_after_ts 才恢复」（如专线风控冷却）：
+                    # 立即 fail-fast，把到期时间交给调用方，不再用预算空等
+                    retry_after_ts = int(getattr(known_err, "retry_after_ts", 0) or 0)
+                    if retry_after_ts > time.time():
+                        fail_fast_ts = time.strftime(
+                            "%Y-%m-%d %H:%M:%S", time.localtime(retry_after_ts)
+                        )
+                        remain = retry_after_ts - int(time.time())
+                        exhausted = ProxyRetryBudgetExhausted(
+                            f"{fn.__name__} fail-fast（tier={effective_tier.value}）："
+                            f"{_describe(known_err)}；已知最早恢复时间 "
+                            f"{fail_fast_ts}（剩余 {remain}s），不再消耗重试预算",
+                            attempts=known_error_retry_count,
+                            retry_after_ts=retry_after_ts,
+                        )
+                        await report_pool_failure(
+                            f"fail-fast：通道冷却中（剩余 {remain}s）", exhausted
+                        )
+                        bapi_log.warning(str(exhausted))
+                        raise exhausted from known_err
                     known_error_retry_count += 1
                     delay = policy.delay_for(known_error_retry_count)
                     if known_error_retry_count % log_interval == 1:
@@ -181,11 +240,17 @@ def request_wrapper(
                             f"交回队列延迟重入队。最后一次错误：{_describe(known_err)}"
                         )
                         exhausted_note = "（fast→slow 均耗尽）" if downgraded_from_fast else ""
-                        raise ProxyRetryBudgetExhausted(
+                        exhausted = ProxyRetryBudgetExhausted(
                             f"{fn.__name__} 重试预算耗尽{exhausted_note}："
                             f"{_describe(known_err)}",
                             attempts=known_error_retry_count,
-                        ) from known_err
+                        )
+                        # 预算耗尽 = 池级失败：必须上报熔断器（含「爬虫吞掉异常」的场景，
+                        # 否则 913 次池级失败会像 2026-12-02 那样一次都进不了计数）
+                        await report_pool_failure(
+                            f"重试预算耗尽：{type(known_err).__name__}", exhausted
+                        )
+                        raise exhausted from known_err
                     # 每跨一轮清空已排除的代理：fast 档的「换 2 轮代理」靠这里生效
                     if policy.attempts_per_round > 0 and (
                         known_error_retry_count % policy.attempts_per_round == 0

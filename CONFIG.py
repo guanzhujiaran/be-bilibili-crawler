@@ -155,6 +155,13 @@ class CrawlerBreakerConfig(BaseModel):
     min_samples: int = Field(
         default=20, description="成功率窗口内的最少样本数，样本不足不按成功率熔断"
     )
+    pool_failure_window_seconds: float = Field(
+        default=300.0,
+        description="池级失败计数的滑动窗口（秒）。**与连续计数并行的第二道触发条件**："
+        "窗口内池级失败达到 consecutive_proxy_failures 条同样熔断 —— "
+        "多 worker 并发时一次成功就会把「连续计数」清零（2026-12-02 事故："
+        "913 次池级失败、零次熔断），按窗口计数才能保证坏池子必定被挡住",
+    )
     min_success_rate: float = Field(
         default=0.2, description="成功率低于该值即熔断（0~1）"
     )
@@ -443,7 +450,16 @@ class ProxyHealthConfig(BaseModel):
     fast_min_ewma: float = 0.9
     fast_max_in_flight: int = 2
     # ---- slow 档探测：按比例掺入 cold / suspect 代理 ----
+    # 只在**显式探活**时生效（RequestConf.allow_cold_probe=True 或本开关打开）。
+    # 业务请求默认不掺 cold：未验证代理占比 99.6% 时（2026-12-02 实测
+    # usable=484098 / hot=22），随机掺入等于「让业务流量去验证垃圾代理」。
     cold_probe_ratio: float = 0.15
+    cold_probe_enabled: bool = Field(
+        default=False,
+        description="是否允许业务请求随机掺入 cold（未验证）代理。"
+        "False（默认）= cold 只能由显式探活（RequestConf.allow_cold_probe）进入；"
+        "置 True 仅用于「池子刚建立、还没验证过任何代理」的过渡期",
+    )
     # ---- slow 档（免费池默认车道）取用闸门：整体对齐老版本 select_proxy("rand") ----
     # 老版本口径是「随机取一条 status 可用的就用」。健康状态机现在只做**记账与排序偏好**
     # （record_success / record_failure 照常写），下面三个开关决定它是否还要「挡人」：
@@ -719,7 +735,17 @@ class ProxyRetryConfig(BaseModel):
     - ``slow``：大预算 + 指数退避封顶 60s（等待期间让出 worker 并发额度）。
 
     env 覆盖：``PROXY_RETRY__SLOW__BACKOFF_MAX=90``
+
+    ``dead_switch_max_attempts`` 是**独立于档位预算**的「死代理换号」额度：
+    代理返回非 JSON / 空 body（``RequestProxyDeadError``）时立即摘除并换下一条，
+    不消耗 fast / slow 的重试次数与等待预算（见 ``request_wrapper``）。
     """
+
+    dead_switch_max_attempts: int = Field(
+        default=4,
+        description="单个请求内「代理返回非 JSON / 空 body → 立即换代理」的最大次数；"
+        "超过后按池级失败收敛（触发熔断计数），env：PROXY_RETRY__DEAD_SWITCH_MAX_ATTEMPTS",
+    )
 
     fast: ProxyRetryTierConfig = ProxyRetryTierConfig(
         max_rounds=2,
