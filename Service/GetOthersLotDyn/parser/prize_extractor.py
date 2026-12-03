@@ -101,6 +101,26 @@ _disabled_push_throttle = _LogThrottle(_DISABLED_PUSH_INTERVAL)
 _no_config_push_throttle = _LogThrottle(_DISABLED_PUSH_INTERVAL)
 
 
+def _llm_error_brief(err: BaseException) -> str:
+    """把一次槽位失败压成「类型 + 状态码/业务码 + 截断文案」，用于合并日志。
+
+    只保留排查所需的错误码：完整响应体不落 WARNING（故障期一条几十 KB）。
+    """
+    status = getattr(err, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(err, "response", None), "status_code", None)
+    code = getattr(err, "code", None)
+    parts = [type(err).__name__]
+    if isinstance(status, int):
+        parts.append(f"status={status}")
+    if isinstance(code, str) and code:
+        parts.append(f"code={code}")
+    message = " ".join(str(err).split())[:120]
+    if message:
+        parts.append(f"msg={message}")
+    return " ".join(parts)
+
+
 class PrizeExtractResp(BaseModel, Generic[T]):
     """抽奖信息提取返回内容（result 的类型随目标数据库不同而不同）"""
 
@@ -699,6 +719,8 @@ async def _do_extract(
                 # 未配置任何云端 LLM：全都不能用，推送后直接抛错（不回退）
                 await _push_no_llm_configured_error(e)
                 raise
+        # 本轮各槽位的失败摘要（合并成 1 条 WARNING，不逐槽位打 ERROR）
+        slot_errors: list[str] = []
         for idx, llm in enumerate(all_llms):
             # 统计层实例：bind() 之后拿到的是 RunnableBinding，但最终仍会委托到它
             tracked_llm = llm if isinstance(llm, TrackedChatOpenAI) else None
@@ -796,7 +818,10 @@ async def _do_extract(
                         consume_time=time.time() - start_ts,
                         result=repaired,
                     )
-                logger.error(
+                # 明细降 debug：6 个槽位各打一条 ERROR，故障期会按「动态数 × 槽位数」
+                # 线性放大（2026-12-03 日志洪峰）。整轮失败后合并成 1 条 WARNING。
+                slot_errors.append(f"[{idx + 1}] {_llm_error_brief(e)}")
+                logger.debug(
                     f"免费 LLM [{idx + 1}/{len(all_llms)}] 抽奖判断失败"
                     f"（{type(e).__name__}: {e}），尝试下一个"
                 )
@@ -811,13 +836,15 @@ async def _do_extract(
         # 只有「全都不能用了」（全部删除 / 未配置）才推送（见计划书第 10 节）。
         if chat_openai_client is not None:
             await _await_slot_available(chat_openai_client, max_wait)
-        if _all_failed_log_throttle.allow():
+        # 一条动态的 N 次槽位失败合并成 1 条 WARNING（含各槽位错误码汇总）：
+        # 逐槽位 ERROR 在故障期等于「动态数 × 槽位数」条日志。
+        if slot_errors:
             logger.warning(
-                f"本轮 {len(all_llms)} 个免费 LLM 均失败了，"
-                f"{retry_delay}s 后重试（等比退避，上限 {_RETRY_MAX_DELAY}s，"
-                f"最多 {_MAX_RETRY_ROUNDS} 轮），"
-                f"最近错误：{type(last_err).__name__}: {last_err}"
+                f"本轮 {len(all_llms)} 个免费 LLM 均失败（第 {retry_round}/"
+                f"{_MAX_RETRY_ROUNDS} 轮，{retry_delay}s 后按等比退避重试）："
+                + "; ".join(slot_errors)
             )
+            slot_errors = []
         await asyncio.sleep(retry_delay)
         retry_delay = min(retry_delay * _RETRY_DELAY_FACTOR, _RETRY_MAX_DELAY)
 

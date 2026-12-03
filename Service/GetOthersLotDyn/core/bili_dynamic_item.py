@@ -86,6 +86,40 @@ class BiliDynamicItem:
             return hash(int(self.dynamic_id))
         return hash(-int(self.dynamic_type) - int(self.dynamic_rid))
 
+    def release_heavy_payload(self) -> bool:
+        """释放响应体 / 解析结果 / 判定结果等大字段（轮次收尾后不再需要）。
+
+        为什么需要：``dynamic_raw_resp`` 是一条动态的完整 gRPC 响应（几 KB ~ 几十 KB），
+        ``dynamic_raw_detail`` 与 ``bili_judge_lottery_result`` 还持有解析后的对象与
+        ``TLotdyninfo``（含 dynContent）。故障态下轮次会异常终止，整轮对象会一直挂在
+        ``goto_check_dynamic_item_set`` / ``_current_phase_objs`` 上
+        （2026-12-03 生产实测该类型各有 613 个实例常驻），是 RSS 上涨的一部分。
+
+        只清「事后没人再读」的字段：轮次统计已经落库（``t_lotmaininfo``），
+        等待集合只用 ``dynId``（见 ``_collect_run_dyn_ids``）。
+        """
+        released = False
+        if self.dynamic_raw_resp:
+            self.dynamic_raw_resp = {}
+            released = True
+        detail = self.dynamic_raw_detail
+        if (
+            detail.rawJSON
+            or detail.dynamic_item
+            or detail.dynamic_content
+            or detail.module_dynamic
+        ):
+            self.dynamic_raw_detail = DynamicDetailParsed()
+            released = True
+        if (
+            self.bili_judge_lottery_result.cur_dynamic is not None
+            or self.bili_judge_lottery_result.orig_dynamic is not None
+            or self.bili_judge_lottery_result.attached_card is not None
+        ):
+            self.bili_judge_lottery_result = BiliDynamicItemJudgeLotteryResult()
+            released = True
+        return released
+
     @property
     def pub_ts(self) -> int:
         """发布时间戳（秒）：优先取响应里的 pub_ts，缺失时从动态 id 反解。

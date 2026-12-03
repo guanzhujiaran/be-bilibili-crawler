@@ -28,11 +28,35 @@ from Utils.通用.Common import sem_gen, asyncio_gather
 from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 from Utils.通用.Tool import format_duration
 from Utils.推送.PushMe import a_push_error
+from Utils.通用.LogAggregator import LogAggregator
 from bili_common.core.log_mask import (
     format_full_response,
     full_response_log_enabled,
     response_brief,
 )
+
+
+#: ``moduleItemNull`` 的汇总：动态详情里「出错提醒」的整段 moduleItem JSON 是排查细节，
+#: 但故障期几乎每条动态都会命中，逐条 ERROR 会把日志与 loguru 队列一起打爆
+#: （2026-12-03：41 分钟 27,567 条 WARNING）。这里只计数，每个聚合窗口
+#: （默认 1 小时）汇总 1 条 WARNING，明细降 debug。
+_module_item_null_agg = LogAggregator(interval=3600.0)
+_module_item_null_count = 0
+
+
+def _note_module_item_null(dynamic_id) -> str | None:
+    """记一次 moduleItemNull；返回汇总文案（本轮窗口内无需输出时返回 None）。"""
+    global _module_item_null_count
+    _module_item_null_count += 1
+    decision = _module_item_null_agg.hit("module_item_null")
+    if not decision.allowed:
+        return None
+    total = _module_item_null_count
+    _module_item_null_count = 0
+    return (
+        f"moduleItemNull 汇总：窗口内共 {total} 条动态的 moduleItem 为空"
+        f"（最近 dynamic_id={dynamic_id}）"
+    )
 
 
 class StopCounter(BaseStopCounter):
@@ -314,9 +338,15 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
                                 if lot_data:
                                     lot_id = lot_data.get("lottery_id")
                 if module.get("moduleItemNull"):
-                    self.log.error(
-                        f"出错提醒的moduleItem： http://www.bilibili.com/opus/{dynamic_id}\t{json.dumps(module)}"
-                    )
+                    # ERROR → debug：整段 moduleItem JSON 有几十 KB，故障期逐条打会把
+                    # 日志量放大两个数量级；改为「计数 + 每窗口 1 条汇总」，明细留 debug。
+                    summary = _note_module_item_null(dynamic_id)
+                    if summary:
+                        self.log.warning(f"{summary}")
+                    else:
+                        self.log.debug(
+                            f"moduleItemNull dynamic_id={dynamic_id}\t{json.dumps(module)}"
+                        )
             if (
                 dynData.get("extend").get("origDesc") and not lot_id
             ):  # 获取官方抽奖，这里的可能会漏掉开头的官方抽奖

@@ -17,6 +17,7 @@ from Service.llm_service import config_store
 from Service.MQ.base.MQClient.BiliLotDataPublisher import BiliLotDataPublisher
 from Utils.FastAPI.alembic_manager import check_schemas, run_alembic_upgrade_head
 from Utils.FastAPI.loop_monitor import start_event_loop_stall_monitor
+from Utils.FastAPI.memory_sampler import start_memory_sampler
 from Utils.通用.Common import GLOBAL_SCHEDULER, asyncio_gather
 from controller.v1.background_service import BackgroundServiceController
 from log.base_log import myfastapi_logger
@@ -171,6 +172,16 @@ async def life_span(app: FastAPI):
             "事件循环卡顿监控已关闭（LOOP_MONITOR__ENABLED=false）"
         )
         stage.mark("loop_monitor_disabled")
+    # 周期内存采样：故障态下 RSS 上涨必须留时间轴（/debug/memory 只能事后手工 curl）。
+    # 每小时 1 条 WARNING 摘要 + 每次采样一条 debug，采样本身在线程里做，不阻塞事件循环。
+    if CONFIG.memory_sampler.enabled:
+        back_ground_tasks.append(start_memory_sampler())
+        stage.mark("memory_sampler_started")
+    else:
+        myfastapi_logger.warning(
+            "周期内存采样已关闭（MEMORY_SAMPLER__ENABLED=false）"
+        )
+        stage.mark("memory_sampler_disabled")
     if settings.IS_DEV:
         myfastapi_logger.info("开发环境不启动定时任务喵~")
         stage.mark("dev_skip_scheduler")

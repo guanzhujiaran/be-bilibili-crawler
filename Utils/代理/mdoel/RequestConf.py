@@ -34,24 +34,47 @@ class RequestRetryPolicy(CustomBaseModel):
         description="单次请求的累计重试等待上限（秒），None = 不限。"
         "即使 max_rounds=None（slow 大预算），也不能让单个任务重试数小时",
     )
+    max_total_attempts: int | None = Field(
+        default=None,
+        description="总尝试次数上限（与轮数 × 每轮次数并行生效）；None = 不限。"
+        "slow 档 max_rounds=None 时必须给它一个值，否则故障态下单个请求会无限重试",
+    )
+    max_elapsed_seconds: float | None = Field(
+        default=None,
+        description="单次请求的墙钟上限（秒，从进入 wrapper 起算、含每次请求本身耗时）；"
+        "``max_total_seconds`` 只累计 sleep，代理 30s 超时 × N 次并不会被它挡住",
+    )
     log_interval: int = Field(
         default=50, description="每累计多少次重试打一条告警（0 表示不打）"
     )
 
     @property
     def max_attempts(self) -> int | None:
-        """总尝试次数上限；``None`` 表示不限。"""
+        """「轮数 × 每轮次数」的尝试上限；``None`` 表示按轮数不限。"""
         if self.max_rounds is None:
             return None
         return max(1, self.max_rounds) * max(1, self.attempts_per_round)
 
-    def is_exhausted(self, attempts: int, waited_seconds: float = 0.0) -> bool:
+    def is_exhausted(
+        self,
+        attempts: int,
+        waited_seconds: float = 0.0,
+        elapsed_seconds: float = 0.0,
+    ) -> bool:
+        """三条预算任一到点即耗尽：次数 / 累计等待 / 墙钟。"""
         total = self.max_attempts
         if total is not None and attempts >= total:
             return True
-        return (
+        if self.max_total_attempts is not None and attempts >= self.max_total_attempts:
+            return True
+        if (
             self.max_total_seconds is not None
             and waited_seconds >= self.max_total_seconds
+        ):
+            return True
+        return (
+            self.max_elapsed_seconds is not None
+            and elapsed_seconds >= self.max_elapsed_seconds
         )
 
     def delay_for(self, attempts: int) -> float:

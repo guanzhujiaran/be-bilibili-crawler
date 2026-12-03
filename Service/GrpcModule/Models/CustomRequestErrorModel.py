@@ -39,6 +39,61 @@ class RequestProxyResponseError(RequestKnownError):
         super().__init__(message, code)
 
 
+class CaptchaServiceUnavailableError(Request352Error):
+    """验证码（极验）链路连续失败，判定「验证码服务不可用」。
+
+    为什么单独成类：``code=100000 验证码获取失败`` 是**上游验证码服务**的问题
+    （unidbg 侧日志干净、本地链路正常），此时重建设备 / 换出口都没有意义 ——
+    2026-12-03 生产事故里每条 -352 都走「重建设备 → 重试」，5 小时里把设备池
+    与内存一起耗空（RSS 3.x G，5GiB 限额）。
+
+    继承 ``Request352Error`` 的目的：调用方（爬虫 worker / 轮次收尾）现有的
+    「风控类失败」分类与重试策略无需改动即可接住它；需要区分「验证码服务故障」
+    与「设备被风控」的调用方再按本类型判断。
+    """
+
+    def __init__(self, message="", code=-352, streak: int = 0, limit: int = 0):
+        super().__init__(message, code, token_acquired=False)
+        self.streak = streak
+        self.limit = limit
+
+
+class GrpcRequestBudgetExhausted(RequestKnownError):
+    """单次 gRPC 请求的尝试次数 / 总时长预算耗尽（快速失败）。
+
+    **不可再被上层无限重试**：它的语义是「这条请求在本轮已经救不回来了」，
+    由调用方按失败处理（落 crawl_failed_task / 交回队列延迟重入队），
+    而不是在同一个调用栈里继续 while 1。
+    """
+
+    def __init__(
+        self,
+        message="",
+        code=-6,
+        attempts: int = 0,
+        elapsed_seconds: float = 0.0,
+        reason: str = "",
+    ):
+        super().__init__(message, code)
+        self.attempts = attempts
+        self.elapsed_seconds = elapsed_seconds
+        self.reason = reason or "budget"
+
+
+class MetadataUnavailableError(RequestKnownError):
+    """取不到可用的 metadata（设备 / buvid / ticket）：池等待超时或建链失败。
+
+    以前这两种情况都是 ``while 1 + sleep`` 永久挂住（配额还可能已经漏掉），
+    请求既不成功也不失败，worker 并发额度被慢慢吃光。现在明确抛错，
+    由调用方按「环境不可用」处理。
+    """
+
+    def __init__(self, message="", code=-7, reason: str = "", waited_seconds: float = 0.0):
+        super().__init__(message, code)
+        self.reason = reason
+        self.waited_seconds = waited_seconds
+
+
 class RequestProxyNetworkError(RequestProxyResponseError):
     """网络层代理失败（curl 28/7/35、407、连接失败、超时）。
 

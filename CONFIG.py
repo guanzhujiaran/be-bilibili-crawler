@@ -725,6 +725,12 @@ class ProxyRetryTierConfig(BaseModel):
     backoff_jitter: float = 0.2
     # 单次请求累计重试等待上限（秒）：即使 max_rounds=None，也不会让单个任务重试数小时
     max_total_seconds: float | None = 10.0
+    #: 总尝试次数上限（与「轮数 × 每轮次数」并行生效）：slow 档轮数不限，
+    #: 靠这个把「单请求无限重试」截断（与 gRPC 侧的 request_max_attempts 同口径）
+    max_total_attempts: int | None = None
+    #: 单请求从进入 wrapper 起的**墙钟**上限（秒，含每次请求本身耗时）：
+    #: ``max_total_seconds`` 只累计 sleep，代理 30s 超时 × N 次并不会被它挡住
+    max_elapsed_seconds: float | None = None
     log_interval: int = 50
 
 
@@ -764,6 +770,10 @@ class ProxyRetryConfig(BaseModel):
         backoff_jitter=0.2,
         # 3 分钟：足够等到「后台补池 / 短暂网络抖动」恢复，又不会让单个 worker 挂几小时
         max_total_seconds=180.0,
+        # 轮数不限（等池子恢复），但总次数与墙钟都要有上限：
+        # 2026-12-03 极验不可用时，slow 档「次数不限」让单请求在故障期无限重试
+        max_total_attempts=8,
+        max_elapsed_seconds=600.0,
         log_interval=10,
     )
 
@@ -777,6 +787,8 @@ class ProxyRetryConfig(BaseModel):
             backoff_max=cfg.backoff_max,
             backoff_jitter=cfg.backoff_jitter,
             max_total_seconds=cfg.max_total_seconds,
+            max_total_attempts=cfg.max_total_attempts,
+            max_elapsed_seconds=cfg.max_elapsed_seconds,
             log_interval=cfg.log_interval,
         )
 
@@ -918,6 +930,41 @@ class GrpcDeviceConfig(BaseModel):
         description="gRPC 池代理连续多少次**连接失败**后改走专线：免费池对 HTTP/2 经常整片不可用，"
         "按权重随机（1000:2）永远抽不回专线，每条请求都白等 30s 超时",
     )
+    # ---- 单请求的重试上限（2026-12-03 事故：极验不可用 → 每条请求无限重试）----
+    request_max_attempts: int = Field(
+        default=5,
+        description="单次 gRPC 请求的最大尝试次数（连接失败 / -352 / 未知错误都算一次）；"
+        "超过直接抛错交给调用方按失败处理，不再 while 1 无限重试",
+    )
+    request_budget_seconds: float = Field(
+        default=120.0,
+        description="单次 gRPC 请求的总时长预算（秒）：到点即抛错，单次请求仍受 timeout 约束",
+    )
+    captcha_fail_streak_limit: int = Field(
+        default=2,
+        description="连续多少次「-352 且极验未取得 token」（验证码服务不可用 / 验证码获取失败）"
+        "就判定验证码链路故障并快速失败：这时重建设备没有任何意义，只会把设备池与内存耗空",
+    )
+    # ---- metadata 池（配额 / 建链）----
+    metadata_wait_timeout_seconds: float = Field(
+        default=60.0,
+        description="等 metadata 池空位的最长等待（秒）：超过抛错，不再 while 1 + sleep(1) 永久挂住",
+    )
+    metadata_build_max_attempts: int = Field(
+        default=3,
+        description="新建一台 metadata（buvid / ticket / abserver）的最大尝试次数："
+        "bili-ticket 获取失败以前是 sleep 30s 后无限重试",
+    )
+    metadata_build_timeout_seconds: float = Field(
+        default=120.0,
+        description="新建一台 metadata 的总时长预算（秒）：防止建链卡死把队列耗空",
+    )
+    # ---- 故障态日志聚合 ----
+    log_aggregate_interval_seconds: float = Field(
+        default=60.0,
+        description="同类事件（-352 / 专线降级 / 池无 http 代理 / 极验失败）的日志聚合间隔（秒）："
+        "同一原因每个窗口只打 1 条 WARNING，明细降 debug",
+    )
 
 
 class BiliSpaceMonitorConfig(BaseModel):
@@ -1012,6 +1059,29 @@ class LoopMonitorConfig(BaseModel):
         default=True,
         description="启动期是否按阶段打 WARNING 里程碑（LOG_LEVEL=WARNING 下也可见，带耗时），"
         "用于定位「卡在 lifespan 哪一步」",
+    )
+
+
+class MemorySamplerConfig(BaseModel):
+    """周期内存采样（见 ``Utils/FastAPI/memory_sampler.py``）。
+
+    2026-12-03 事故复盘：故障期间 RSS 从 663MB 涨到 3.x GB（5GiB 限额），重启才恢复；
+    ``/debug/memory`` 只能事后手工 curl，抓不到「涨的那一刻」。本采样把同一份数据
+    按固定间隔记进日志：``debug`` 每次全量，``WARNING`` 每小时 1 条摘要。
+
+    env 覆盖（嵌套双下划线）：``MEMORY_SAMPLER__ENABLED=false``、
+    ``MEMORY_SAMPLER__INTERVAL_SECONDS=30``
+    """
+
+    enabled: bool = Field(default=True, description="是否启动周期内存采样")
+    interval_seconds: float = Field(
+        default=60.0, description="采样间隔（秒）：读 /proc 与 cgroup，纯文件读取，不阻塞事件循环"
+    )
+    summary_interval_seconds: float = Field(
+        default=3600.0, description="WARNING 摘要间隔（秒）：默认每小时 1 条，其余走 debug"
+    )
+    top_types: int = Field(
+        default=10, description="摘要里列出的「GC 类型增量 topN」条数"
     )
 
 
@@ -1272,6 +1342,8 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     grpc_device: GrpcDeviceConfig = GrpcDeviceConfig()
     # ===== 事件循环卡顿监控 / 取证（阈值 / 采样 / 抓栈节流）=====
     loop_monitor: LoopMonitorConfig = LoopMonitorConfig()
+    # ===== 周期内存采样（RSS / cgroup anon / GC 类型增量 / task 数）=====
+    memory_sampler: MemorySamplerConfig = MemorySamplerConfig()
 
     # ===== 第三方抽奖动态获取 =====
     get_others_lot: GetOthersLotDynConfig = GetOthersLotDynConfig()
@@ -1666,6 +1738,8 @@ class _CONFIG:
     grpc_device = settings.grpc_device
     # 事件循环卡顿监控 / 取证（Utils/FastAPI/loop_monitor.py 读这里）
     loop_monitor = settings.loop_monitor
+    # 周期内存采样（Utils/FastAPI/memory_sampler.py 读这里）
+    memory_sampler = settings.memory_sampler
     my_ipv6_addr = settings.PROXY_SERVER
     unidbg_addr = f"http://{settings.UNIDBG_HOST}:{settings.UNIDBG_PORT}"
     RabbitMQConfig = RabbitMQConfig()

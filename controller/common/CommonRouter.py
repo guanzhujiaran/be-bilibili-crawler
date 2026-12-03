@@ -2,12 +2,12 @@ import asyncio
 import gc
 import traceback
 import tracemalloc
-from collections import Counter
 from datetime import datetime
 from typing import Literal
 
 from fastapi import Body, HTTPException, Path, Query
 from ApiRoutes import RouterPaths, RouterNames, RouterTags
+from Utils.FastAPI import memory_probe
 from controller.common.base import new_router
 from log.base_log import myfastapi_logger
 from Models.lottery_database.bili.LotteryDataModels import reserveInfo
@@ -78,53 +78,11 @@ async def app_avaliable_api():
 
 
 # region 进程内存观测（内部接口：路径不在网关白名单内，故不对外公开）
-_MEMORY_STATUS_FIELDS = ("VmRSS", "VmHWM", "VmData", "Threads")
-_CGROUP_STAT_FIELDS = ("anon", "active_anon", "inactive_anon", "file")
-_CGROUP_ALIASES = {
-    "total_rss": "anon",
-    "total_cache": "file",
-    "total_active_anon": "active_anon",
-    "total_inactive_anon": "inactive_anon",
-}
-
-
-def _read_proc_status() -> dict:
-    """只读 /proc/self/status 的指定字段（不引入 psutil）。"""
-    values: dict[str, str] = {}
-    try:
-        with open("/proc/self/status", "r", encoding="utf-8") as fh:
-            for line in fh:
-                key, _, value = line.partition(":")
-                if key in _MEMORY_STATUS_FIELDS:
-                    values[key] = value.strip()
-    except OSError as e:
-        values["error"] = f"{type(e).__name__}: {e}"
-    return values
-
-
-def _read_cgroup_memory() -> dict:
-    """只读 cgroup memory.stat：区分 anon（活对象）与 inactive_anon（分配器空闲页）。"""
-    for path in (
-        "/sys/fs/cgroup/memory.stat",  # cgroup v2
-        "/sys/fs/cgroup/memory/memory.stat",  # cgroup v1
-    ):
-        try:
-            raw: dict[str, int] = {}
-            with open(path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    key, _, value = line.partition(" ")
-                    if key in _CGROUP_STAT_FIELDS or key in _CGROUP_ALIASES:
-                        raw[_CGROUP_ALIASES.get(key, key)] = int(value.strip() or 0)
-            return {"path": path, **{k: raw.get(k, 0) for k in _CGROUP_STAT_FIELDS}}
-        except (OSError, ValueError):
-            continue
-    return {"error": "无法读取 cgroup memory.stat"}
-
-
-def _gc_type_counts(limit: int = 20) -> list[dict]:
-    """按类型名统计 gc.get_objects()（只返回数量，禁止序列化对象本身）。"""
-    counter = Counter(type(obj).__name__ for obj in gc.get_objects())
-    return [{"type": name, "count": count} for name, count in counter.most_common(limit)]
+# 读取层抽到 Utils/FastAPI/memory_probe.py：周期采样（memory_sampler）与本接口
+# 必须用同一套口径，否则「采样曲线」和「手工 curl 的结果」对不上。
+_read_proc_status = memory_probe.read_proc_status
+_read_cgroup_memory = memory_probe.read_cgroup_memory
+_gc_type_counts = memory_probe.gc_type_counts
 
 
 def _tracemalloc_report(limit: int = 20) -> dict:

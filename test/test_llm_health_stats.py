@@ -108,6 +108,42 @@ def test_model_missing_keywords_are_permanent_regardless_of_status():
         assert kind is LLMFailureKind.PERMANENT, message
 
 
+def test_403_quota_unverified_no_provider_is_recoverable_suspended():
+    """403 的「额度用尽 / 未验证 / 无 provider」是**可恢复**的长期不可用。
+
+    以前它们落进 PERMANENT：第 2 次命中就把配置删掉，而充值 / 完成验证 / 上游补
+    provider 之后本来可以自己好。现在统一 SUSPENDED（禁用 + 按小时恢复探测）。
+    """
+    cases = (
+        "403 Forbidden: 当前额度已用尽，请充值后重试",
+        "403 quota exceeded for this billing period",
+        "account not verified, please verify your email",
+        "账号未验证，请先完成认证",
+        "403 no available provider for this model",
+    )
+    for message in cases:
+        kind = classify_llm_failure(_FakeError(message, status_code=403))
+        assert kind is LLMFailureKind.SUSPENDED, message
+
+    # 普通 403（无上述文案）仍然是不可恢复（鉴权 / 权限）
+    assert (
+        classify_llm_failure(_FakeError("forbidden", status_code=403))
+        is LLMFailureKind.PERMANENT
+    )
+
+
+def test_403_suspended_slot_recovers_after_cooldown_without_removal():
+    """403 额度类失败只停用，不删配置；冷却（按小时）到点自动回到 healthy。"""
+    stats = LLMUsageStats()
+    error = _FakeError("403 quota exceeded", status_code=403, code="insufficient_quota")
+    for _ in range(PERMANENT_CONFIRM_HITS + 1):
+        stats.record_failure(error)
+        # 跳过冷却，模拟「冷却到点后又被探测一次」
+        stats.health._resume_at = 0.0
+    assert stats.state is not LLMState.REMOVED
+    assert stats.disabled is False
+
+
 def test_rate_limit_three_way_split():
     """429 按文案拆成「今日额度 / 欠费 / 频率限流」"""
     assert (

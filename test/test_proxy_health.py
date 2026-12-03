@@ -136,10 +136,29 @@ def test_fast_policy_is_two_rounds_of_three():
     assert policy.delay_for(6) <= CONFIG.proxy_retry.fast.backoff_max * 1.2
 
 
-def test_slow_policy_is_unbounded_with_backoff_cap():
+def test_slow_policy_rounds_unbounded_but_total_attempts_capped():
+    """slow 档「轮数不限」（等池子恢复），但总次数 / 墙钟必须有上限。
+
+    2026-12-03：极验不可用时 slow 档「次数预算 不限」让单请求在故障期无限重试，
+    41 分钟 27,567 条 WARNING、RSS 涨到 3.x G。现在总次数与墙钟都要能截断它。
+    """
     policy = CONFIG.proxy_retry.policy_for(ProxyTier.SLOW)
+    # 「轮数 × 每轮次数」仍是不限（保留原来的等池恢复语义）
     assert policy.max_attempts is None
-    assert policy.is_exhausted(10**6, waited_seconds=0.0) is False
+    # 但总次数上限存在，且到点即耗尽
+    assert policy.max_total_attempts is not None
+    assert policy.is_exhausted(10**6, waited_seconds=0.0) is True
+    assert policy.is_exhausted(policy.max_total_attempts - 1, waited_seconds=0.0) is False
+    # 墙钟上限同样生效（代理 30s 超时 × N 次不会被「累计等待」挡住）
+    assert policy.max_elapsed_seconds is not None
+    assert (
+        policy.is_exhausted(
+            1,
+            waited_seconds=0.0,
+            elapsed_seconds=policy.max_elapsed_seconds,
+        )
+        is True
+    )
     # 指数退避封顶 60s（配置可覆盖）
     cap = CONFIG.proxy_retry.slow.backoff_max
     assert policy.delay_for(1) <= cap

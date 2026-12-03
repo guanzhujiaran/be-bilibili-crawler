@@ -293,7 +293,64 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
         async with self._round_lock:
             await self._run_round(incremental=incremental)
 
+    def _release_round_items(self) -> None:
+        """释放本轮持有的动态对象（响应体 / 解析结果）与集合引用。
+
+        为什么需要：``goto_check_dynamic_item_set`` 里的 ``BiliDynamicItem`` 各自持有
+        一条动态的完整 gRPC 响应与解析结果（``dynamic_raw_resp`` / ``dynamic_raw_detail``
+        各几十 KB）。正常收尾时会随集合清空被回收，但**轮次异常终止**（异常 / 取消 /
+        故障态）时这些对象会一直挂在机器人单例上：2026-12-03 生产实测
+        ``BiliDynamicItem`` / ``DynamicDetailParsed`` 各有 613 个实例常驻，
+        是 RSS 上涨的一部分。这里在轮次出口无条件兜底释放。
+        """
+        released = 0
+        seen: set[int] = set()
+        pending: list[BiliDynamicItem] = [
+            obj
+            for obj in self.goto_check_dynamic_item_set
+            if isinstance(obj, BiliDynamicItem)
+        ]
+        pending.extend(
+            obj
+            for obj in self._current_phase_objs
+            if isinstance(obj, BiliDynamicItem)
+        )
+        # 用户对象里也挂着整轮抓到的动态（pub_lot_users 是发起抽奖用户，同样含动态集合）：
+        # 机器人是跨轮次复用的单例，这些引用会一直活到下一轮开头才被 clear()。
+        for user in self.bili_space_user_items_set:
+            pending.extend(
+                obj
+                for obj in user.dynamic_infos
+                if isinstance(obj, BiliDynamicItem)
+            )
+            for pub_user in user.pub_lot_users:
+                pending.extend(
+                    obj
+                    for obj in pub_user.dynamic_infos
+                    if isinstance(obj, BiliDynamicItem)
+                )
+        for obj in pending:
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if obj.release_heavy_payload():
+                released += 1
+        self.goto_check_dynamic_item_set.clear()
+        self._current_phase_objs = []
+        if released:
+            get_others_lot_log.info(
+                f"轮次{self.nowRound.lotRound_id}收尾：释放 {released} 条动态的"
+                f"响应体 / 解析结果（避免故障态常驻）"
+            )
+
     async def _run_round(self, incremental: bool) -> None:
+        """轮次入口：无论正常结束 / 异常 / 取消，都要释放本轮持有的动态对象。"""
+        try:
+            await self._run_round_inner(incremental)
+        finally:
+            self._release_round_items()
+
+    async def _run_round_inner(self, incremental: bool) -> None:
         self._incremental = incremental
         if incremental:
             self._max_pages = max(0, int(settings.get_others_lot.incremental_max_pages))

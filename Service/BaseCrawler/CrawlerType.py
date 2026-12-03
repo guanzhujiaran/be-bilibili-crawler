@@ -26,6 +26,8 @@ from Service.BaseCrawler.retry_queue import (
     crawl_failed_task_dao,
 )
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
+    GrpcRequestBudgetExhausted,
+    MetadataUnavailableError,
     ProxyRetryBudgetExhausted,
     Request352Error,
     Request412Error,
@@ -81,6 +83,12 @@ def classify_failure_reason(
         return FAILURE_NO_PROXY
     if isinstance(err, ProxyRetryBudgetExhausted):
         return FAILURE_BUDGET_EXHAUSTED
+    if isinstance(err, GrpcRequestBudgetExhausted):
+        # 单次 gRPC 请求的次数 / 时长预算耗尽（快速失败，不再 while 1 重试）
+        return FAILURE_BUDGET_EXHAUSTED
+    if isinstance(err, MetadataUnavailableError):
+        # 取不到 metadata（设备 / buvid / ticket）：属于通道环境不可用
+        return FAILURE_NO_PROXY
     if isinstance(err, (Request412Error, Request352Error)):
         return FAILURE_RISK_CONTROL
     if isinstance(err, (asyncio.TimeoutError, TimeoutError)):

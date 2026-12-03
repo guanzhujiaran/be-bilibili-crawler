@@ -41,7 +41,12 @@ from Utils.GrpcUtils.CONST import AppChannels
 from Utils.GrpcUtils.GrpcMsgTools import raw_resp_content_2_dict
 from Utils.推送.PushMe import a_push_error
 from log.base_log import BiliGrpcApi_logger, Voucher352_logger
-from Service.GrpcModule.Models.CustomRequestErrorModel import Request352Error
+from Service.GrpcModule.Models.CustomRequestErrorModel import (
+    CaptchaServiceUnavailableError,
+    GrpcRequestBudgetExhausted,
+    MetadataUnavailableError,
+    Request352Error,
+)
 from Service.GrpcModule.Models.GrpcApiBaseModel import MetaDataWrapper
 from Utils.GrpcUtils.metadata.device_env import DeviceEnv
 from Utils.GrpcUtils.metadata.device_pool import get_pool
@@ -96,6 +101,7 @@ from Utils.代理.mdoel.request_context import (
     note_failed_proxy,
 )
 from Utils.代理.mdoel.RiskScope import risk_scope_of, scope_label
+from Utils.通用.LogAggregator import LogAggregator, LogDecision
 from bili_common.core.log_mask import mask_text
 
 ad_extra = "979CD936E441AD18D4DA41A86BACC8168EBE79AA118B33339F80B75C0CD4A1992D36232462A56F4CC7C7E93BFAE33C2EDEA22F19D1DB9C021604DAB304035F8FD09CC00070E1751C322FDA073FE81362163A60D48EF19F79929E98E56202A64E9CC418923EBCC72B8D676AA9423D243CBA9F7F544456356D3F20CC8EF065EB485098B21A7C39249AAA2944F0878CEB6400A58D841A31395E563CC9C9D0EC24F85A956FC3C0BEBBD28A04F20CA973344137F8583324E9EA32FE172917A0F5068F6C711E0EE360CB39DF943E09D7479CDA7584FB8AAECF4207C2AE5CCB652D1B0E445CCF13E1DAC3DFE45D86190945FECFBD82ED8DFE3BC7182313203A9DF1D93BDB0B32F3542EF35D78A806F29C5F1A66D94790E1B3077361C48F0F6C62202E21E7ACB125B18093EA08237831BB23E545610141CEEDC7D7D3F1B2D8AA4E305B91C22C112EF4E12C0C90034FFE36E32304A3926E7AD04BB7A23C3068DBF1DD757C6B43837275DF468FB0AFA297B71A8C9422175EB48877DA262EF6A41351614E89C05AB4E47292E4B405E49BE54E5F0D30D6FBCB8B441433444A8C0E4B37EDF281170B66BA8CDF704CFEBC6C9C8A8AFD9B35B55A716DEF754409DE4300E5F7A609D6EFC5FF10F253513971D6D8F09552184C7ECF6A62358BB3DBF2DA3B2FFFB77A2F8D34E8DADECDAA842A5A4966797C03"
@@ -113,6 +119,37 @@ def grpc_error(err):
 
 #: gRPC 通道从代理池取代理的最大尝试次数：socks / 无协议的代理在这里被丢弃重取
 _GRPC_PROXY_PICK_TRIES = 5
+
+#: 故障态日志聚合：同一「原因」每个窗口只放行 1 条 WARNING，其余降 debug。
+#: 2026-12-03 极验不可用时，每条 -352 都会打 2~3 条带完整 body/headers 的 WARNING，
+#: 41 分钟 27,567 条（约 700 行/分钟），loguru 的 enqueue 队列跟着涨 —— 日志量本身就是
+#: 内存上涨的一部分。这里只做「机制」（按 key 节流），原因分类由调用方给定。
+_LOG_AGG = LogAggregator()
+
+
+def _aggregated(*parts: str) -> LogDecision:
+    """按 ``(scope, reason...)`` 聚合的一次判定（间隔取 ``CONFIG.grpc_device``）。"""
+    _LOG_AGG.interval = max(1.0, CONFIG.grpc_device.log_aggregate_interval_seconds)
+    return _LOG_AGG.hit(*parts)
+
+
+def _request_ident(grpc_req_message) -> str:
+    """取请求里最能定位问题的一个字段（动态 id / rid / uid），不带整个 body。"""
+    for attr in ("dynamic_id", "rid", "host_uid"):
+        try:
+            value = getattr(grpc_req_message, attr, "")
+        except Exception:  # noqa: BLE001 —— 只读展示字段，取不到就算了
+            continue
+        if value:
+            return f"{attr}={value}"
+    return ""
+
+
+def _proxy_brief(proxy: ProxyTab | None) -> str:
+    """代理的最小可读标识（脱敏，不打印账号密码）。"""
+    if proxy is None:
+        return "-"
+    return mask_text(str(proxy.computed_proxy_str or proxy.proxy))
 
 
 class BiliGrpc:
@@ -327,108 +364,191 @@ class BiliGrpc:
                 f"（允许 {CONFIG.grpc_device.grpc_proxy_schemes}），丢弃重取"
             )
         if skipped:
-            self.grpc_api_any_log.warning(
-                f"代理池连续 {len(skipped)} 条都不是 http/https 代理，回退专线"
-                f"（已跳过：{mask_text('、'.join(skipped[:5]))}）"
-            )
+            decision = _aggregated("grpc_pool_proxy", "no_http_proxy")
+            if decision.allowed:
+                self.grpc_api_any_log.warning(
+                    f"代理池连续 {len(skipped)} 条都不是 http/https 代理，回退专线"
+                    f"（已跳过：{mask_text('、'.join(skipped[:5]))}）"
+                    f" suppressed={decision.suppressed}"
+                )
+            else:
+                self.grpc_api_any_log.debug(
+                    f"代理池无 http/https 代理，回退专线（已在窗口内聚合，"
+                    f"key={mask_text('、'.join(skipped[:3]))}）"
+                )
         return None
 
     # endregion
 
-    async def metadata_productor(self, proxy) -> MetaDataWrapper:
+    # region metadata 池（配额 / 建链）
+    def _release_metadata_quota(self) -> None:
+        """归还一个 metadata 配额（``queue_num`` 只统计「在用 / 在途」的 metadata）。"""
+        self.queue_num = max(0, self.queue_num - 1)
+
+    def _take_reusable_metadata(self) -> MetaDataWrapper | None:
+        """从缓存池取一条可复用的 metadata；过期 / 超次数的顺手回收配额。"""
+        while self.metadata_list:
+            metadata = random.choice(self.metadata_list)
+            if metadata.is_need_delete:
+                self.metadata_list.remove(metadata)
+                self._release_metadata_quota()
+                continue
+            return metadata
+        return None
+
+    async def _reserve_metadata_slot(self) -> MetaDataWrapper | None:
+        """占一个 metadata 配额；池里有可复用的就直接返回它。
+
+        返回 ``None`` 表示「配额已占、需要自己新建」：调用方 **必须** 在失败时归还
+        （``_release_metadata_quota``），否则 ``queue_num`` 只增不减，最终所有请求
+        都卡在「池满且无可用 metadata」的等待里（2026-12-03 事故的内存 / 卡死形态）。
+
+        等待空位有硬超时：原来是 ``while 1 + sleep(1)``，池子被泄漏的配额占满时
+        请求既不会成功也不会失败，worker 并发额度被慢慢吃光。
         """
-        metadata生产者
-        :param proxy:
-        :return:
+        wait_timeout = max(1.0, CONFIG.grpc_device.metadata_wait_timeout_seconds)
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            if self.queue_num < self.metadata_pool_size:
+                self.queue_num += 1
+                return None
+            metadata = self._take_reusable_metadata()
+            if metadata is not None:
+                return metadata
+            if self.queue_num <= 0:
+                # 池里没有任何 metadata、也没有在途的：占一个配额自己建
+                self.queue_num += 1
+                return None
+            if time.monotonic() >= deadline:
+                raise MetadataUnavailableError(
+                    f"metadata 池等待空位超时（{wait_timeout:.0f}s）："
+                    f"queue_num={self.queue_num} cache={len(self.metadata_list)} "
+                    f"pool_size={self.metadata_pool_size}",
+                    reason="pool_wait_timeout",
+                    waited_seconds=wait_timeout,
+                )
+            await asyncio.sleep(1)
+
+    async def _build_metadata(self, proxy) -> MetaDataWrapper:
+        """新建一台 metadata（buvid / ticket / abserver），带有限尝试与总时长预算。
+
+        历史实现是 ``while 1`` + ticket 缺失就 ``sleep(30)`` 无限重试：
+        验证码 / ticket 服务故障时请求既不返回也不报错，配额与设备对象一起堆积。
         """
-        if self.queue_num < self.metadata_pool_size:
-            self.queue_num += 1
-            metadata: Union[MetaDataWrapper, None] = None
-        else:
-            while 1:
-                if len(self.metadata_list) > 0:
-                    metadata = random.choice(self.metadata_list)
-                    if metadata.is_need_delete:
-                        self.queue_num -= 1
-                        self.metadata_list.remove(metadata)
-                        continue
-                    # if not metadata.able(num_add=False):
-                    #     await asyncio.sleep(10)
-                    #     continue
-                    break
-                if len(self.metadata_list) == 0 and self.queue_num == 0:
-                    self.queue_num += 1
-                    metadata = None
-                    break
-                await asyncio.sleep(1)
-        if not metadata:
-            while 1:
-                brand = random.choice(self.brand_list)
+        max_attempts = max(1, CONFIG.grpc_device.metadata_build_max_attempts)
+        budget = max(1.0, CONFIG.grpc_device.metadata_build_timeout_seconds)
+        deadline = time.monotonic() + budget
+        last_error = ""
+        attempt = 0
+        while attempt < max_attempts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = last_error or "建链总时长预算耗尽"
+                break
+            attempt += 1
+            brand = random.choice(self.brand_list)
+            Dalvik = random.choice(self.Dalvik_list)
+            while not is_useable_Dalvik(Dalvik):
                 Dalvik = random.choice(self.Dalvik_list)
-                while not is_useable_Dalvik(Dalvik):
-                    Dalvik = random.choice(self.Dalvik_list)
-                version_name_build: LatestVersionBuild = random.choice(
-                    self.version_name_build_list
+            version_name_build: LatestVersionBuild = random.choice(
+                self.version_name_build_list
+            )
+            version_name = version_name_build.version
+            build = version_name_build.build
+            channel = random.choice(self.channel_list)
+            # 设备池：优先复用池里已有的设备（保留其 buvid/指纹/region），没有就新建。
+            # Redis 异常/超时不让爬取挂住：降级为本次新建一台
+            try:
+                device = await asyncio.wait_for(
+                    get_pool().acquire(
+                        brand=brand,
+                        Dalvik=Dalvik,
+                        version_name=version_name,
+                        build=build,
+                        channel=channel,
+                    ),
+                    timeout=10,
                 )
-                version_name = version_name_build.version
-                build = version_name_build.build
-                channel = random.choice(self.channel_list)
-                # self.grpc_api_any_log.debug(
-                #     f'当前metadata池数量：{len(self.metadata_list)}，总共{self.queue_num}个meta信息，前往获取新的metadata')
-                # 设备池：优先复用池里已有的设备（保留其 buvid/指纹/region），没有就新建。
-                # Redis 异常/超时不让爬取挂住：降级为本次新建一台
-                try:
-                    device = await asyncio.wait_for(
-                        get_pool().acquire(
-                            brand=brand,
-                            Dalvik=Dalvik,
-                            version_name=version_name,
-                            build=build,
-                            channel=channel,
-                        ),
-                        timeout=10,
-                    )
-                except Exception as pool_err:
-                    self.grpc_api_any_log.error(
-                        f"设备池取设备失败（降级为新建）：{type(pool_err).__name__} {pool_err}"
-                    )
-                    device = None
-                md, ticket_resp, metadat_basic_info = await make_metadata(
-                    "",
-                    brand=brand,
-                    Dalvik=Dalvik,
-                    version_name=version_name,
-                    build=build,
-                    channel=channel,
-                    proxy=proxy,
-                    device=device,
+            except Exception as pool_err:
+                self.grpc_api_any_log.error(
+                    f"设备池取设备失败（降级为新建）：{type(pool_err).__name__} {pool_err}"
                 )
-                session_id = uuid.uuid4().hex[0:8]
-                md_dict = dict(md)
-                if not md_dict.get("x-bili-ticket"):
-                    self.grpc_api_any_log.error(f"bili-ticket获取失败！{md}")
-                    await asyncio.sleep(30)
-                    continue
+                device = None
+            try:
+                # 建链本身也必须受预算约束：make_metadata 内部是多段网络往返
+                # （buvid / ticket / unidbg），无上限时一次卡死就能顶穿整个请求预算。
+                md, ticket_resp, metadat_basic_info = await asyncio.wait_for(
+                    make_metadata(
+                        "",
+                        brand=brand,
+                        Dalvik=Dalvik,
+                        version_name=version_name,
+                        build=build,
+                        channel=channel,
+                        proxy=proxy,
+                        device=device,
+                    ),
+                    timeout=max(1.0, deadline - time.monotonic()),
+                )
+            except Exception as build_err:
+                # 建链链路（unidbg / ticket / abserver）自身异常：算一次失败的尝试，
+                # 由上面的次数 / 时长预算收敛，不再把异常直接抛给业务请求。
+                last_error = f"{type(build_err).__name__}: {build_err}"
+                decision = _aggregated("metadata_build", "make_metadata_error")
+                if decision.allowed:
+                    self.grpc_api_any_log.warning(
+                        f"建链失败（make_metadata，第 {attempt}/{max_attempts} 次）："
+                        f"{last_error} suppressed={decision.suppressed}"
+                    )
                 else:
-                    try:
-                        await resource_abtest_abserver(
-                            buvid=metadat_basic_info.buvid,
-                            fp_local=metadat_basic_info.fp_local,
-                            fp_remote=metadat_basic_info.fp_remote,
-                            session_id=session_id,
-                            guestid=metadat_basic_info.guestid,
-                            app_version_name=metadat_basic_info.app_version_name,
-                            model=metadat_basic_info.model,
-                            app_build=metadat_basic_info.app_build,
-                            channel=metadat_basic_info.channel,
-                            osver=metadat_basic_info.osver,
-                            ticket=metadat_basic_info.ticket,
-                            brand=metadat_basic_info.brand,
-                        )
-                        self.grpc_api_any_log.debug(f"激活metadata成功！{md}")
-                    except Exception:
-                        self.grpc_api_any_log.exception("激活metadata失败！")
-                    break
+                    self.grpc_api_any_log.debug(
+                        f"建链失败（make_metadata，已在窗口内聚合）：{last_error}"
+                    )
+                backoff = min(10.0, max(0.0, deadline - time.monotonic()))
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
+                continue
+            session_id = uuid.uuid4().hex[0:8]
+            md_dict = dict(md)
+            if not md_dict.get("x-bili-ticket"):
+                last_error = "x-bili-ticket 缺失"
+                decision = _aggregated("metadata_build", "no_ticket")
+                if decision.allowed:
+                    self.grpc_api_any_log.warning(
+                        f"bili-ticket 获取失败，将重建 metadata："
+                        f"第 {attempt}/{max_attempts} 次，buvid={metadat_basic_info.buvid} "
+                        f"proxy={_proxy_brief(None)} suppressed={decision.suppressed}"
+                    )
+                else:
+                    self.grpc_api_any_log.debug(
+                        f"bili-ticket 获取失败（已在窗口内聚合）：buvid="
+                        f"{metadat_basic_info.buvid} 第 {attempt}/{max_attempts} 次"
+                    )
+                # 退避但不超过剩余预算：不再无条件 sleep 30s 无限重试
+                backoff = min(30.0, max(0.0, deadline - time.monotonic()))
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
+                continue
+            try:
+                await resource_abtest_abserver(
+                    buvid=metadat_basic_info.buvid,
+                    fp_local=metadat_basic_info.fp_local,
+                    fp_remote=metadat_basic_info.fp_remote,
+                    session_id=session_id,
+                    guestid=metadat_basic_info.guestid,
+                    app_version_name=metadat_basic_info.app_version_name,
+                    model=metadat_basic_info.model,
+                    app_build=metadat_basic_info.app_build,
+                    channel=metadat_basic_info.channel,
+                    osver=metadat_basic_info.osver,
+                    ticket=metadat_basic_info.ticket,
+                    brand=metadat_basic_info.brand,
+                )
+                self.grpc_api_any_log.debug(
+                    f"激活metadata成功！buvid={metadat_basic_info.buvid}"
+                )
+            except Exception:
+                self.grpc_api_any_log.exception("激活metadata失败！")
             metadata = MetaDataWrapper(
                 md=md,
                 buvid=metadat_basic_info.buvid,
@@ -453,8 +573,30 @@ class BiliGrpc:
                     self.grpc_api_any_log.error(
                         f"设备池回写失败：{type(pool_err).__name__} {pool_err}"
                     )
-        # self.grpc_api_any_log.debug(f'当前metadata池数量：{len(self.metadata_list)}')
-        return metadata
+            return metadata
+        raise MetadataUnavailableError(
+            f"新建 metadata 失败（{attempt}/{max_attempts} 次，预算 {budget:.0f}s）：{last_error}",
+            reason="build_failed",
+        )
+
+    async def metadata_productor(self, proxy) -> MetaDataWrapper:
+        """
+        metadata生产者
+        :param proxy:
+        :return:
+        """
+        metadata = await self._reserve_metadata_slot()
+        if metadata is not None:
+            return metadata
+        try:
+            return await self._build_metadata(proxy)
+        except BaseException:
+            # 配额是「正在使用中」的计数：建不出来就必须还回去，
+            # 否则故障态下 queue_num 只增不减，最终把整个池子锁死。
+            self._release_metadata_quota()
+            raise
+
+    # endregion
 
     # region 出口决策（专线 / 代理池）
     async def _local_exit_blocked_reason(self, scope: str | None = None) -> str:
@@ -527,10 +669,18 @@ class BiliGrpc:
             )
         elif self._pool_grpc_pinned():
             proxy_flag = False
-            self.grpc_api_any_log.warning(
-                f"gRPC 池代理连续 {self._pool_grpc_fail_streak} 次连不上"
-                f"（阈值 {CONFIG.grpc_device.pool_fail_streak_to_local}），本次改用专线"
-            )
+            decision = _aggregated("grpc_pool_proxy", "pinned_to_local")
+            if decision.allowed:
+                self.grpc_api_any_log.warning(
+                    f"gRPC 池代理连续 {self._pool_grpc_fail_streak} 次连不上"
+                    f"（阈值 {CONFIG.grpc_device.pool_fail_streak_to_local}），本次改用专线"
+                    f" suppressed={decision.suppressed}"
+                )
+            else:
+                self.grpc_api_any_log.debug(
+                    f"gRPC 池代理连不上，仍走专线（已在窗口内聚合，"
+                    f"streak={self._pool_grpc_fail_streak}）"
+                )
         elif validate_token:
             # 手上已有有效的 gaia token：继续用同一出口，换出口等于重新被挑战
             proxy_flag = False
@@ -547,9 +697,17 @@ class BiliGrpc:
             return True
         blocked = await self._local_exit_blocked_reason(scope)
         if blocked:
-            self.grpc_api_any_log.warning(
-                f"专线不可用（{blocked}），本次降级到 gRPC 代理池"
-            )
+            # 按「原因」聚合：冷却 / 本任务内失败 / 未配置 各自每分钟最多 1 条
+            decision = _aggregated("grpc_local_exit", blocked)
+            if decision.allowed:
+                self.grpc_api_any_log.warning(
+                    f"专线不可用（{blocked}），本次降级到 gRPC 代理池"
+                    f" suppressed={decision.suppressed}"
+                )
+            else:
+                self.grpc_api_any_log.debug(
+                    f"专线不可用（{blocked}），降级到 gRPC 代理池（已在窗口内聚合）"
+                )
             return True
         return False
 
@@ -623,9 +781,14 @@ class BiliGrpc:
         继续换 IP 只会把池子里的出口一条条打成 -352。
         """
         if md is not None:
+            # 配额只在「真的从缓存池摘掉」时归还：它可能已被别的协程按
+            # is_need_delete 摘除并归还过，重复扣减会让 queue_num 失真。
+            removed = False
             if md in self.metadata_list:
                 self.metadata_list.remove(md)
-                self.queue_num = max(0, self.queue_num - 1)
+                removed = True
+            if removed:
+                self._release_metadata_quota()
             device = getattr(md, "device", None)
             if device:
                 try:
@@ -668,7 +831,37 @@ class BiliGrpc:
         # 风控域：gRPC 方法与 web 接口的风控相互独立（DynDetail -352 不应冷却 web 接口）。
         # func_name 为空时用 url（含 ``/bilibili.app.dynamic.v2.Dynamic/DynDetail``）推导。
         grpc_scope = risk_scope_of(func_name or url, channel="grpc")
+        # ---- 单请求的硬上限（2026-12-03 事故：极验不可用导致 while 1 无限重试）----
+        max_attempts = max(1, int(CONFIG.grpc_device.request_max_attempts))
+        budget_seconds = max(1.0, float(CONFIG.grpc_device.request_budget_seconds))
+        captcha_limit = max(1, int(CONFIG.grpc_device.captcha_fail_streak_limit))
+        started_at = time.monotonic()
+        attempt = 0
+        # 连续「-352 且极验未取得 token」的次数：达到阈值直接抛错，
+        # 不再走「重建设备 → 重试」——验证码服务故障时重建设备没有任何意义。
+        captcha_fail_streak = 0
+        req_ident = _request_ident(grpc_req_message)
         while 1:
+            attempt += 1
+            elapsed = time.monotonic() - started_at
+            if attempt > max_attempts:
+                raise GrpcRequestBudgetExhausted(
+                    f"{func_name} 尝试次数达到上限 {max_attempts}，快速失败："
+                    f"url={url} {req_ident} elapsed={elapsed:.1f}s "
+                    f"captcha_fail_streak={captcha_fail_streak}",
+                    attempts=attempt - 1,
+                    elapsed_seconds=elapsed,
+                    reason="max_attempts",
+                )
+            if elapsed >= budget_seconds:
+                raise GrpcRequestBudgetExhausted(
+                    f"{func_name} 超过单请求总时长预算 {budget_seconds:.0f}s，快速失败："
+                    f"url={url} {req_ident} attempts={attempt - 1} "
+                    f"captcha_fail_streak={captcha_fail_streak}",
+                    attempts=attempt - 1,
+                    elapsed_seconds=elapsed,
+                    reason="deadline",
+                )
             # self.grpc_api_any_log.debug(f'距离上次352时间：{int(time.time()) - self.latest_352_ts}秒')
             proxy_flag = await self._decide_use_proxy(
                 force_proxy=force_proxy,
@@ -737,6 +930,8 @@ class BiliGrpc:
                     if force_proxy
                     else proxy.proxy
                 )
+                # 单次请求的超时不超过剩余预算：否则 30s 超时 × 若干次会顶穿总预算
+                remaining = max(1.0, budget_seconds - (time.monotonic() - started_at))
                 self.grpc_api_any_log.debug(
                     f"请求url：{url}\n请求body：{grpc_req_message}\n请求headers：{new_headers}\n请求代理：{using_proxy}"
                 )
@@ -746,7 +941,7 @@ class BiliGrpc:
                     data=data,
                     headers=tuple(new_headers),
                     # headers=dict(new_headers),
-                    timeout=self.timeout,
+                    timeout=min(float(self.timeout), remaining),
                     proxies=using_proxy,
                 )
                 self.grpc_api_any_log.debug(
@@ -787,13 +982,35 @@ class BiliGrpc:
                     or "-412" in str(resp.headers.get("bili-status-code"))
                     or "-412" in str(resp.headers.get("Grpc-Message"))
                 ):  # -352的话尝试把这个metadata丢弃
-                    self.grpc_api_any_log.warning(
+                    status_code = (
+                        resp.headers.get("bili-status-code")
+                        or resp.headers.get("Grpc-Message")
+                    )
+                    # 排障最小字段：url / dynamic_id / buvid / proxy / 错误码 / 尝试次数。
+                    # 完整 body + headers 只留 debug —— 故障期它们是「一条几十 KB、每分钟几百条」
+                    # 的主要来源（2026-12-03：41 分钟 27,567 条 WARNING）。
+                    detail = (
+                        f"func={func_name or 'grpc'} url={url} {req_ident} "
+                        f"buvid={md.buvid if md else '-'} proxy={_proxy_brief(proxy)} "
+                        f"code={status_code} attempt={attempt}/{max_attempts} "
+                        f"token={'yes' if validate_token else 'no'}"
+                    )
+                    decision = _aggregated("grpc_risk", str(status_code), func_name or "grpc")
+                    if decision.allowed:
+                        self.grpc_api_any_log.warning(
+                            f"event=grpc_risk_control {detail} "
+                            f"suppressed={decision.suppressed}"
+                        )
+                    else:
+                        self.grpc_api_any_log.debug(
+                            f"event=grpc_risk_control {detail}（已在窗口内聚合）"
+                        )
+                    self.grpc_api_any_log.debug(
                         mask_text(
-                            f"\n-352报错！\n"
-                            f"url:{url}\n"
-                            f"body:{grpc_req_message}"
-                            f"headers:{new_headers}\n"
-                            f"token:{validate_token}\n"
+                            f"event=grpc_risk_control_detail {detail}\n"
+                            f"body={grpc_req_message}\n"
+                            f"headers={new_headers}\n"
+                            f"token={validate_token}\n"
                             f"{sqlalchemy_model_2_dict(proxy)}"
                         )
                     )
@@ -821,13 +1038,18 @@ class BiliGrpc:
                             # 极验这条链路自己就没拿到 token：属于「验证码服务不可用 /
                             # 验证码获取失败」，不能算作设备风险信号（见捕获分支）。
                             raise Request352Error(
-                                f"{func_name}\t{url} metadata已经发起了{md.used_times}次有效请求，遇到-352，未获取到-352验证token",
+                                f"{func_name} url={url} {req_ident} "
+                                f"metadata已经发起了{md.used_times}次有效请求，遇到-352，"
+                                f"未获取到-352验证token（attempt={attempt}/{max_attempts}）",
                                 -352,
                                 token_acquired=False,
                             )
                     else:
                         raise Request352Error(
-                            f"{func_name}\t{url} metadata已经发起了{md.used_times}次有效请求，携带validate_token{validate_token}请求依旧 -352报错-{proxy}\n{str(resp.headers)}\n{str(new_headers)}\n{str(data)}",
+                            f"{func_name} url={url} {req_ident} "
+                            f"metadata已经发起了{md.used_times}次有效请求，携带 validate_token "
+                            f"请求依旧 -352（proxy={_proxy_brief(proxy)}，"
+                            f"attempt={attempt}/{max_attempts}）",
                             -352,
                             token_acquired=True,
                         )
@@ -906,23 +1128,53 @@ class BiliGrpc:
                 # token 已被消费（或压根没取到）：下一轮必须重新取，
                 # 否则「携带旧 token + 同一个 md」会一直原地 352。
                 validate_token = ""
-                md.times_352 += 1
                 if _352_err.token_acquired:
+                    # 「拿到 token 仍被 -352」才是设备/出口被标记的信号，才推进设备风险计数
+                    md.times_352 += 1
+                    captcha_fail_streak = 0
                     # -352 是**出口风控**信号：cookie / 设备 / 出口前缀三者耦合，
                     # 不能一遇 -352 就剔除设备（一个坏前缀会把设备池逐台清空）。
                     # 按「出口前缀 + 设备」记账：同一前缀只记一次，
                     # 多个不同前缀都对它报 -352 才判定设备本身不可用。
                     await self._note_device_prefix_risk(md, proxy)
                 else:
+                    captcha_fail_streak += 1
                     # 极验环节就没拿到 token（服务不可用 / 验证码获取失败）：
-                    # 挑战都没做完，不能据此判定设备有问题，只记 WARNING（不记设备风险）。
+                    # 挑战都没做完，不能据此判定设备有问题（不记设备风险）。
                     # 否则验证码服务抖动会把设备池整批清空，重建出来还是同一类设备。
-                    self.grpc_api_any_log.warning(
-                        f"{func_name}\t{url} 极验未取得 token"
-                        f"（服务不可用 / 验证码获取失败），本次不计入设备风险：{_352_err}"
+                    decision = _aggregated(
+                        "grpc_captcha", func_name or "grpc", "no_token"
                     )
+                    captcha_detail = (
+                        f"func={func_name or 'grpc'} url={url} {req_ident} "
+                        f"buvid={md.buvid} proxy={_proxy_brief(proxy)} "
+                        f"code={_352_err.code} streak={captcha_fail_streak}/{captcha_limit} "
+                        f"attempt={attempt}/{max_attempts}"
+                    )
+                    if decision.allowed:
+                        self.grpc_api_any_log.warning(
+                            f"event=grpc_captcha_unavailable {captcha_detail} "
+                            f"（验证码服务不可用 / 验证码获取失败，不计入设备风险）"
+                            f" suppressed={decision.suppressed}"
+                        )
+                    else:
+                        self.grpc_api_any_log.debug(
+                            f"event=grpc_captcha_unavailable {captcha_detail}（已在窗口内聚合）"
+                        )
+                    if captcha_fail_streak >= captcha_limit:
+                        # 验证码链路连续失败：重建设备 / 换出口都救不回来，
+                        # 直接抛给调用方按失败处理（落失败队列 / 交回队列延迟重入队），
+                        # 不再在同一个调用栈里无限 while 1。
+                        raise CaptchaServiceUnavailableError(
+                            f"{func_name} 验证码链路连续 {captcha_fail_streak} 次未取得 token"
+                            f"（code={_352_err.code}，第 {attempt}/{max_attempts} 次尝试），"
+                            f"判定验证码服务不可用，快速失败：url={url} {req_ident} "
+                            f"buvid={md.buvid} proxy={_proxy_brief(proxy)}",
+                            streak=captcha_fail_streak,
+                            limit=captcha_limit,
+                        ) from _352_err
                 ipv6_proxy_weights -= 10
-                if proxy:
+                if proxy and _352_err.token_acquired:
                     if self._is_local_exit_proxy(proxy):
                         self.latest_352_ts = int(time.time())
                         self.grpc_api_any_log.debug(
@@ -932,31 +1184,74 @@ class BiliGrpc:
                         # 继续用专线，出口本身没坏（降级到免费池只会把每条请求拖到超时）。
                         # 专线的节流由前缀冷却负责（上面 handle_proxy_352）；
                         # 只有网络层连不上（专线端口黑洞）才算「本任务内专线已失败」。
-                    Voucher352_logger.warning(
-                        f"代理{proxy.proxy} 报错-352 被封禁\n{url}\n{new_headers}\n{grpc_req_message}"
+                    voucher_decision = _aggregated(
+                        "voucher352", _proxy_brief(proxy)
                     )
+                    if voucher_decision.allowed:
+                        # 排障最小字段即可：完整 headers / body 在故障期一条几十 KB
+                        Voucher352_logger.warning(
+                            f"代理{_proxy_brief(proxy)} 报错-352 被封禁 "
+                            f"url={url} {req_ident} buvid={md.buvid} "
+                            f"code={_352_err.code} attempt={attempt}/{max_attempts} "
+                            f"suppressed={voucher_decision.suppressed}"
+                        )
+                    else:
+                        Voucher352_logger.debug(
+                            f"代理{_proxy_brief(proxy)} 报错-352（已在窗口内聚合）"
+                        )
                     # gRPC 通道不再把代理在 MySQL 里永久置为不可用（否则几轮 352
                     # 就把池子打空），只在 Redis 健康度上做**当前 gRPC 风控域**的前缀冷却。
                     await handle_proxy_352(
                         proxy_tab=proxy, mark_db_invalid=False, scope=grpc_scope
                     )
                     ipv6_proxy_weights += 1
-                else:
+                elif not proxy:
                     real_proxy_weights += 20
+                else:
+                    # 极验没拿到 token：出口本身没有被标记，不能据此冷却出口前缀
+                    # （否则验证码服务一抖，专线就被整段冷却、流量全降级到免费池，
+                    # 每条请求等到超时 —— 这是 2026-11-16 的老坑）。
+                    self.grpc_api_any_log.debug(
+                        f"{func_name} url={url} {req_ident} 未取得 token 的 -352 "
+                        f"不记出口风控：proxy={_proxy_brief(proxy)}"
+                    )
                 if (
                     md
+                    and _352_err.token_acquired
                     and CONFIG.grpc_device.recreate_device_on_352
                     and md.times_352 <= max(1, CONFIG.grpc_device.max_352_times)
                 ):
-                    # 先换设备（而不是继续用同一个 md 换 IP）：极验拿不到 token 时
-                    # 换出口也没用（挑战本身失败），换台设备才是唯一可能解开的变量
-                    self.grpc_api_any_log.warning(
-                        f"{func_name}\t{url} -352 后重建设备：buvid={md.buvid} "
-                        f"累计 {md.times_352} 次（阈值 "
-                        f"{CONFIG.grpc_device.max_352_times}），丢弃当前 metadata"
-                    )
+                    # 只有「拿到 token 仍被 -352」才重建：这是设备 / 出口已被标记的信号。
+                    # 极验压根没拿到 token 时（验证码服务不可用）重建设备没有任何意义 ——
+                    # 2026-12-03 事故里每条 -352 都走一次「重建设备 → 重试」，
+                    # 5 小时把设备池与内存一起耗空。这种情况交给上面的
+                    # captcha_fail_streak 阈值快速失败。
+                    rebuild_decision = _aggregated("grpc_rebuild", func_name or "grpc")
+                    if rebuild_decision.allowed:
+                        self.grpc_api_any_log.warning(
+                            f"{func_name} url={url} {req_ident} -352 后重建设备："
+                            f"buvid={md.buvid} 累计 {md.times_352} 次（阈值 "
+                            f"{CONFIG.grpc_device.max_352_times}），丢弃当前 metadata "
+                            f"suppressed={rebuild_decision.suppressed}"
+                        )
+                    else:
+                        self.grpc_api_any_log.debug(
+                            f"{func_name} -352 后重建设备（已在窗口内聚合）："
+                            f"buvid={md.buvid} 累计 {md.times_352} 次"
+                        )
                     try:
                         md = await self._recreate_metadata(md)
+                    except MetadataUnavailableError as rebuild_err:
+                        # 建链本身被预算挡住：再循环也没有意义（下一轮还是同一条链路），
+                        # 直接抛给调用方按失败处理，避免故障期把请求挂在 while 里。
+                        raise GrpcRequestBudgetExhausted(
+                            f"{func_name} -352 后重建 metadata 失败，快速失败："
+                            f"url={url} {req_ident} attempts={attempt}/{max_attempts} "
+                            f"reason={rebuild_err.reason}",
+                            attempts=attempt,
+                            elapsed_seconds=time.monotonic() - started_at,
+                            reason="metadata_unavailable",
+                        ) from rebuild_err
                     except Exception as rebuild_err:  # noqa: BLE001
                         # 重建链路（buvid / ticket / abserver）本身也可能超时：
                         # 不能让它把整条请求打成异常，交给下一轮循环重新建
@@ -974,16 +1269,21 @@ class BiliGrpc:
                 if type(err) is DecodeError or type(err) is EncodeError:
                     self.grpc_api_any_log.error(
                         f"{func_name}\t"
-                        f"解析grpc消息失败！\n"
-                        f"{url}\n"
-                        f"{resp.headers}"
-                        f"{grpc_req_message}\n"
-                        f"{resp.text}\n"
-                        f"{resp.content.hex()}"
+                        f"解析grpc消息失败！url={url} {req_ident} "
+                        f"err={type(err).__name__}: {err} "
+                        f"resp_status={resp.status_code} resp_len={len(resp.content)}"
+                    )
+                    self.grpc_api_any_log.debug(
+                        f"解析grpc消息失败明细：\n{resp.headers}\n"
+                        f"{grpc_req_message}\n{resp.text}\n{resp.content.hex()}"
                     )
                     await a_push_error(
                         subject="运行异常",
-                        content=f"[Bili]解析grpc消息失败，解析结果为空\n解析grpc消息失败！{url}{grpc_req_message}{resp.text}{resp.content.hex()}",
+                        content=(
+                            f"[Bili]解析grpc消息失败，解析结果为空\n"
+                            f"url={url} {req_ident} err={type(err).__name__}: {err} "
+                            f"resp_len={len(resp.content)}"
+                        ),
                     )
                     if proxy:
                         await handle_proxy_succ(
@@ -992,10 +1292,25 @@ class BiliGrpc:
                         )
                     return {}
 
-                self.grpc_api_any_log.exception(
-                    f"{func_name}\n{grpc_req_message}\n{proxy.proxy}\n{url} grpc_get_dynamic_detail_by_type_and_rid\nBiliGRPC error: {err}\n"
-                    f"{new_headers}\n"
-                    f"{proxy.proxy}"
+                # 未知错误：排障字段一行，完整 headers / body 只留 debug
+                error_decision = _aggregated(
+                    "grpc_unknown_error", func_name or "grpc", type(err).__name__
+                )
+                summary = (
+                    f"{func_name} grpc 未知错误 url={url} {req_ident} "
+                    f"buvid={md.buvid if md else '-'} proxy={_proxy_brief(proxy)} "
+                    f"err={type(err).__name__}: {err} attempt={attempt}/{max_attempts}"
+                )
+                if error_decision.allowed:
+                    self.grpc_api_any_log.error(
+                        f"{summary} suppressed={error_decision.suppressed}"
+                    )
+                else:
+                    self.grpc_api_any_log.debug(
+                        f"{summary}（已在窗口内聚合）"
+                    )
+                self.grpc_api_any_log.debug(
+                    f"{summary}\n请求headers={new_headers}\n请求body={grpc_req_message}"
                 )
                 if proxy:
                     await handle_proxy_unknown_err(

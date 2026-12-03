@@ -152,6 +152,32 @@ _REQUEST_CODES = frozenset(
         "invalid_image_format",
     }
 )
+#: 403 里出现这些词 → 判为「长期不可用但**可恢复**」（额度用尽 / 账号未验证 /
+#: 无可用 provider）。这类失败以前落进 PERMANENT：第 2 次命中就把配置**删掉**，
+#: 而实际只要充值 / 完成验证 / 上游补上 provider 就能自己好。
+#: 现在统一走 SUSPENDED（禁用 + 按小时恢复探测，逐次翻倍到 24h 上限）。
+_RECOVERABLE_403_KEYWORDS = (
+    "quota",
+    "insufficient",
+    "exceeded",
+    "balance",
+    "额度",
+    "余额",
+    "欠费",
+    "not verified",
+    "unverified",
+    "verify",
+    "verification",
+    "未验证",
+    "未认证",
+    "实名",
+    "认证",
+    "no provider",
+    "no available provider",
+    "provider not available",
+    "无可用",
+)
+
 #: 429 文案里出现这些词 → 判为「今日额度耗尽」（等明天）
 _DAILY_KEYWORDS = (
     "daily",
@@ -310,7 +336,8 @@ def classify_llm_failure(error: BaseException) -> LLMFailureKind:
     """按服务器返回的状态码 / error code / 文案，判定这次失败该「怎么恢复」。
 
     优先级（自上而下短路）：
-    ``OUTPUT_INVALID`` → ``PERMANENT`` → ``SUSPENDED`` → ``QUOTA_EXHAUSTED``
+    ``OUTPUT_INVALID`` → ``SUSPENDED``（403 额度 / 未验证 / 无 provider）
+    → ``PERMANENT`` → ``SUSPENDED``（402 欠费）→ ``QUOTA_EXHAUSTED``
     → ``RATE_LIMITED`` → ``TRANSIENT`` → ``REQUEST``。
 
     分类不确定时保守落到 ``TRANSIENT`` / ``REQUEST``（只计数与短暂冷却，绝不删配置）。
@@ -325,6 +352,14 @@ def classify_llm_failure(error: BaseException) -> LLMFailureKind:
     #    误当成「上游 5xx 抖动」来熔断。
     if _is_output_invalid(error):
         return LLMFailureKind.OUTPUT_INVALID
+
+    # 0.5) 403 但属于「额度用尽 / 未验证 / 无 provider」：可恢复的长期不可用。
+    #      必须在 PERMANENT 之前判 —— 403 在 _PERMANENT_STATUS_CODES 里，
+    #      命中 2 次就会删配置，而这类问题充值 / 验证 / 上游补齐后自己会好。
+    if status == 403 and any(
+        keyword in text for keyword in _RECOVERABLE_403_KEYWORDS
+    ):
+        return LLMFailureKind.SUSPENDED
 
     # 1) 不可恢复：鉴权失败 / 模型不存在 / 模型已下线 / 权限不足。
     #    文案判定不限状态码：上游把「模型已下线」报成 400 / 404 / 410 / 503 都出现过。

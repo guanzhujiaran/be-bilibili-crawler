@@ -7,6 +7,7 @@ from typing import Callable
 from CONFIG import CONFIG
 from log.base_log import bapi_log
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
+    CaptchaServiceUnavailableError,
     ProxyRetryBudgetExhausted,
     Request352Error,
     Request412Error,
@@ -128,6 +129,10 @@ def request_wrapper(
             error_retry_count = 0
             known_error_retry_count = 0
             waited_seconds = 0.0
+            # 墙钟起点：``waited_seconds`` 只累计 sleep，代理 30s 超时 × N 次不会被它挡住，
+            # 所以额外用「从进入 wrapper 起的真实耗时」兜一层（与 gRPC 侧的
+            # request_budget_seconds 同口径）。
+            started_monotonic = time.monotonic()
             # 「代理已死 → 立即换号」的次数：独立于档位预算，不产生等待
             dead_switch_count = 0
             max_dead_switches = max(1, int(CONFIG.proxy_retry.dead_switch_max_attempts))
@@ -145,6 +150,11 @@ def request_wrapper(
                             f"（tier={effective_tier.value}，累计等待 {waited_seconds:.1f}s）"
                         )
                     return resp_dict
+                except CaptchaServiceUnavailableError:
+                    # 验证码服务不可用（挑战根本做不完）：在本 wrapper 里重试没有意义，
+                    # 直接抛给调用方按失败处理（落失败队列 / 交回队列延迟重入队），
+                    # 不消耗档位预算、也不触发代理池熔断（这不是代理的问题）。
+                    raise
                 except ProxyRetryBudgetExhausted:
                     # 已经在本 wrapper 内部判定过预算，绝不能再套一层无限重试
                     raise
@@ -197,17 +207,23 @@ def request_wrapper(
                         raise exhausted from known_err
                     known_error_retry_count += 1
                     delay = policy.delay_for(known_error_retry_count)
+                    elapsed_seconds = time.monotonic() - started_monotonic
                     if known_error_retry_count % log_interval == 1:
                         bapi_log.warning(
                             f"方法：【{fn.__name__}】 遇到可忽略错误"
                             f"（{_describe(known_err)}），tier={effective_tier.value}，"
                             f"已重试 {known_error_retry_count} 次"
-                            f"（次数预算 {policy.max_attempts or '不限'}，"
+                            f"（次数预算 "
+                            f"{policy.max_total_attempts or policy.max_attempts or '不限'}，"
                             f"时间预算 {policy.max_total_seconds or '不限'}s，"
-                            f"已等待 {waited_seconds:.1f}s）"
+                            f"墙钟 {policy.max_elapsed_seconds or '不限'}s，"
+                            f"已等待 {waited_seconds:.1f}s / 已耗时 {elapsed_seconds:.1f}s）"
                         )
-                    # 两条预算：次数（fast 2 轮 × 3 次）与累计等待（slow 也不能挂几小时）
-                    if policy.is_exhausted(known_error_retry_count, waited_seconds):
+                    # 三条预算：次数（fast 2 轮 × 3 次 / slow 总次数上限）、
+                    # 累计等待、以及从进入 wrapper 起算的墙钟
+                    if policy.is_exhausted(
+                        known_error_retry_count, waited_seconds, elapsed_seconds
+                    ):
                         if effective_tier is ProxyTier.FAST:
                             # fast 预算耗尽 → slow 兜底：让同一请求继续等代理池恢复。
                             # 只降一次（effective_tier 置 slow 后不会再进本分支），
@@ -236,7 +252,8 @@ def request_wrapper(
                         bapi_log.error(
                             f"方法：【{fn.__name__}】 重试预算耗尽"
                             f"（tier={effective_tier.value}，共 {known_error_retry_count} 次、"
-                            f"累计等待 {waited_seconds:.1f}s），"
+                            f"累计等待 {waited_seconds:.1f}s、墙钟 "
+                            f"{time.monotonic() - started_monotonic:.1f}s），"
                             f"交回队列延迟重入队。最后一次错误：{_describe(known_err)}"
                         )
                         exhausted_note = "（fast→slow 均耗尽）" if downgraded_from_fast else ""

@@ -36,6 +36,8 @@ from langchain_openai import ChatOpenAI
 from loguru import logger
 from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
+from Utils.通用.LogAggregator import LogAggregator
+
 from .health import (
     MAX_CONSECUTIVE_FAILURES,
     LLMFailureKind,
@@ -48,6 +50,27 @@ from .health import (
 
 # 速率统计窗口（秒）
 RATE_WINDOW_SECONDS = 60.0
+
+#: 同类失败日志的聚合间隔（秒）：故障期（额度用尽 / 未验证 / 无 provider）
+#: 每个在途消息都会让每个槽位各打一条 WARNING，几十个并发就能刷出数百行/分钟。
+#: 同一 (model, base_url, 异常类型, 错误码) 每 60s 只放行 1 条，其余降 debug。
+FAILURE_LOG_INTERVAL_SECONDS = 60.0
+_FAILURE_LOG_AGG = LogAggregator(interval=FAILURE_LOG_INTERVAL_SECONDS)
+
+
+def _failure_code(error: BaseException) -> str:
+    """取一个「同类」判定用的错误码（status / code），取不到就用空串。"""
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int):
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+    code = getattr(error, "code", None)
+    parts = []
+    if isinstance(status, int):
+        parts.append(f"status={status}")
+    if isinstance(code, str) and code:
+        parts.append(f"code={code}")
+    return ",".join(parts) or "-"
 
 
 def _secret_value(value: Any) -> str:
@@ -449,13 +472,34 @@ class TrackedChatOpenAI(ChatOpenAI):
 
         注意：消息与参数必须作为独立参数传给 loguru（不能用 f-string 拼成一条），
         否则 {} 占位符既不会被替换，还会把多行信息粘成一行。
+
+        同类失败（同一 model / base_url / 异常类型 / 错误码）60s 内只放行 1 条，
+        其余降 DEBUG 并计数：故障期每个在途消息都会让每个槽位各打一条，
+        日志量会随并发线性放大（2026-12-03 事故的日志洪峰）。
         """
+        decision = _FAILURE_LOG_AGG.hit(
+            "llm_failure",
+            self.model_name or "-",
+            self.openai_api_base or "-",
+            type(error).__name__,
+            _failure_code(error),
+        )
+        if not decision.allowed:
+            logger.debug(
+                "LLM 调用失败（同类错误已在 {}s 窗口内聚合）| {}: {}\n  {}",
+                int(FAILURE_LOG_INTERVAL_SECONDS),
+                type(error).__name__,
+                error,
+                self._failure_context(),
+            )
+            return
         logger.log(
             level,
-            "LLM 调用失败 | {}: {}\n  {}",
+            "LLM 调用失败 | {}: {}\n  {}\n  suppressed={}",
             type(error).__name__,
             error,
             self._failure_context(),
+            decision.suppressed,
         )
 
     def _record_call_failure(
