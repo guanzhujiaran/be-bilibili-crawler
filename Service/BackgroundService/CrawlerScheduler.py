@@ -69,22 +69,30 @@ class BackgroundService:
             crawler_name=BackgroundServiceName.STUCK_CHECK_SCHEDULER.value,
         )
         self.DYN_DETAIL_DATABASE_CLEANER = BaseScheduler(
-            # 每日：先导出抽奖信息 csv.gz，再归档冷数据 csv.gz 并删库。
+            # **月度**（每月 1 号 05:00）：先导出抽奖信息 csv.gz，再归档冷数据
+            # csv.gz 并删库。产物本来就是按月分片（csv_gz_io.iter_month_ranges +
+            # YYYY_MM 文件），按天调度只会让同一批月份反复空跑：
+            # 2026-12-03 那轮 0 点起跑了 73 分钟，遍历完从 2017 年开始的上百个空月，
+            # 一个文件都没写出来。改为月度后，一次调度覆盖「上月 + 历史补齐」。
             # 不许「启动即跑」：2026-11-15 每次重启都被抖动提前触发，归档读回
             # 大 gzip 包同步占住事件循环 238.97s，HTTP 全部超时。
-            func=cleaner.run_daily_backup,
-            cron_expr="0 0 * * *",
+            func=cleaner.run_monthly_backup,
+            cron_expr="0 5 1 * *",
             crawler_name=BackgroundServiceName.DYN_DETAIL_DATABASE_CLEANER.value,
-            default_interval_seconds=2 * 3600,
+            # 月度周期（28 天）留足余量，避免「上轮刚结束 → 下轮判定间隔不足」
+            default_interval_seconds=28 * 86400,
             run_on_startup=False,
         )
         self.TABLESPACE_MAINTENANCE = BaseScheduler(
-            # 每月 1 号 04:30：把上月归档删库后残留的 InnoDB 空洞还给操作系统。
-            # 放在 0 点归档任务之后、白天业务前，整表重建（ALTER TABLE ... FORCE）
-            # 需要接近表大小的临时磁盘，默认只有空洞够大才真的重建。
+            # 每月 1 号 08:00：把本轮归档删库后残留的 InnoDB 空洞还给操作系统。
+            # **必须与归档错开（归档 05:00 起）**：整表重建（ALTER TABLE ... FORCE）
+            # 需要接近表大小的临时磁盘，和归档写 csv.gz 抢同一块盘的临时空间，
+            # 首次补齐 15 个月历史时会把 DYN_BACKUP_DIR 直接写满。
+            # 另外 tablespace_maintenance 自身会检查「本轮归档是否已成功结束」，
+            # 归档仍在跑 / 失败时直接跳过本次重建（见 run_monthly_maintenance）。
             # 同样是月级重活，只在 cron 的下一次触发时间跑，不跟启动抢资源。
             func=run_monthly_maintenance,
-            cron_expr="30 4 1 * *",
+            cron_expr="0 8 1 * *",
             crawler_name=BackgroundServiceName.TABLESPACE_MAINTENANCE.value,
             default_interval_seconds=25 * 86400,
             run_on_startup=False,

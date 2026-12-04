@@ -49,7 +49,9 @@ from Models.MQ.PrizeExtractResult import (
     OfficialPrizeExtractResult,
     PrizeExtractResult,
 )
+from Models.lottery_database.bili.LotteryDataModels import LotExtraInfoLotType
 from Service.GetOthersLotDyn.Sql.sql_helper import SqlHelper
+from Service.GetOthersLotDyn.filter.lottery_regex_filter import judge_lottery_by_regex
 from Service.GetOthersLotDyn.parser.prize_extractor import (
     PrizeExtractResp,
     extract_prize_info_for_biliopusdb,
@@ -209,6 +211,35 @@ async def _already_stored(params: PrizeExtractParams) -> bool:
     return await SqlHelper.is_extra_info_exists(ref_id=ref_id, lot_type=params.lot_type)
 
 
+def _is_hot_dynamic(params: PrizeExtractParams) -> bool:
+    """互动量超阈值的热门动态：历史规则要求「不是抽奖也收进来凑个数」，
+    因此不做正则初筛，仍然交给大模型判断。
+
+    阈值取自 ``settings.get_others_lot.hot_comment_threshold / hot_forward_threshold``
+    （运行期读取，调参无需改代码）。
+    """
+    cfg = settings.get_others_lot
+    return (
+        (params.comment_count or 0) > int(cfg.hot_comment_threshold)
+        or (params.forward_count or 0) > int(cfg.hot_forward_threshold)
+    )
+
+
+async def _store_not_lottery_by_regex(params: PrizeExtractParams, ref_id: int) -> None:
+    """正则初筛未命中：落一条 is_lot=0 的标记行，跳过大模型。
+
+    为什么要写这行：``GetOthersLotDynRobot._after_scrapy`` 靠
+    ``t_lot_extra_info`` 是否存在来判断「MQ 是否已处理完这些动态」，
+    只 ack 不落库会让每轮的收尾等待跑满超时、并把动态推进待补偿列表。
+    写入后 ``_already_stored`` 也会命中，重复消息直接 ack。
+    """
+    await SqlHelper.save_extra_info(
+        ref_id=ref_id,
+        lot_type=params.lot_type,
+        is_lot=0,
+    )
+
+
 async def _do_extract_and_store(
     params: PrizeExtractParams,
     budget: ConsumeBudget,
@@ -217,6 +248,10 @@ async def _do_extract_and_store(
 
     具体提取函数与落库目标由 params.target_db 决定；LLM 实例由提取流程内部按
     「当前可用」逐个尝试（见 prize_extractor._do_extract），不再由本模块指定槽位。
+
+    「普通动态」（lot_type=common）在打大模型之前先走一次正则初筛
+    （见 lottery_regex_filter）：绝大多数动态与抽奖无关，没必要消耗云端 LLM 配额；
+    初筛未命中直接记 is_lot=0。热门动态（评论/转发超阈值）保留历史豁免，照旧给大模型。
 
     ``budget`` 的剩余时间透传给提取流程，作为允许阻塞（等待槽位冷却恢复）的上界。
     """
@@ -245,6 +280,21 @@ async def _do_extract_and_store(
         if ref_id is None:
             MQ_logger.warning(f"【biliopusdb】缺少 ref_id，跳过提取: {params}")
             return PrizeExtractResult()
+        # 正则初筛：只对「普通动态」生效。预约/充电抽奖本就确定是抽奖，不走初筛。
+        if (
+            settings.get_others_lot.regex_prefilter_enabled
+            and params.lot_type == LotExtraInfoLotType.common
+            and not _is_hot_dynamic(params)
+        ):
+            verdict = judge_lottery_by_regex(params.dyn_content)
+            if not verdict.is_lottery:
+                await _store_not_lottery_by_regex(params, ref_id)
+                MQ_logger.info(
+                    f"【biliopusdb】{ref_id} 正则初筛未命中抽奖特征，跳过大模型"
+                    f"（归一化长度 {verdict.normalized_length}）"
+                )
+                return PrizeExtractResult()
+            MQ_logger.debug(f"【biliopusdb】{ref_id} 正则初筛命中，转大模型细判")
         result = await extract_prize_info_for_biliopusdb(
             dyn_content=params.dyn_content,
             dyn_publish_time=params.dyn_publish_time,
@@ -253,9 +303,7 @@ async def _do_extract_and_store(
         r = result.result
         # is_lot 判断逻辑（从 judge_lottery 移入）：
         # LLM 判断为抽奖，或互动量超阈值（评论>2000 或 转发>1000）也算抽奖
-        comment_count = params.comment_count or 0
-        forward_count = params.forward_count or 0
-        r.is_lot = r.is_lot or (comment_count > 2000 or forward_count > 1000)
+        r.is_lot = r.is_lot or _is_hot_dynamic(params)
 
         # 所有 LLM 提取信息（含 prize_names / lottery_time）统一保存到 t_lot_extra_info，
         # 不再使用独立的 t_others_lot_info 表（is_lot 不存 t_lotdyninfo，只存 t_lot_extra_info）

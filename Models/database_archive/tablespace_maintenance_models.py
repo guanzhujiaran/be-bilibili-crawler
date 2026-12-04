@@ -58,6 +58,14 @@ class TablespaceMaintenanceResult(CustomBaseModel):
 
     tables: list[TableTablespaceResult] = Field(default_factory=list)
     total_reclaimed_bytes: int = Field(default=0, description="所有表回收字节数之和")
+    skip_reason: str = Field(
+        default="",
+        description="整轮跳过的原因（如本轮归档未成功结束，不重建空腔）",
+    )
+
+    @property
+    def is_skipped(self) -> bool:
+        return bool(self.skip_reason) and not self.tables
 
     @property
     def optimized_count(self) -> int:

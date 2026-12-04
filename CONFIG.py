@@ -301,6 +301,14 @@ class GetOthersLotDynConfig(BaseModel):
     new_dyn_exempt_hours: int = 6
     # 发布超过 N 天的普通抽奖动态直接丢弃（不再靠互动量兜底）
     max_dyn_age_days: int = 7
+
+    # ===== 大模型前的正则初筛（filter/lottery_regex_filter）=====
+    # 普通动态先过一遍历史正则，命中才交给云端大模型细判。
+    # 关掉即退化为「每条普通动态都打大模型」（历史行为，成本高、易被限流）。
+    regex_prefilter_enabled: bool = True
+    # 互动量超过阈值的热门动态跳过初筛、直接交大模型（历史「不是抽奖也凑个数」规则）
+    hot_comment_threshold: int = 2000
+    hot_forward_threshold: int = 1000
     # 用户列表为空且无法从评论区补充时使用的默认用户 uid 列表
     default_user_uids: list[int] = [
         319857159,
@@ -1401,19 +1409,25 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     DYN_BACKUP_DIR: str = ""
     # ===== 冷数据归档保留窗口（见 Service/DataArchive/cold_data_archiver.py）=====
     # 每个表只归档「整月都早于 now - keep_days」的数据，窗口内的热数据不导出、不删除。
-    # 三张表是同一批动态原始 JSON 的三份存储，统一用同一套窗口与产物格式：
+    # 四张表是同一批动态原始 JSON 的多份存储，统一用同一套窗口（180 天）与产物格式：
     # - dyndetail 的 bilidyndetail（dynData）：动态详情，抽奖信息导出与查询都靠它；
     # - biliopusdb 的 t_lotdyninfo（rawJsonStr）：第三方抽奖动态，抽奖列表按时间范围查；
     # - biliopusdb 的 t_lotuserspaceresp（spaceRespJson）：用户空间分页响应，只服务
     #   本轮断点续爬，轮次结束后即死数据（体积最大）。
-    # - biliopusdb 的 t_lotdyninfo_raw（rawJsonStr 垂直分表）：只服务爬取去重 /
-    #   评论挖用户，历史 JSON 仅手工回补时才用，窗口刻意比主表短（默认 30 天）。
+    # - biliopusdb 的 t_lotdyninfo_raw（rawJsonStr 垂直分表）：爬取去重 / 评论挖用户 /
+    #   手工回补都读它，历史可回溯价值与主表一致，窗口**不再收窄**（曾设 30 天太短：
+    #   主表还有半年数据时，raw 早被归档删掉，回补与评论挖掘会缺原始 JSON）。
     COLD_ARCHIVE_KEEP_DAYS_DYNDETAIL: int = 180
     COLD_ARCHIVE_KEEP_DAYS_LOTDYNINFO: int = 180
-    COLD_ARCHIVE_KEEP_DAYS_LOTDYNINFO_RAW: int = 30
+    COLD_ARCHIVE_KEEP_DAYS_LOTDYNINFO_RAW: int = 180
     COLD_ARCHIVE_KEEP_DAYS_LOTUSERSPACERESP: int = 180
     # 归档文件校验通过后是否真的删库（0=只归档不删，1=归档后删）。先在 0 观察几轮再开。
     COLD_ARCHIVE_DELETE_AFTER: int = 1
+    # 归档开跑前要求 DYN_BACKUP_DIR 所在磁盘的最小剩余空间（GB）。
+    # 首次月度运行会一次性补十几个月（生产约 26GB 原始数据、压缩后 2~4GB），
+    # 空间不足时宁可整轮不跑（ERROR + 告警），也不要写出半截大包把盘写满：
+    # 盘满会连带影响 MySQL 临时文件 / 日志落盘。
+    COLD_ARCHIVE_MIN_FREE_GB: float = 5.0
     # ===== 表空间维护（归档删库后的 InnoDB 空洞回收，见 Service/DataArchive/tablespace_maintenance.py）=====
     # DELETE 只把页标记可复用，.ibd 不会缩小；每月单独跑一次整表重建（ALTER TABLE ... FORCE）
     # 把空洞还给操作系统。两个阈值必须**同时**满足才重建，避免每天归档后都重写整表：
@@ -1595,6 +1609,10 @@ class DataBaseConfig:
         get_other_lot_URI: str = ""
         dyn_detail_URI: str = ""
         sams_club_URI: str = ""
+        # RPA-Browser 主库（BiliRPADB）：crawler 只写「冷数据归档执行记录」一张表，
+        # 用于事后查「上次归档到底干了什么」（日志会随容器重启被覆盖）。
+        # 表结构由 crawler 侧模型自带，写入前 checkfirst 建表，不改动 RPA 的其它表。
+        rpa_db_URI: str = ""
 
         def __post_init__(self):
             self._base_url = f"{settings.MYSQL_HOST}:{settings.MYSQL_PORT}"
@@ -1609,6 +1627,7 @@ class DataBaseConfig:
             self.get_other_lot_URI = f"mysql+aiomysql://{self._user}:{self._pwd}@{self._base_url}/biliopusdb?charset=utf8mb4&autocommit=true"
             self.dyn_detail_URI = f"mysql+aiomysql://{self._user}:{self._pwd}@{self._base_url}/dyndetail?charset=utf8mb4&autocommit=true"
             self.sams_club_URI = f"mysql+aiomysql://{self._user}:{self._pwd}@{self._base_url}/samsclub?charset=utf8mb4&autocommit=true"
+            self.rpa_db_URI = f"mysql+aiomysql://{self._user}:{self._pwd}@{self._base_url}/BiliRPADB?charset=utf8mb4&autocommit=true"
 
     @dataclass
     class _REDISINFO:

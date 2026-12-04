@@ -24,13 +24,13 @@
 / `.ibd` 中间文件。
 """
 
+import datetime
 import re
 import time
 
 from sqlalchemy import text
 
 from CONFIG import settings
-from log.base_log import myfastapi_logger
 from Models.database_archive.tablespace_maintenance_models import (
     TableTablespaceResult,
     TablespaceMaintenanceConf,
@@ -38,12 +38,18 @@ from Models.database_archive.tablespace_maintenance_models import (
 )
 from Service.DataArchive.targets import BaseColdArchiveTarget, build_default_targets
 from Utils.通用.Tool import format_duration
+from dao.commStorageRedisObj import comm_storage_redis_obj
+from log.base_log import myfastapi_logger
 
 _BYTES_PER_GB = 1024**3
 # DDL 等 MDL 的上限（秒）：宁可失败等下一次，也不要长时间把业务查询挡在表后面
 _LOCK_WAIT_TIMEOUT_SECONDS = 30
 # 表名来自 SQLAlchemy 模型的 __tablename__，这里只做一次「能安全拼进 DDL」的校验
 _SAFE_TABLE_NAME = re.compile(r"^[A-Za-z0-9_]+$")
+#: 归档任务的调度名（与 BackgroundServiceName.DYN_DETAIL_DATABASE_CLEANER 一致）。
+#: 这里写字面量而不是 import 枚举模块：枚举模块会连带拉起 BaseCrawler 插件体系，
+#: 本模块只需要两个 Redis 键名，没必要为此引入整条依赖链。
+_ARCHIVE_JOB_NAME = "DYN_DETAIL_DATABASE_CLEANER"
 
 _STAT_SQL = text(
     """
@@ -229,6 +235,72 @@ class TablespaceMaintenance:
     # endregion
 
 
+async def is_archive_finished_today() -> tuple[bool, str]:
+    """当日冷数据归档是否**已成功结束**（决定本轮要不要重建表空间）。
+
+    判据只依赖调度器自己写的那两个 Redis 键（见 ``CrawlerExecutionInfo``）：
+
+    - ``DYN_DETAIL_DATABASE_CLEANER_last_attempt_time.txt``：本轮尝试开始时间
+      （成功 / 失败都推进）；
+    - ``DYN_DETAIL_DATABASE_CLEANER_last_exec_time.txt``：**仅成功结束**才推进。
+
+    因此「attempt 是今天 且 last_exec >= attempt」＝ 今天这一轮归档已经成功跑完。
+    其余情况一律视为未完成（仍在跑 / 失败 / 今天压根没跑），不做整表重建：
+    重建要接近表大小的临时磁盘，和归档写 csv.gz 抢同一块盘，一个都没做成功时
+    重建只有坏处（首次补齐 15 个月历史时尤其明显）。
+
+    返回 ``(是否可以重建, 说明文字)``。
+    """
+    exec_key = f"{_ARCHIVE_JOB_NAME}_last_exec_time.txt"
+    attempt_key = f"{_ARCHIVE_JOB_NAME}_last_attempt_time.txt"
+    try:
+        exec_raw = await comm_storage_redis_obj.get_val(exec_key)
+        attempt_raw = await comm_storage_redis_obj.get_val(attempt_key)
+    except Exception as e:  # noqa: BLE001 读不到状态时不冒险重建
+        return False, f"读取归档任务状态失败：{e.__class__.__name__}: {e}"
+    if not attempt_raw:
+        return False, "没有任何归档尝试记录"
+    try:
+        attempt_at = datetime.datetime.fromtimestamp(float(attempt_raw))
+    except (TypeError, ValueError):
+        return False, f"归档尝试时间格式异常：{attempt_raw!r}"
+    now = datetime.datetime.now()
+    if attempt_at.date() != now.date():
+        return False, (
+            f"今日尚未归档（最近一次尝试 {attempt_at:%Y-%m-%d %H:%M}，"
+            f"当前 {now:%Y-%m-%d %H:%M}）"
+        )
+    if not exec_raw:
+        return False, f"今日 {attempt_at:%H:%M} 开始的归档从未成功结束"
+    try:
+        last_exec_at = datetime.datetime.fromtimestamp(float(exec_raw))
+    except (TypeError, ValueError):
+        return False, f"归档成功时间格式异常：{exec_raw!r}"
+    if last_exec_at < attempt_at:
+        return False, (
+            f"今日 {attempt_at:%H:%M} 开始的归档未成功结束"
+            f"（最近成功结束 {last_exec_at:%Y-%m-%d %H:%M}）"
+        )
+    return True, f"今日归档已于 {last_exec_at:%H:%M} 成功结束"
+
+
 async def run_monthly_maintenance() -> TablespaceMaintenanceResult:
-    """定时任务入口：每月一次，按配置阈值回收归档表的 InnoDB 空洞。"""
+    """定时任务入口：每月一次，按配置阈值回收归档表的 InnoDB 空洞。
+
+    先确认「当日归档已成功结束」再动表：归档仍在跑（首次补齐历史可能要几小时）
+    或失败时，整表重建只会白占临时磁盘、拖慢归档，甚至把归档要写的盘写满。
+    手工维护请直接调 ``TablespaceMaintenance(conf).run_all()``，不受此保护限制。
+    """
+    is_ready, reason = await is_archive_finished_today()
+    if not is_ready:
+        myfastapi_logger.error(
+            f"event=tablespace_maintenance_skipped reason=archive_not_finished "
+            f"detail={reason}"
+        )
+        return TablespaceMaintenanceResult(
+            skip_reason=f"本轮归档未成功结束，跳过表空间重建：{reason}"
+        )
+    myfastapi_logger.warning(
+        f"event=tablespace_maintenance_start 归档前置检查通过：{reason}"
+    )
     return await TablespaceMaintenance().run_all()

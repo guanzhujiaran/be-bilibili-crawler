@@ -866,11 +866,17 @@ class SQLHelper(SqlHelperBase):
         lot_id: str | int | None,
         dynamic_created_time: str | None,
     ):
+        # dynData 为空（动态已被删除 / gRPC 返回空 item）时直接返回，不落任何行：
+        # 之前仍然 INSERT，导致每条失败抓取留下一条 dynamic_id='-1'、dynData NULL
+        # 的空壳行（生产累计 96,908 行），既占磁盘，又因为 dynamic_id_int=-1
+        # 反解出 2017-07 把冷数据归档起点拖到 2017 年，每轮白跑上百个空月份。
+        if not dynData:
+            self.log.debug(
+                f"dynData 为空，跳过写入：rid={doc_id} dynamic_id={dynamic_id}"
+            )
+            return
         async with self.async_session() as session:
-            if dynData:
-                parsed_dyn_data = json.dumps(dynData, ensure_ascii=False)
-            else:
-                parsed_dyn_data = None
+            parsed_dyn_data = json.dumps(dynData, ensure_ascii=False)
             if lot_id:
                 sql = """
                       INSERT
@@ -897,6 +903,66 @@ class SQLHelper(SqlHelperBase):
 
             await session.execute(stmt)
             await session.commit()
+
+    # endregion
+
+    # region 历史脏数据清理（一次性脚本用：scripts/database/clean_empty_dyndetail）
+    @staticmethod
+    def _empty_dyn_detail_condition():
+        """空壳行条件：`dynData` 为空，或 `dynamic_id` 是失败抓取的占位值。"""
+        return or_(
+            Bilidyndetail.dynData.is_(None),
+            Bilidyndetail.dynamic_id.in_(("-1", "0")),
+        )
+
+    @log_sql_retry_wrapper()
+    async def count_empty_dyn_detail(self) -> int:
+        """统计空壳行数量（只读，供清理脚本先看规模）。"""
+        async with self.async_session() as session:
+            count = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Bilidyndetail)
+                    .where(self._empty_dyn_detail_condition())
+                )
+            ).scalar()
+        return int(count or 0)
+
+    @log_sql_retry_wrapper()
+    async def delete_empty_dyn_detail(
+        self, batch_size: int = 2000, max_batches: int = 0
+    ) -> int:
+        """按 `DELETE ... LIMIT` 分批删除空壳行，返回删除行数。
+
+        这些行没有 `dynData`（无法归档出任何内容）、也无法关联抽奖，属于纯垃圾；
+        分批删除是为了避免一次大事务把 undo / binlog 打爆，也方便中途中断。
+        `max_batches > 0` 时只删这么多批，便于先小规模验证。
+        """
+        # 用原生 SQL 而不是 `delete(...).limit(...)`：SQLAlchemy 2.x 的 Delete
+        # 构造器没有 limit()，MySQL 方言的 `DELETE ... LIMIT` 只能手写。
+        sql = text(
+            """
+            DELETE FROM bilidyndetail
+            WHERE dynData IS NULL OR dynamic_id IN ('-1', '0')
+            LIMIT :batch_size
+            """
+        )
+        deleted = 0
+        batches = 0
+        while True:
+            async with self.async_session() as session:
+                result = await session.execute(sql, {"batch_size": batch_size})
+                await session.commit()
+            affected = int(result.rowcount or 0)
+            deleted += affected
+            batches += 1
+            if affected < batch_size:
+                break
+            if max_batches and batches >= max_batches:
+                break
+        return deleted
+
+    # endregion
 
     @classmethod
     def process_resp_data_dict_2_lotdata(cls, lot_data_resp_data: dict) -> Lotdata:

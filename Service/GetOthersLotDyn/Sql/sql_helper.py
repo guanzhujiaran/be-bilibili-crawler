@@ -879,6 +879,32 @@ class __SqlHelper(SqlHelperBase):
             ret_list = res.scalars().all()
             return ret_list
 
+    @staticmethod
+    def _normalize_raw_json(raw_json: object) -> object | None:
+        """把「空」的 rawJsonStr 归一成 `None`，避免写进 JSON 字面量 `'null'`。
+
+        历史问题：`rawJsonStr` 列是 JSON 类型且没开 `none_as_null`，Python `None`
+        会被序列化成字符串 `'null'` 存进去（生产 t_lotdyninfo 有 370 行这种）。
+        这类行既不能被解析成大模型输入，也会让归档/回补判断（`IS NULL`）漏掉，
+        所以写入前统一判空：None / 空白串 / 'null' / 解析结果为 None 一律当空。
+
+        :param raw_json: 调用方传来的原始 JSON（dict / list / str / None）
+        :return: 可直接写库的值；空值返回 None（调用方据此跳过原始 JSON 落库）
+        """
+        if raw_json is None:
+            return None
+        if isinstance(raw_json, str):
+            text_value = raw_json.strip()
+            if text_value in {"", "null", "None", "NULL"}:
+                return None
+            try:
+                parsed = json.loads(text_value)
+            except json.JSONDecodeError:
+                # 非法 JSON 无法作为原始快照使用，按空处理（不抛，避免阻断入库）
+                return None
+            return parsed
+        return raw_json
+
     @log_sql_retry_wrapper()
     async def addDynInfo(
         self, DynInfo: TLotdyninfo, need_comment: int | None = None
@@ -889,7 +915,7 @@ class __SqlHelper(SqlHelperBase):
         :param need_comment: 是否需要人工评论（来自 manual_reply_judge，非大模型结果）
         """
         async with self.add_dyn_info_lock:
-            raw_json = DynInfo.rawJsonStr
+            raw_json = self._normalize_raw_json(DynInfo.rawJsonStr)
             created_at = DynInfo.created_at or datetime.now()
             # rawJsonStr 已垂直拆到 t_lotdyninfo_raw：主表只写元数据，
             # 原始 JSON 同一事务写分表；调用方对象上的值用完即还原。

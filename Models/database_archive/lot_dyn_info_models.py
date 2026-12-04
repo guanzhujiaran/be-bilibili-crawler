@@ -50,6 +50,12 @@ class LotDynInfoFileResult(CustomBaseModel):
     is_verified: bool = Field(default=False, description="回读校验是否通过")
     is_skipped: bool = Field(default=False, description="当月没有动态，跳过")
     skip_reason: str = ""
+    elapsed_ms: int = Field(default=0, description="该月份分片导出耗时（毫秒）")
+    error: str = Field(default="", description="失败原因（空表示成功）")
+
+    @property
+    def is_failed(self) -> bool:
+        return bool(self.error)
 
 
 class LotDynInfoExportResult(CustomBaseModel):

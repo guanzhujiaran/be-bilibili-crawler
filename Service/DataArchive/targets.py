@@ -8,8 +8,8 @@
   单调递增，天然可按时间范围切分）。
 - `t_lotdyninfo`：用 `created_at`（收录时间，有 idx_created_at 索引），
   即「很久以前收进来的第三方抽奖动态」属于冷数据。
-- `t_lotdyninfo_raw`：rawJsonStr 垂直分表，同样按 `created_at`；窗口比主表短，
-  必须在主表之前执行。
+- `t_lotdyninfo_raw`：rawJsonStr 垂直分表，同样按 `created_at`；窗口与主表一致
+  （180 天），且必须在主表之前执行。
 - `t_lotuserspaceresp`：无任何时间字段，有轮次的行按 `t_lotmaininfo.created_at`
   归日，早期无轮次的历史行按 `spaceOffset`（动态 id 尺度）归日。
 """
@@ -197,9 +197,14 @@ class BaseColdArchiveTarget(ABC):
 class DynDetailArchiveTarget(BaseColdArchiveTarget):
     """dyndetail 库 · 动态详情表（`dynData` 大字段是最主要的磁盘占用）。
 
-    注意：`dynamic_id_int` 是 `cast(dynamic_id as signed)`，历史遗留的
-    `dynamic_id = 0` 脏数据会落到 1970/2017 年附近的归档文件里。这类行既无法
-    关联抽奖、也没有可用的发布时间，和原实现一样一并归档后清掉，属于预期行为。
+    脏数据：`dynamic_id_int` 是 `cast(dynamic_id as signed)`，历史上失败抓取会留下
+    `dynamic_id = '-1'` 的空壳行（`dynamic_id_int = -1` → 反解出 2017-07），
+    如果直接 `min()` 取最早时间，归档起点会被拖到 2017 年，每次白跑 100 多个月
+    的空分片（2026-12-03 那轮跑了 73 分钟、产物 0 个就是这么来的），还会把这批
+    空行写进 `2017_07` 文件。因此：
+    - `get_earliest_ts()` 只统计 `dynamic_id_int > 0` 的正常行；
+    - 空壳行由一次性清理脚本处理（`scripts/database/clean_empty_dyndetail`），
+      写入侧已改为 `dynData` 为空直接 return，不再产生新空壳行。
     """
 
     table_name: ClassVar[str] = "bilidyndetail"
@@ -215,6 +220,18 @@ class DynDetailArchiveTarget(BaseColdArchiveTarget):
 
     def key_to_ts(self, key: int) -> int:
         return dynamic_id_2_ts(int(key))
+
+    async def get_earliest_ts(self) -> int | None:
+        """只按 `dynamic_id_int > 0` 取最早时间，避免 '-1' / '0' 脏数据把起点拖到 2017。"""
+        async with self.sql_helper.async_session() as session:
+            min_key = (
+                await session.execute(
+                    select(func.min(self.key_column)).where(self.key_column > 0)
+                )
+            ).scalar()
+        if min_key is None:
+            return None
+        return self.key_to_ts(int(min_key))
 
 
 class OtherLotDynArchiveTarget(BaseColdArchiveTarget):
@@ -238,8 +255,8 @@ class OtherLotDynArchiveTarget(BaseColdArchiveTarget):
 class OtherLotDynRawArchiveTarget(BaseColdArchiveTarget):
     """biliopusdb 库 · 第三方抽奖动态的 rawJsonStr 垂直分表。
 
-    主表 `t_lotdyninfo` 只保留元数据，原始 JSON 全在这张表；业务只按 dynId 点查，
-    历史 JSON 仅手工回补时才用，所以保留窗口刻意比主表短（默认 30 天）。
+    主表 `t_lotdyninfo` 只保留元数据，原始 JSON 全在这张表；爬取去重、评论挖用户、
+    手工回补都读它，所以保留窗口与主表保持一致（默认 180 天，不再收窄到 30 天）。
     归档顺序必须排在主表之前：先导走 / 删掉分表，主表归档时不会再产生孤儿行。
     """
 

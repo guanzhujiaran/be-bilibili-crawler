@@ -66,6 +66,15 @@ class ArchiveFileResult(CustomBaseModel):
     file_size: int = Field(default=0, description="压缩包字节数")
     is_verified: bool = Field(default=False, description="回读校验是否通过")
     is_deleted: bool = Field(default=False, description="该分片的数据是否已从库中删除")
+    elapsed_ms: int = Field(default=0, description="该分片导出 + 校验 + 删库耗时（毫秒）")
+    error: str = Field(
+        default="",
+        description="失败原因（文件名缺失 / 行数不符 / 校验失败 / 删库失败），空表示成功",
+    )
+
+    @property
+    def is_failed(self) -> bool:
+        return bool(self.error)
 
 
 class TableArchiveResult(CustomBaseModel):
@@ -74,7 +83,13 @@ class TableArchiveResult(CustomBaseModel):
     table: str
     db_alias: str
     keep_days: int = Field(description="保留最近多少天不归档")
-    cutoff_ts: int = Field(description="冷热分界时间戳（秒），早于它的数据才归档")
+    cutoff_ts: int = Field(
+        description=(
+            "冷热分界时间戳（秒），**月界**（某月 1 日 00:00）：只有整月都早于它的"
+            "月份才归档，即实际归档到 cutoff_ts - 1（上一个月最后一秒，含 23:59:59）；"
+            "等于「保留 N 天的窗口边界日所在月」的 1 日"
+        )
+    )
     files: list[ArchiveFileResult] = Field(default_factory=list)
     total_rows: int = 0
     total_file_size: int = 0
@@ -82,6 +97,14 @@ class TableArchiveResult(CustomBaseModel):
     skipped_periods: int = Field(default=0, description="无数据 / 已有归档而跳过的月份数")
     is_skipped: bool = False
     skip_reason: str = ""
+    failures: list[str] = Field(
+        default_factory=list,
+        description="失败明细（分片级失败原因 / 表级异常），非空即代表本轮不可信",
+    )
+
+    @property
+    def is_failed(self) -> bool:
+        return bool(self.failures)
 
 
 class ColdArchiveConf(CustomBaseModel):

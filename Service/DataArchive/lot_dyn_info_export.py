@@ -16,6 +16,7 @@
 
 import asyncio
 import datetime
+import time
 from typing import ClassVar
 
 from log.base_log import myfastapi_logger
@@ -110,6 +111,7 @@ class LotDynInfoExportJob:
         conf: LotDynInfoExportConf,
     ) -> LotDynInfoFileResult:
         """导出单个月份分片（同月重跑直接覆盖，幂等）。"""
+        started_at = time.perf_counter()
         month_str = _month_str(month_start)
         file_result = LotDynInfoFileResult(period=month_str)
 
@@ -117,11 +119,13 @@ class LotDynInfoExportJob:
         if not rows:
             file_result.is_skipped = True
             file_result.skip_reason = "当月没有抽奖动态"
+            file_result.elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             self.log.info(f"[{self.job_name}] {month_str} 没有抽奖动态，跳过")
             return file_result
 
         if conf.is_dry_run:
             file_result.row_count = len(rows)
+            file_result.elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             self.log.info(
                 f"[{self.job_name}] {month_str} dry_run：待导出 {len(rows)} 行"
             )
@@ -136,14 +140,17 @@ class LotDynInfoExportJob:
             # 收集时有数据、写出却为 0 行，只可能是当月恰好全被过滤，按跳过处理
             file_result.is_skipped = True
             file_result.skip_reason = "写出 0 行"
+            file_result.elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             return file_result
 
         file_result.file_size = await get_file_size_async(file_path)
         # 回读校验要解压整个包，同样放线程池；失败口径不变（只标记 is_verified=False）
         is_ok, reason = await verify_csv_gz_async(file_path, row_count)
         file_result.is_verified = is_ok
+        file_result.elapsed_ms = int((time.perf_counter() - started_at) * 1000)
         if not is_ok:
-            self.log.error(f"[{self.job_name}] {month_str} 回读校验失败：{reason}")
+            file_result.error = f"回读校验失败：{reason}（{file_path}）"
+            self.log.error(f"[{self.job_name}] {month_str} {file_result.error}")
         else:
             self.log.info(
                 f"[{self.job_name}] {month_str} 导出 {row_count} 行 -> "

@@ -14,14 +14,33 @@
         --jobs archive --tables bilidyndetail --keep-days 10
 
     # 只导出不删除（先观察几个归档包再开删）
+    # 默认两个 job 都跑，走 run_monthly_backup：含逐分片回读校验 + 执行记录落库
     python -m scripts.database.clean_backup_outdated_dynamic --no-delete
+
+退出码：有校验失败项（文件缺失 / 行数不符 / 未删库）时为 1，便于运维脚本判断。
 """
 
 import argparse
 import asyncio
 import json
+import os
+import sys
 
-from Models.database_archive.cold_data_archive_models import (
+# 手动入口没有 main.py 的启动引导：gRPC protobuf 生成代码是以 `bilibili.*` 为顶层包导入的，
+# 必须把 GrpcProto 目录加进 sys.path，否则 `python -m scripts...` 会直接 ModuleNotFoundError
+# （归档链路 import targets → GetOthersLotDyn → GrpcProto）。
+sys.path.append(
+    os.path.join(
+        os.path.dirname(
+            os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            )
+        ),
+        "Service/GrpcModule/Grpc/GrpcProto",
+    )
+)
+
+from Models.database_archive.cold_data_archive_models import (  # noqa: E402
     ColdArchiveConf,
     ColdArchiveTables,
 )
@@ -29,6 +48,7 @@ from Models.database_archive.lot_dyn_info_models import LotDynInfoExportConf
 from scripts.database.clean_backup_outdated_dynamic.cleaner import (
     do_clean,
     do_export_lot_dyn_info,
+    run_monthly_backup,
 )
 
 _JOB_ARCHIVE = "archive"
@@ -101,15 +121,29 @@ async def _main() -> None:
     if args.root_dir:
         archive_conf.root_dir = args.root_dir
 
+    lot_conf = LotDynInfoExportConf(is_dry_run=args.dry_run)
+    if args.lot_dyn_months is not None:
+        lot_conf.months = args.lot_dyn_months
+    if args.end_ts:
+        lot_conf.end_ts = args.end_ts
+    if args.root_dir:
+        lot_conf.root_dir = args.root_dir
+
+    # 两个 job 都跑时走完整月度入口：逐分片回读校验 + 执行记录落库都要覆盖，
+    # 这样手测和定时任务的行为完全一致（手测通过＝线上通过）。
+    if set(args.jobs) == {_JOB_ARCHIVE, _JOB_LOT_DYN_INFO}:
+        run_result = await run_monthly_backup(archive_conf, lot_conf)
+        print(
+            json.dumps(
+                run_result.model_dump(mode="json"), ensure_ascii=False, indent=2
+            )
+        )
+        if run_result.problems:
+            sys.exit(1)
+        return
+
     output: dict[str, object] = {}
     if _JOB_LOT_DYN_INFO in args.jobs:
-        lot_conf = LotDynInfoExportConf(is_dry_run=args.dry_run)
-        if args.lot_dyn_months is not None:
-            lot_conf.months = args.lot_dyn_months
-        if args.end_ts:
-            lot_conf.end_ts = args.end_ts
-        if args.root_dir:
-            lot_conf.root_dir = args.root_dir
         lot_result = await do_export_lot_dyn_info(lot_conf)
         output[_JOB_LOT_DYN_INFO] = [
             file.model_dump(mode="json") for file in lot_result.files
@@ -119,6 +153,9 @@ async def _main() -> None:
         output[_JOB_ARCHIVE] = [
             result.model_dump(mode="json") for result in archive_results
         ]
+        if any(result.is_failed for result in archive_results):
+            print(json.dumps(output, ensure_ascii=False, indent=2))
+            sys.exit(1)
     print(json.dumps(output, ensure_ascii=False, indent=2))
 
 
