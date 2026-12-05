@@ -9,6 +9,9 @@
   `compresslevel=9` 是体积与速度的常规折中。
 - 写入：先写 `{目标}.new.tmp`，写完再原子改名，避免半截压缩包被当成有效归档。
 - 校验：回读 gzip 数一遍数据行，行数对不上就判定失败（调用方据此决定是否删库）。
+- 大字段：`dynData` / `rawJsonStr` / `spaceRespJson` 单条可到几百 KB，模块 import 时
+  把 `csv.field_size_limit` 抬到 64MB（见 `_configure_csv_field_size_limit`），
+  否则回读校验会抛 `field larger than field limit (131072)`。
 
 **事件循环保护**：gzip 解压 / 压缩是纯 CPU + 同步文件 IO，大归档包一次读回能吃掉
 几百秒事件循环（2026-11-15 线上 blocked=238.97s 就卡在 ``iter_csv_gz_rows``）。
@@ -31,6 +34,51 @@ from typing import IO, Final
 CSV_SUFFIX: Final[str] = ".csv.gz"
 _COMPRESS_LEVEL: Final[int] = 9
 _TMP_SUFFIX: Final[str] = ".new.tmp"
+
+# csv 模块默认单字段上限是 131072 字节（128KB）：`dynData` / `rawJsonStr` /
+# `spaceRespJson` 这些 JSON 大字段单条就能到几百 KB，回读校验会直接抛
+# `field larger than field limit (131072)`，导致「产物写出来了却校验失败、
+# 不敢删库」。归档不可逆，唯一正确做法是把上限抬到足够大，而不是截断 / 跳过校验。
+#
+# 取值必须**有界**：`csv.field_size_limit` 底层是 C long，传 `sys.maxsize` 在部分
+# 平台（long 只有 32 bit）会抛 OverflowError。64MB 远超实际单字段大小，
+# 且在 32 位平台也不会溢出；万一仍溢出，`_configure_csv_field_size_limit`
+# 会对半递减兜底，绝不抛异常。
+_CSV_FIELD_SIZE_LIMIT: Final[int] = 64 * 1024 * 1024
+
+
+def _configure_csv_field_size_limit(limit: int = _CSV_FIELD_SIZE_LIMIT) -> int:
+    """抬高进程级 csv 单字段上限，返回最终生效值（幂等，全局设置）。
+
+    `csv.field_size_limit()` 是进程级全局状态，`csv.reader` 读超长字段时按它判断，
+    所以只要所有读取入口都走 `iter_csv_gz_rows`，一次设置即可覆盖
+    `verify_csv_gz` / `count_csv_gz_rows` / `_merge_into_existing_archive`。
+
+    极端平台上传入值仍可能超出 C long 范围（OverflowError），此时对半递减重试：
+    宁可上限小一点，也不能让归档校验因为一个配置项直接崩掉。
+    """
+    while limit > 0:
+        try:
+            csv.field_size_limit(limit)
+            return limit
+        except OverflowError:
+            limit //= 2
+    return csv.field_size_limit()
+
+
+#: 本进程实际生效的 csv 单字段上限（import 时设置一次）
+_EFFECTIVE_CSV_FIELD_SIZE_LIMIT: Final[int] = _configure_csv_field_size_limit()
+
+
+def _ensure_csv_field_size_limit() -> None:
+    """确认上限仍是本模块要求的值，被外部（其它模块 / 测试）改小则重新抬高。
+
+    读当前值是纯 C 调用、无 IO，不需要线程池；放读取入口是为了「同一入口」兜底，
+    避免调用方先把上限改回去、再读大字段归档包时又踩回 131072。
+    """
+    if csv.field_size_limit() >= _EFFECTIVE_CSV_FIELD_SIZE_LIMIT:
+        return
+    _configure_csv_field_size_limit()
 
 
 def format_csv_value(value: object) -> str:
@@ -113,7 +161,12 @@ def open_csv_gz_read(file_path: str) -> IO[str]:
 
 
 def iter_csv_gz_rows(file_path: str) -> Iterator[list[str]]:
-    """逐行读回 csv.gz（不含表头）。"""
+    """逐行读回 csv.gz（不含表头）。
+
+    **所有** csv.gz 读取（行数校验、合并去重）都走这里，读前统一确认 csv 单字段上限
+    已抬到大字段可容纳的量级，否则 `dynData` 这类几百 KB 的字段会直接解析失败。
+    """
+    _ensure_csv_field_size_limit()
     with open_csv_gz_read(file_path) as file:
         reader = csv.reader(file)
         next(reader, None)  # 跳过表头
