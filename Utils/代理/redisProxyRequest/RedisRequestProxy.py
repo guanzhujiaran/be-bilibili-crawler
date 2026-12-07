@@ -565,7 +565,8 @@ class RequestWithProxy:
                 f"tier={tier.value} 候选 {stats.candidates} 条，全部未通过："
                 f"fast 闸门挡掉 {stats.gate_blocked} 条（ewma / 冷却 / 在途）、"
                 f"段冷却挡掉 {stats.prefix_blocked} 条、"
-                f"本任务排除 {stats.task_excluded} 条"
+                f"本任务排除 {stats.task_excluded} 条、"
+                f"MySQL 已不可用剔除 {stats.stale_member} 条"
                 f"（已排除 {len(excluded_proxy_keys())} 个失败代理；"
                 f"扩大采样={'是' if stats.expanded else '否'}）"
             )
@@ -898,15 +899,19 @@ class RequestWithProxy:
         request_timeout = (
             self.timeout if is_use_custom_proxy else self.available_proxy_timeout
         )
-        # 自建出口同样参与健康记账：它是「专线」，健康度记在所在 /64 前缀上
-        # （MySQL 侧仍是 no-op，因为它不是 proxy_tab 成员）。
-        # 例外：**专线独占请求**（cookie / metadata 激活）不写池健康 / 前缀冷却 ——
+        # 健康记账口径：
+        # - **池代理**：地址级 + 前缀级都记（地址级明细用于分档集合，前缀级用于 /64、/24 冷却）；
+        # - **自建出口**（is_local）：只记前缀级，**绝不写地址级**。它不是 proxy_tab 成员，
+        #   写进 hot / warm / suspect 会变成「Redis 抽得到、MySQL 点查不到」的脏成员
+        #   （2026-12-07 GET_OTHERS_LOT_DYN 池级失败根因）。
+        # 例外：**专线独占请求**（cookie / metadata 激活）不写任何池健康 / 前缀冷却 ——
         # 它们的 412/352 不代表公共池网段质量，写进去只会污染池子，
         # 还把自建前缀打进 2h 冷却、连带拖累业务通道。
         # 「本任务内已失败」去重（note_failed_proxy）仍然保留，只影响本次任务的后续重试。
         # 固定出口（pinned_proxy）同样不写池健康：它可能是池外的「当前出口」，
         # 记进池子里会污染前缀质量统计。
         account_health = not request_conf.local_exit_only and not request_conf.pinned_proxy
+        address_level_health = account_health and not is_local
         pool_proxy = proxy
         # 专线独占请求的失败标记：日志 / 异常里能直接 grep 到 reason=local_exit_only 与出口地址
         local_tag = self._local_exit_tag(request_conf)
@@ -951,6 +956,7 @@ class RequestWithProxy:
                         await handle_proxy_succ(
                             proxy_tab=proxy,
                             scope=scope,
+                            address_level=address_level_health,
                         )
                     return req_dict
                 if type(req_dict) is not dict:
@@ -1030,6 +1036,7 @@ class RequestWithProxy:
                         await handle_proxy_412(
                             proxy_tab=pool_proxy,
                             scope=scope,
+                            address_level=address_level_health,
                         )
                     case -352:
                         Voucher352_logger.warning(
@@ -1039,11 +1046,16 @@ class RequestWithProxy:
                         # 与 gRPC 通道对齐：352 是出口风控，不再写回 MySQL status
                         # （候选查询只取 status==0，写回会在所有接口上剔除该代理）。
                         await handle_proxy_352(
-                            proxy_tab=pool_proxy, mark_db_invalid=False, scope=scope
+                            proxy_tab=pool_proxy,
+                            mark_db_invalid=False,
+                            scope=scope,
+                            address_level=address_level_health,
                         )
                     case _:
                         await handle_proxy_request_fail(
-                            proxy_tab=pool_proxy, scope=scope
+                            proxy_tab=pool_proxy,
+                            scope=scope,
+                            address_level=address_level_health,
                         )
             note_failed_proxy(proxy_key)
             raise _err
@@ -1068,6 +1080,7 @@ class RequestWithProxy:
                     proxy_tab=pool_proxy,
                     scope=scope,
                     reason=_err.body_brief or type(_err).__name__,
+                    address_level=address_level_health,
                 )
             note_failed_proxy(proxy_key)
             raise
@@ -1114,7 +1127,10 @@ class RequestWithProxy:
                 )
             if account_health and pool_proxy:
                 await handle_proxy_request_fail(
-                    proxy_tab=pool_proxy, kind=kind, scope=scope
+                    proxy_tab=pool_proxy,
+                    kind=kind,
+                    scope=scope,
+                    address_level=address_level_health,
                 )
             note_failed_proxy(proxy_key)
             raise RequestProxyNetworkError(
@@ -1126,7 +1142,11 @@ class RequestWithProxy:
         except AttributeError as _err:
             self.log.exception(f"\n代理：{str(proxy)}\n请求时出错，一般错误：{_err}{local_tag}")
             if account_health and pool_proxy:
-                await handle_proxy_request_fail(proxy_tab=pool_proxy, scope=scope)
+                await handle_proxy_request_fail(
+                    proxy_tab=pool_proxy,
+                    scope=scope,
+                    address_level=address_level_health,
+                )
             note_failed_proxy(proxy_key)
             raise RequestUnknownError(f"{_err}{local_tag}")
         except Exception as _err:
@@ -1137,7 +1157,11 @@ class RequestWithProxy:
                 f"\n{_err}\n{req_text}{local_tag}"
             )
             if account_health and pool_proxy:
-                await handle_proxy_request_fail(proxy_tab=pool_proxy, scope=scope)
+                await handle_proxy_request_fail(
+                    proxy_tab=pool_proxy,
+                    scope=scope,
+                    address_level=address_level_health,
+                )
             note_failed_proxy(proxy_key)
             raise RequestUnknownError(f"{_err}{local_tag}")
         if req_dict is False and is_return_raw_response is False:
@@ -1148,6 +1172,7 @@ class RequestWithProxy:
             await handle_proxy_succ(
                 proxy_tab=proxy,
                 scope=scope,
+                address_level=address_level_health,
             )
         if is_return_raw_response:
             return req

@@ -288,6 +288,9 @@ class SelectionStats:
     expanded: bool = False
     db_scanned: int = 0
     verified_samples: int = 0
+    #: 「Redis 分档集合里有、MySQL 点查不到（已删 / 已置黑）」的脏成员数。
+    #: 它们会被 ``forget_state`` 摘掉并换下一条候选，**不算**「没有可用代理」。
+    stale_member: int = 0
 
     @property
     def blocked_ratio(self) -> float:
@@ -310,13 +313,16 @@ class SelectionStats:
         self.gate_blocked += other.gate_blocked
         self.verified_samples += other.verified_samples
         self.db_scanned += other.db_scanned
+        self.stale_member += other.stale_member
         self.expanded = self.expanded or other.expanded
 
     def to_log_str(self) -> str:
         return (
             f"tier={self.tier} 候选={self.candidates} "
             f"fast闸门={self.gate_blocked} 段冷却={self.prefix_blocked} "
-            f"本任务排除={self.task_excluded} 扩大采样={'是' if self.expanded else '否'} "
+            f"本任务排除={self.task_excluded} "
+            f"MySQL已不可用={self.stale_member} "
+            f"扩大采样={'是' if self.expanded else '否'} "
             f"已验证取样={self.verified_samples} 扫描行={self.db_scanned}"
         )
 
@@ -363,6 +369,8 @@ class SQLHelperClass(SqlHelperBase):
         self._proxy_status_cache_ts: float = 0.0
         # 健康状态冷启动播种是否已做过（进程级，只做一次）
         self._health_bootstrapped: bool = False
+        # 分档集合自愈（摘除「Redis 有 / MySQL 无」的脏成员）是否已做过（进程级）
+        self._health_pruned: bool = False
 
     @log_sql_retry_wrapper()
     async def clear_unusable_proxy(self, dry_run: bool = False) -> dict[str, int]:
@@ -1076,8 +1084,9 @@ class SQLHelperClass(SqlHelperBase):
         分档集合（``SRANDMEMBER``）才是可枚举的好代理名单，取样是 O(count)。
 
         取样后要回 MySQL 做一次点查（``computed_proxy_str`` 有索引）：
-        Redis 只是缓存，MySQL 才是「这行还能不能用」的真相；
-        已经被删 / 被置黑的成员顺手从集合里摘掉，避免每次都抽到它。
+        Redis 只是缓存，MySQL 才是「这行还能不能用」的真相。
+        已经被删 / 被置黑的成员**先摘掉、再从剩余候选里抽**（并计入
+        ``stats.stale_member``）：脏成员只代表「簿记脏数据」，不代表池子没货。
 
         另外按**前缀**再过一遍：hot 集合里常有几十条落在同一个 `/24` 上，
         整段被风控时它们会一起失效（实测单 /24 最多 108 条），必须按段去重。
@@ -1165,6 +1174,43 @@ class SQLHelperClass(SqlHelperBase):
         if not candidates:
             return None, stats
 
+        # Redis 只是缓存，MySQL 才是「这行还能不能用」的真相：一次 IN 点查确认整批候选
+        # （最多 ``verified_sample`` 条，走 ``computed_proxy_str`` 索引）。
+        # 缺行 = 脏成员（被删 / 被置黑 / 自建出口被误记）：forget_state 摘除后
+        # **继续从剩余候选里抽**，绝不能把一条簿记脏数据判成「没有可用代理」——
+        # 2026-12-07 GET_OTHERS_LOT_DYN 每轮池级失败的根因就是这里 return None。
+        rows = await self.get_proxies_by_keys([key for key, _ in candidates])
+        alive = [(key, record) for key, record in candidates if key in rows]
+        stale_members = [key for key, _ in candidates if key not in rows]
+        if stale_members:
+            stats.stale_member += len(stale_members)
+            await asyncio_gather(
+                *[proxy_health_store.forget_state(key) for key in stale_members],
+                log=sql_log,
+            )
+            sql_log.warning(
+                f"已验证分档里有 {len(stale_members)} 条成员在 MySQL 已不可用"
+                f"（Redis 脏成员），已从 hot/warm/suspect 摘除并换下一条候选："
+                f"{', '.join(stale_members[:5])}"
+                f"{' …' if len(stale_members) > 5 else ''}"
+            )
+        if not alive:
+            # 抽到的候选全是脏成员：按预算重抽（分档集合可能还留着别的残留），
+            # 仍为空才判「本次无候选」，由调用方决定是否走随机采样兜底。
+            # 注意**不能**把 verified_samples 归零：那会让 slow 档转去用 cold 代理，
+            # 放大 2026-12-02 事故的口子。
+            if _resample_left > 0:
+                proxy, sub_stats = await self._pick_from_verified_pool_detailed(
+                    tier,
+                    exclude,
+                    exclude_prefixes,
+                    sample_size=sample_size,
+                    _resample_left=_resample_left - 1,
+                )
+                stats.merge(sub_stats)
+                return proxy, stats
+            return None, stats
+
         # 状态优先序 hot → warm → suspect；同档内按 EWMA 加权（成功率越高的越先抽到，
         # 但不会把流量全压在少数几条上）
         chosen_pool: list[tuple[str, ProxyHealthRecord]] = []
@@ -1173,23 +1219,16 @@ class SQLHelperClass(SqlHelperBase):
             ProxyHealthState.WARM,
             ProxyHealthState.SUSPECT,
         ):
-            chosen_pool = [c for c in candidates if c[1].state is state]
+            chosen_pool = [item for item in alive if item[1].state is state]
             if chosen_pool:
                 break
         if not chosen_pool:
-            chosen_pool = candidates
+            chosen_pool = alive
         weights = [max(0.05, record.ewma_success) for _, record in chosen_pool]
         chosen_key = random.choices(
             [key for key, _ in chosen_pool], weights=weights, k=1
         )[0]
-
-        rows = await self.get_proxies_by_keys([chosen_key])
-        row = rows.get(chosen_key)
-        if row is None:
-            # 这一条在 MySQL 里已经不可用（被删 / 被置黑）：摘掉并让上层继续找
-            await proxy_health_store.forget_state(chosen_key)
-            return None, stats
-        return row, stats
+        return rows[chosen_key], stats
 
     def _ensure_health_bootstrapped(self) -> None:
         """首次需要时触发一次健康状态播种（后台任务，不阻塞请求）。"""
@@ -1808,6 +1847,13 @@ class SQLHelperClass(SqlHelperBase):
         if not self._health_bootstrapped:
             await self.bootstrap_proxy_health()
             self._health_bootstrapped = True
+        # 分档集合自愈（每进程一次）：清掉「Redis 有、MySQL 已不可用」的历史脏成员
+        # （自建出口被旧逻辑误记 / 代理行已删除）。取样时的 forget_state 只能清掉
+        # 「恰好被抽中」的那部分，启动后全量扫一遍才能清彻底。
+        try:
+            await self.prune_health_state_sets_once()
+        except Exception as e:  # noqa: BLE001 自愈失败不能影响心跳
+            sql_log.warning(f"分档集合自愈失败（不影响心跳）：{type(e).__name__} {e}")
         cfg = CONFIG.proxy_health
         limit = max(1, cfg.persist_batch)
         # 与 refresh_proxy 的批量复位互斥：两者顺着不同索引加锁，
@@ -1916,6 +1962,50 @@ class SQLHelperClass(SqlHelperBase):
             if prefix_map.get(prefix).is_cooling(now):
                 still.append(prefix)
         return still
+
+    async def prune_health_state_sets(self, limit: int = 5000) -> int:
+        """自愈：把「Redis 分档集合里有、MySQL 已不可用」的成员从集合里摘掉。
+
+        两类历史脏数据：
+
+        - 自建出口（``CONFIG.my_ipv6_addr``）被旧逻辑按地址级记进了 hot / warm；
+        - 代理行已被删除 / 置黑，但 Redis 分档集合里的成员还在。
+
+        它们会让 ``_pick_from_verified_pool_detailed`` 白跑点查；运气差时整次取代理
+        被判成「没有可用代理」。这里按 ``SSCAN`` 有界枚举三个分档集合，再按
+        ``DEFAULT_CHUNK_SIZE`` 分批点查 MySQL，缺行即 ``forget_states``。
+
+        每进程只在首次心跳时跑一次（有界、不扫全表）；之后的零散脏成员由取样时的
+        ``forget_state`` 兜底。
+        """
+        keys = await proxy_health_store.list_state_keys(
+            (ProxyHealthState.HOT, ProxyHealthState.WARM, ProxyHealthState.SUSPECT),
+            limit=limit,
+        )
+        if not keys:
+            return 0
+        alive: set[str] = set()
+        for start in range(0, len(keys), DEFAULT_CHUNK_SIZE):
+            chunk = keys[start : start + DEFAULT_CHUNK_SIZE]
+            alive.update(await self.get_proxies_by_keys(chunk))
+        stale = [key for key in keys if key not in alive]
+        if not stale:
+            sql_log.debug(f"分档集合自愈：检查 {len(keys)} 条成员，全部在 MySQL 可用")
+            return 0
+        removed = await proxy_health_store.forget_states(stale)
+        sql_log.warning(
+            f"分档集合自愈：检查 {len(keys)} 条成员，摘除 {removed} 条"
+            f"「Redis 有 / MySQL 无」的脏成员："
+            f"{', '.join(stale[:5])}{' …' if len(stale) > 5 else ''}"
+        )
+        return removed
+
+    async def prune_health_state_sets_once(self) -> int:
+        """进程内一次性的分档集合自愈（启动任务与首次心跳共用，避免重复扫）。"""
+        if self._health_pruned:
+            return 0
+        self._health_pruned = True
+        return await self.prune_health_state_sets()
 
     @log_sql_retry_wrapper()
     async def bootstrap_proxy_health(self, limit: int = 5000) -> int:

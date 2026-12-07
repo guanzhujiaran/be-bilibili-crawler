@@ -36,7 +36,10 @@
 - **判定看前缀**（准入 / 熔断 / 在途配额），地址级明细只留作日志与排障；
 - 412/352 记在前缀上，冷却阶梯 2h → 6h → 24h（``prefix_risk_cooldown_*``），
   同一轮冷却用 ``SET NX`` 互斥，并发命中不会把阶梯瞬间打满；
-- 前缀下「被实际用过」的代理串记在 ``prefix_members``，冷却时据此把整段写回 MySQL。
+- 前缀下「被实际用过」的代理串记在 ``prefix_members``，冷却时据此把整段写回 MySQL；
+- **自建出口（``CONFIG.my_ipv6_addr``）不是 ``proxy_tab`` 成员**：只记前缀级，
+  绝不进地址级分档集合（``is_self_built_exit`` / ``prefix_only``）。否则取样会抽到
+  「Redis 有、MySQL 点查不到」的脏成员，整次取代理被判成「没有可用代理」。
 
 所有方法都是**尽力而为**：Redis 不可用时降级为「无记录」（cold），
 绝不把异常抛进业务请求路径（代理池故障不能拖垮爬虫）。
@@ -361,6 +364,21 @@ def seed_health_record(
             update_ts=int(time.time()),
         )
     return ProxyHealthRecord()
+
+
+def is_self_built_exit(proxy_key: str) -> bool:
+    """该代理串是否为本机自建出口（``CONFIG.my_ipv6_addr`` 配置项）。
+
+    自建出口**不是** ``proxy_tab`` 成员：MySQL 侧没有这一行
+    （``update_to_proxy_list`` 直接跳过）。一旦把它的地址级状态写进
+    ``hot`` / ``warm`` / ``suspect``，取样时就会抽到「Redis 有、MySQL 查不到」的
+    脏成员，整次取代理被判成「没有可用代理」（2026-12-07 动态爬虫池级失败根因）。
+    它只参与**前缀级**（IPv6 /64、IPv4 /24）健康统计。
+    """
+    local = (CONFIG.my_ipv6_addr or "").strip().rstrip("/")
+    if not local:
+        return False
+    return (proxy_key or "").strip().rstrip("/") == local
 
 
 class ProxyHealthStore:
@@ -779,22 +797,65 @@ class ProxyHealthStore:
         MySQL 才是代理池的真相：行被删 / status 被置黑之后，Redis 集合里的残留
         必须清掉，否则每次取样都会抽到它、白跑一次查库。
         """
-        if not proxy_key:
-            return
-        prefix = proxy_prefix_of(proxy_key)
+        await self.forget_states([proxy_key])
+
+    async def forget_states(self, proxy_keys: Sequence[str]) -> int:
+        """批量版 ``forget_state``：一次 pipeline 清掉一批脏成员，返回清理条数。
+
+        供「取代理时抽到 MySQL 点查不到的成员」与启动自愈（``prune_state_sets``）
+        共用：逐条 ``forget_state`` 会产生 N 次往返，脏成员成批出现时不可接受。
+        """
+        keys = [key for key in dict.fromkeys(proxy_keys) if key]
+        if not keys:
+            return 0
         try:
             client = self._get_client()
             async with client.pipeline(transaction=False) as pipe:
-                for state in ProxyHealthState:
-                    pipe.srem(self._state_set_key(state), proxy_key)
-                pipe.delete(self._detail_key(proxy_key))
-                if prefix:
-                    # 同时从「前缀成员集合」摘掉：它已经不可用，
-                    # 前缀冷却时不该再为它回写 MySQL。
-                    pipe.srem(self._prefix_members_key(prefix), proxy_key)
+                for proxy_key in keys:
+                    for state in ProxyHealthState:
+                        pipe.srem(self._state_set_key(state), proxy_key)
+                    pipe.delete(self._detail_key(proxy_key))
+                    prefix = proxy_prefix_of(proxy_key)
+                    if prefix:
+                        # 同时从「前缀成员集合」摘掉：它已经不可用，
+                        # 前缀冷却时不该再为它回写 MySQL。
+                        pipe.srem(self._prefix_members_key(prefix), proxy_key)
                 await pipe.execute()
         except Exception as e:  # noqa: BLE001
             self._warn(f"清理失效代理失败：{type(e).__name__} {e}")
+            return 0
+        return len(keys)
+
+    async def list_state_keys(
+        self, states: Sequence[ProxyHealthState], limit: int = 5000
+    ) -> list[str]:
+        """枚举指定分档集合的成员（``SSCAN``，有界；供启动自愈与排障用）。
+
+        与 ``sample_state_keys`` 的区别是「全量枚举」而不是随机取样：启动时要把
+        「Redis 有、MySQL 无」的历史脏成员一次性清干净，随机取样只能清到被抽中的那部分。
+        """
+        wanted = [state for state in states if state is not ProxyHealthState.COLD]
+        if not wanted or limit <= 0:
+            return []
+        keys: list[str] = []
+        seen: set[str] = set()
+        try:
+            client = self._get_client()
+            for state in wanted:
+                if len(keys) >= limit:
+                    break
+                async for key in client.sscan_iter(
+                    self._state_set_key(state), count=500
+                ):
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    keys.append(key)
+                    if len(keys) >= limit:
+                        break
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"枚举分档集合失败：{type(e).__name__} {e}")
+        return keys
 
     # endregion
 
@@ -1208,6 +1269,7 @@ class ProxyHealthStore:
         previous: ProxyHealthRecord | None = None,
         *,
         scope: str | None = None,
+        prefix_only: bool = False,
     ) -> ProxyHealthRecord:
         """成功：地址级 + 前缀级一起更新（一次 pipeline 读、一次 pipeline 写）。
 
@@ -1217,6 +1279,10 @@ class ProxyHealthStore:
         - 当前风控域：解除/递减该接口的风控冷却与阶梯（``risk_level`` 按 scope 独立）。
 
         风控冷却期内的成功**不解冻**（见 ``_prefix_success_transition``）。
+
+        :param prefix_only: 只记前缀级，**不碰地址级**（明细 / 分档集合 / 在途）。
+            自建出口这类非 ``proxy_tab`` 成员用它 —— 写进地址级只会变成
+            「Redis 抽得到、MySQL 查不到」的脏成员（见 ``is_self_built_exit``）。
         """
         if not proxy_key:
             return ProxyHealthRecord()
@@ -1224,13 +1290,14 @@ class ProxyHealthStore:
         now = int(time.time())
         scopes = self._prefix_scopes_for_success(scope)
         record, prefix_records = await self._read_state(
-            proxy_key, prefix, scopes, previous
+            proxy_key, prefix, scopes, previous, want_address=not prefix_only
         )
         # 必须在改字段**之前**记下旧状态：previous 与 record 常常是同一个对象，
         # 改完再读 previous.state 只会拿到 hot，旧状态集合就清不掉了。
         previous_state = record.state
         prefix_previous = {name: item.state for name, item in prefix_records.items()}
-        self._success_transition(record, now)
+        if not prefix_only:
+            self._success_transition(record, now)
         for prefix_record in prefix_records.values():
             self._prefix_success_transition(prefix_record, now)
         await self._save_state(
@@ -1240,6 +1307,8 @@ class ProxyHealthStore:
             prefix=prefix,
             prefix_records=prefix_records,
             prefix_previous_states=prefix_previous,
+            write_address=not prefix_only,
+            register_member=not prefix_only,
         )
         return record
 
@@ -1251,6 +1320,7 @@ class ProxyHealthStore:
         *,
         scope: str | None = None,
         force_dead: bool = False,
+        prefix_only: bool = False,
     ) -> ProxyHealthRecord:
         """失败：地址级降档 + **前缀级冷却**。
 
@@ -1264,6 +1334,9 @@ class ProxyHealthStore:
             用于「代理返回非 JSON / 空 body」这类**确定不可用**的信号：
             这类失败不该累计 18 次才降档，第一条就应该把它从候选里摘掉。
             前缀级仍按 ``kind`` 的正常规则记账（单条代理返回垃圾不代表整段网段坏）。
+        :param prefix_only: 只记前缀级冷却，**不碰地址级**。自建出口这类非
+            ``proxy_tab`` 成员用它：段级（``/64``、``/24``）冷却照记，但绝不把自己
+            写进 ``hot`` / ``warm`` / ``suspect`` 分档集合。
         """
         if not proxy_key:
             return ProxyHealthRecord()
@@ -1271,10 +1344,11 @@ class ProxyHealthStore:
         now = int(time.time())
         scopes = self._prefix_scopes_for_failure(kind, scope)
         record, prefix_records = await self._read_state(
-            proxy_key, prefix, scopes, previous
+            proxy_key, prefix, scopes, previous, want_address=not prefix_only
         )
         previous_state = record.state
-        self._failure_transition(record, kind, now, force_dead=force_dead)
+        if not prefix_only:
+            self._failure_transition(record, kind, now, force_dead=force_dead)
         prefix_previous = {name: item.state for name, item in prefix_records.items()}
         prefix_write_state = {name: True for name in prefix_records}
         if prefix:
@@ -1307,6 +1381,8 @@ class ProxyHealthStore:
             prefix_records=prefix_records,
             prefix_previous_states=prefix_previous,
             prefix_write_state=prefix_write_state,
+            write_address=not prefix_only,
+            register_member=not prefix_only,
         )
         return record
 
@@ -1590,7 +1666,14 @@ class ProxyHealthStore:
         record: ProxyHealthRecord,
         previous_state: ProxyHealthState | None = None,
     ) -> None:
-        """把地址级写入排进 pipeline：明细 + 状态集合 + 冷却 zset。"""
+        """把地址级写入排进 pipeline：明细 + 状态集合 + 冷却 zset。
+
+        防御：自建出口（``is_self_built_exit``）不是 ``proxy_tab`` 成员，**永不**写
+        地址级明细 / 分档集合 / 冷却 zset —— 否则取样时抽到的成员在 MySQL 点查不到，
+        整次取代理会被误判成「没有可用代理」。它的健康度只记在前缀维度上。
+        """
+        if is_self_built_exit(proxy_key):
+            return
         detail_key = cls._detail_key(proxy_key)
         new_set = cls._state_set_key(record.state)
         pipe.hset(detail_key, mapping=cls._record_mapping(record))
@@ -1616,11 +1699,15 @@ class ProxyHealthStore:
         prefix: str,
         scopes: Sequence[str],
         previous: ProxyHealthRecord | None,
+        want_address: bool = True,
     ) -> tuple[ProxyHealthRecord, dict[str, ProxyPrefixRecord]]:
-        """一次 pipeline 读取「地址 + 多个 scope 的前缀」明细（失败降级为 cold）。"""
+        """一次 pipeline 读取「地址 + 多个 scope 的前缀」明细（失败降级为 cold）。
+
+        :param want_address: ``False`` 时完全跳过地址级读取（``prefix_only`` 记账用）。
+        """
         unique_scopes = [s for s in dict.fromkeys(scopes) if s]
         wants: list[tuple[str, str]] = []
-        if previous is None:
+        if previous is None and want_address:
             wants.append(("address", ""))
         if prefix:
             wants.extend(("prefix", scope) for scope in unique_scopes)
@@ -1662,12 +1749,22 @@ class ProxyHealthStore:
         prefix_records: dict[str, ProxyPrefixRecord],
         prefix_previous_states: dict[str, ProxyHealthState | None],
         prefix_write_state: dict[str, bool] | None = None,
+        write_address: bool = True,
+        register_member: bool = True,
     ) -> None:
-        """一次 pipeline 写完「地址 + 多个 scope 的前缀」状态。"""
+        """一次 pipeline 写完「地址 + 多个 scope 的前缀」状态。
+
+        :param write_address: ``False`` 时只写前缀维度（``prefix_only`` 记账用）。
+        :param register_member: ``False`` 时不把该地址登记进前缀成员集合
+            （自建出口不是池成员，前缀冷却时不该为它回写 MySQL）。
+        """
+        # 自建出口永远不写地址级（同 ``_queue_state_write`` 的防御口径）
+        address_level = write_address and not is_self_built_exit(proxy_key)
         try:
             client = self._get_client()
             async with client.pipeline(transaction=False) as pipe:
-                self._queue_state_write(pipe, proxy_key, record, previous_state)
+                if address_level:
+                    self._queue_state_write(pipe, proxy_key, record, previous_state)
                 if prefix:
                     for scope_name, prefix_record in prefix_records.items():
                         self._queue_prefix_write(
@@ -1681,6 +1778,7 @@ class ProxyHealthStore:
                                 if prefix_write_state is None
                                 else prefix_write_state.get(scope_name, True)
                             ),
+                            register_member=register_member and address_level,
                             scope=scope_name,
                         )
                 await pipe.execute()
@@ -1695,12 +1793,14 @@ class ProxyHealthStore:
         record: ProxyPrefixRecord,
         previous_state: ProxyHealthState | None,
         write_state: bool = True,
+        register_member: bool = True,
         scope: str | None = None,
     ) -> None:
         """把前缀级写入排进 pipeline（明细 / 状态集合 / 冷却 zset 均按 scope 分开）。
 
         ``write_state=False`` 时只写计数 / EWMA / 时间戳，**不写** state / cd / rl：
         并发命中同一轮风控时，后到的请求读到的是旧值，写回会把冷却与阶梯冲掉。
+        ``register_member=False`` 时不登记前缀成员（自建出口不是池成员）。
         """
         scope_name = self._normalize_scope(scope)
         detail_key = self._prefix_detail_key(prefix, scope_name)
@@ -1730,10 +1830,11 @@ class ProxyHealthStore:
                 pipe.zadd(cooling_key, {prefix: record.cooldown_until})
             else:
                 pipe.zrem(cooling_key, prefix)
-        # 成员集合：前缀冷却时据此把整段写回 MySQL（只记「实际用过」的代理）
-        members_key = self._prefix_members_key(prefix)
-        pipe.sadd(members_key, proxy_key)
-        pipe.expire(members_key, _RECORD_TTL)
+        if register_member:
+            # 成员集合：前缀冷却时据此把整段写回 MySQL（只记「实际用过」的池代理）
+            members_key = self._prefix_members_key(prefix)
+            pipe.sadd(members_key, proxy_key)
+            pipe.expire(members_key, _RECORD_TTL)
 
     @staticmethod
     def _prefix_record_mapping(

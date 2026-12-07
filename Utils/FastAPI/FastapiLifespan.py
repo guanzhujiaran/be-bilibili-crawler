@@ -19,6 +19,7 @@ from Utils.FastAPI.alembic_manager import check_schemas, run_alembic_upgrade_hea
 from Utils.FastAPI.loop_monitor import start_event_loop_stall_monitor
 from Utils.FastAPI.memory_sampler import start_memory_sampler
 from Utils.通用.Common import GLOBAL_SCHEDULER, asyncio_gather
+from Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver import SQLHelper
 from controller.v1.background_service import BackgroundServiceController
 from log.base_log import myfastapi_logger
 
@@ -198,6 +199,14 @@ async def life_span(app: FastAPI):
         back_ground_tasks.append(asyncio.create_task(_warmup_bili_cookie_pool()))
         stage.mark("cookie_warmup_task_started")
         myfastapi_logger.info("其他服务已开启！可以开启服务了喵~")
+    # 代理分档集合自愈：清掉「Redis 分档集合有、MySQL 已不可用」的脏成员
+    # （自建出口被旧逻辑按地址级记账 / 代理行已被删除）。这类成员一旦被取样抽中，
+    # 整次取代理会被判成「没有可用代理」。不依赖调度器：IS_DEV=1 时调度器不启动，
+    # 心跳不会跑，所以这里主动跑一遍（有界 SSCAN + 分批点查，失败只记 warning）。
+    back_ground_tasks.append(
+        asyncio.create_task(_prune_proxy_health_state_sets_quietly())
+    )
+    stage.mark("proxy_health_prune_task_started")
     # 汇总一行：启动到此结束，yield 之后服务对外可用
     stage.mark("startup_done", extra=f"background_tasks={len(back_ground_tasks)}")
     # 启动完成、模块 / 类 / 函数等对象已经稳定：把它们移出 GC 扫描集合，
@@ -217,6 +226,27 @@ async def life_span(app: FastAPI):
     await web_session_pool.aclose()
     stage.mark("web_session_pool_closed")
     myfastapi_logger.info("其他服务已取消")
+
+
+async def _prune_proxy_health_state_sets_quietly() -> None:
+    """启动后一次性清理代理分档集合里的脏成员（Redis 有 / MySQL 无）。
+
+    不依赖调度器：``IS_DEV=1`` 时 GLOBAL_SCHEDULER 不启动，代理健康心跳不会跑，
+    脏成员只能等第一次取样时由 ``forget_state`` 摘掉。这里主动跑一遍，
+    有界（SSCAN 枚举 + 分批点查），失败只记 warning，不影响启动。
+    """
+    try:
+        removed = await SQLHelper.prune_health_state_sets_once()
+        if removed:
+            myfastapi_logger.warning(
+                f"启动代理分档集合自愈：已摘除 {removed} 条「Redis 有 / MySQL 无」的脏成员"
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 自愈失败不能影响启动
+        myfastapi_logger.warning(
+            f"启动代理分档集合自愈失败：{type(e).__name__} {e}"
+        )
 
 
 #: 启动期 cookie 预热的延迟（秒）。刻意放到「服务已就绪」之后：

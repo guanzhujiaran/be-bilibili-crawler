@@ -68,6 +68,7 @@ class _FakeHealthStore:
     def __init__(self, *, cooling: bool = False) -> None:
         self.cooling = cooling
         self.failures: list[tuple[str, object]] = []
+        self.prefix_only_flags: list[bool] = []
 
     async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
         return self.cooling
@@ -78,9 +79,16 @@ class _FakeHealthStore:
         return int(time.time()) + 3600 if self.cooling else 0
 
     async def record_failure(
-        self, key: str, kind: object, *, scope: str | None = None
+        self,
+        key: str,
+        kind: object,
+        *,
+        scope: str | None = None,
+        force_dead: bool = False,
+        prefix_only: bool = False,
     ) -> None:
         self.failures.append((key, kind))
+        self.prefix_only_flags.append(prefix_only)
 
 
 @pytest.fixture
@@ -335,6 +343,8 @@ async def test_handle_proxy_352_keeps_db_status_by_default(monkeypatch):
     assert proxy.status == 0
     assert updates == []
     assert proxy.proxy["http"] in health.failures[0][0]
+    # 池代理仍走地址级 + 前缀级记账
+    assert health.prefix_only_flags == [False]
 
     await ProxyEvent.handle_proxy_352(proxy_tab=proxy, mark_db_invalid=True)
     assert proxy.status == -352

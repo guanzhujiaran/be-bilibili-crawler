@@ -577,7 +577,11 @@ async def test_verified_pool_stale_member_is_forgotten(monkeypatch):
 
 
 async def test_verified_pool_row_gone_in_mysql_is_forgotten(monkeypatch):
-    """Redis 说它好、MySQL 里却已不可用（被删 / 被置黑）→ 摘掉，不能返回死代理。"""
+    """Redis 说它好、MySQL 里却已不可用（被删 / 被置黑）→ 摘掉，不能返回死代理。
+
+    摘掉后按 ``_resample_left`` 预算重抽；分档集合里只剩这一条脏成员时，
+    重抽若干轮后仍为空才判「无候选」。
+    """
     forgotten: list[str] = []
 
     async def _forget(key):
@@ -597,8 +601,48 @@ async def test_verified_pool_row_gone_in_mysql_is_forgotten(monkeypatch):
     monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
     monkeypatch.setattr(SQLHelper, "async_session", lambda: _FakeSession([]))
 
-    assert await SQLHelper.select_random_proxy(tier=ProxyTier.FAST) is None
-    assert forgotten == ["http://gone:1"]
+    proxy, stats = await SQLHelper.select_random_proxy_detailed(tier=ProxyTier.FAST)
+
+    assert proxy is None
+    assert set(forgotten) == {"http://gone:1"}
+    assert len(forgotten) > 1, "脏成员应触发重抽（而不是第一次就判无代理）"
+    assert stats.stale_member >= 1
+
+
+async def test_verified_pool_dirty_member_falls_back_to_next_candidate(monkeypatch):
+    """Redis 有 / MySQL 无的脏成员 → forget 后换下一条候选，绝不能判「没有可用代理」。
+
+    2026-12-07 现场：hot 集合里唯一成员是自建出口（proxy_tab 里没有这行），
+    slow 档每次取代理都在点查处 ``return None``，GET_OTHERS_LOT_DYN 整轮池级失败。
+    """
+    dirty = "http://host.docker.internal:3128"
+    good = _FakeProxyRow(key="http://warm:1")
+    forgotten: list[str] = []
+
+    async def _forget(key):
+        forgotten.append(key)
+
+    _stub_health(
+        monkeypatch,
+        mapping={
+            dirty: ProxyHealthRecord(state=ProxyHealthState.HOT, ewma_success=1.0),
+            "http://warm:1": ProxyHealthRecord(
+                state=ProxyHealthState.WARM, ewma_success=0.9
+            ),
+        },
+        verified=[dirty, "http://warm:1"],
+    )
+    _stub_db_rows(monkeypatch, {"http://warm:1": good})
+    monkeypatch.setattr(proxy_health_store, "forget_state", _forget, raising=False)
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(SQLHelper, "async_session", lambda: _FakeSession([]))
+
+    proxy, stats = await SQLHelper.select_random_proxy_detailed(tier=ProxyTier.SLOW)
+
+    assert proxy is good
+    assert forgotten == [dirty]
+    assert stats.stale_member == 1
+    assert stats.task_excluded == 0
 
 
 async def test_exclude_skips_failed_proxy(monkeypatch):
