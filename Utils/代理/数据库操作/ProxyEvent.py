@@ -201,6 +201,8 @@ async def handle_proxy_dead(
     proxy_tab: ProxyTab | None,
     scope: str | None = None,
     reason: str = "",
+    *,
+    address_level: bool = True,
 ):
     """「该代理已死」：返回体不是 JSON / 空 body（``RequestProxyDeadError``）。
 
@@ -211,6 +213,11 @@ async def handle_proxy_dead(
     - Redis 地址级**直接置 dead**（长冷却，默认 6h），不走「累计 18 次才降档」——
       返回垃圾体的代理再放回去重试，只会把执行时间耗在同一个坏出口上；
     - 前缀级仍按 RESPONSE 的正常阈值记账：单条代理返回垃圾不代表整个 /24 坏了。
+
+    :param address_level: 是否写地址级健康（明细 + 分档集合 + MySQL status/分数）。
+        自建出口（``CONFIG.my_ipv6_addr``）传 ``False``：它不在 ``proxy_tab`` 里，
+        写地址级只会变成「Redis 有、MySQL 无」的脏成员，因此只记前缀级长冷却
+        （``prefix_only=True``），并把 ``force_dead`` 关掉（地址级根本不写）。
     """
     if not proxy_tab:
         sql_log.warning("handle_proxy_dead called with None proxy_tab.")

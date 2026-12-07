@@ -7,8 +7,13 @@
    取样抽到它在 MySQL 点查不到，整次取代理被判成「没有可用代理」）；
 2. 自建出口命中风控 → 前缀级冷却照记，地址级分档集合仍不写；
 3. 池代理成功 → 地址级 + 前缀级都写（回归，确认没有误伤正常代理）；
-4. ``ProxyEvent`` 层：自建出口传 ``prefix_only``，且不写 MySQL 分数。
+4. ``ProxyEvent`` 层：自建出口传 ``prefix_only``，且不写 MySQL 分数；
+5. ``handle_proxy_dead``（返回体不可用）自建出口传 ``address_level=False`` 时只写前缀级，
+   池代理仍按地址级 ``force_dead`` 摘除；并校验 ``ProxyEvent`` 内所有
+   ``handle_proxy_*`` 都声明了 ``address_level``（14d2048 漏加导致 TypeError 的回归）。
 """
+
+import inspect
 
 from CONFIG import CONFIG
 from Utils.代理.数据库操作 import ProxyEvent
@@ -268,3 +273,124 @@ async def test_handle_proxy_succ_pool_proxy_keeps_address_level(monkeypatch):
 
     assert captured == [(_POOL, "web:topic", False)]
     assert db_writes == [(_POOL, 10)]
+
+
+# ---------------------------------------------------------------------------
+# ProxyEvent.handle_proxy_dead：address_level 关键字参数（14d2048 回归）
+# ---------------------------------------------------------------------------
+
+
+async def test_handle_proxy_dead_local_exit_records_prefix_only(monkeypatch):
+    """自建出口 dead：只记前缀级（``prefix_only=True``、``force_dead=False``），不写 MySQL。"""
+    monkeypatch.setattr(CONFIG, "my_ipv6_addr", _LOCAL)
+    captured: list[tuple[str, ProxyFailureKind, str | None, bool, bool]] = []
+
+    async def _record_failure(
+        key, kind=ProxyFailureKind.NETWORK, previous=None, *, scope=None,
+        force_dead=False, prefix_only=False,
+    ):
+        captured.append((key, kind, scope, force_dead, prefix_only))
+
+    async def _no_db_write(*args, **kwargs):
+        raise AssertionError("自建出口不该写 MySQL status / 分数（proxy_tab 没有这行）")
+
+    monkeypatch.setattr(
+        proxy_health_store, "record_failure", _record_failure, raising=False
+    )
+    monkeypatch.setattr(
+        ProxyEvent.SQLHelper, "update_to_proxy_list", _no_db_write, raising=False
+    )
+
+    await ProxyEvent.handle_proxy_dead(
+        _proxy_tab(_LOCAL, proxy_id=1),
+        scope="web:dynamic",
+        reason="empty_body",
+        address_level=False,
+    )
+
+    assert captured == [(_LOCAL, ProxyFailureKind.RESPONSE, "web:dynamic", False, True)]
+
+
+async def test_handle_proxy_dead_local_exit_never_enters_address_state_sets(monkeypatch):
+    """走真实 ``ProxyHealthStore``：dead 分支绝不写地址级明细 / 分档集合。"""
+    monkeypatch.setattr(CONFIG, "my_ipv6_addr", _LOCAL)
+    fake = _FakeRedis()
+    monkeypatch.setattr(proxy_health_store, "_get_client", lambda: fake, raising=False)
+
+    async def _no_db_write(*args, **kwargs):
+        raise AssertionError("自建出口不该写 MySQL status / 分数")
+
+    monkeypatch.setattr(
+        ProxyEvent.SQLHelper, "update_to_proxy_list", _no_db_write, raising=False
+    )
+
+    await ProxyEvent.handle_proxy_dead(
+        _proxy_tab(_LOCAL, proxy_id=1),
+        scope="web:dynamic",
+        reason="empty_body",
+        address_level=False,
+    )
+
+    assert _address_state_writes(fake) == [], "自建出口被写进了 hot / warm / suspect"
+    assert not any(
+        command[0] == "hset" and command[1].startswith(_DETAIL_PREFIX)
+        for command in fake.commands
+    ), "自建出口不该有地址级明细"
+    assert any(
+        command[0] == "hset" and command[1].startswith(_PREFIX_DETAIL_PREFIX)
+        for command in fake.commands
+    ), "前缀级失败计数必须照常记账"
+
+
+async def test_handle_proxy_dead_pool_proxy_keeps_address_level(monkeypatch):
+    """池代理 dead：地址级 ``force_dead`` 摘除 + MySQL status=-1。"""
+    captured: list[tuple[str, str | None, bool, bool]] = []
+    db_writes: list[tuple[str, int, ProxyFailureKind]] = []
+
+    async def _record_failure(
+        key, kind=ProxyFailureKind.NETWORK, previous=None, *, scope=None,
+        force_dead=False, prefix_only=False,
+    ):
+        captured.append((key, scope, force_dead, prefix_only))
+
+    async def _update(proxy_tab, change_score_num=-10, kind=None):
+        db_writes.append((proxy_tab.computed_proxy_str, change_score_num, kind))
+        return True
+
+    monkeypatch.setattr(
+        proxy_health_store, "record_failure", _record_failure, raising=False
+    )
+    monkeypatch.setattr(
+        ProxyEvent.SQLHelper, "update_to_proxy_list", _update, raising=False
+    )
+
+    proxy_tab = _proxy_tab(_POOL, proxy_id=2)
+    await ProxyEvent.handle_proxy_dead(
+        proxy_tab, scope="web:dynamic", reason="empty_body"
+    )
+
+    assert captured == [(_POOL, "web:dynamic", True, False)]
+    assert db_writes == [(_POOL, -10, ProxyFailureKind.RESPONSE)]
+    assert proxy_tab.status == ProxyEvent.NETWORK_FAIL_STATUS
+
+
+def test_all_proxy_event_handlers_accept_address_level():
+    """``ProxyEvent`` 内所有 ``handle_proxy_*`` 都必须声明关键字参数 ``address_level``。
+
+    14d2048 把 ``address_level`` 传给了 ``handle_proxy_dead``，但函数只加了调用、
+    没加签名，运行时 ``TypeError: unexpected keyword argument``。
+    """
+    handlers = {
+        name: obj
+        for name, obj in vars(ProxyEvent).items()
+        if name.startswith("handle_proxy_") and inspect.iscoroutinefunction(obj)
+    }
+    assert handlers, "没有找到任何 handle_proxy_* 处理器，测试失效"
+
+    for name, handler in handlers.items():
+        parameter = inspect.signature(handler).parameters.get("address_level")
+        assert parameter is not None, f"{name} 缺少 address_level 关键字参数"
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, (
+            f"{name} 的 address_level 必须是 keyword-only"
+        )
+        assert parameter.default is True, f"{name} 的 address_level 默认值必须是 True"
