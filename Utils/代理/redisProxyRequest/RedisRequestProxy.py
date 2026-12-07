@@ -95,6 +95,9 @@ _scope_ctx: ContextVar[str | None] = ContextVar("proxy_risk_scope", default=None
 
 #: 代理鉴权失败（407）在响应层而不是异常层出现，需要单独判一次
 _PROXY_AUTH_FAILED_STATUS = 407
+#: 固定出口（``RequestConf.pinned_proxy``）的 ProxyTab 主键：0 表示「不是 proxy_tab 里的行」，
+#: 各记账函数按此判定后跳过 MySQL 写库（见 ProxyEvent）。
+PINNED_PROXY_ID = 0
 #: 专线闸门告警的最小间隔（秒）：冷却 / 超配额期间每个请求都刷一行会把日志打爆
 _LOCAL_GATE_WARN_INTERVAL = 60.0
 
@@ -115,6 +118,35 @@ def _curl_code_of(err: BaseException) -> int | None:
         if isinstance(value, int):
             return value
     return None
+
+
+def pinned_proxy_tab(proxy_str: str) -> ProxyTab:
+    """把一条出口串包成「非池成员」的 ``ProxyTab``（固定出口请求用）。
+
+    为什么需要：``RequestConf.pinned_proxy`` 是「本次必须走这条出口」的通道语义
+    （典型场景是 -352 之后去换 vtoken，必须与触发风控的请求同出口）。
+    它不属于代理池，因此 ``status / score / success_times`` 如实填 0，
+    也不参与池健康记账（见 ``_dispatch_request`` 的 ``account_health``）。
+    """
+    scenario = {"http": proxy_str, "https": proxy_str}
+    return ProxyTab(
+        proxy_id=PINNED_PROXY_ID,
+        proxy=scenario,
+        status=0,
+        update_ts=0,
+        score=0,
+        add_ts=0,
+        success_times=0,
+        zhihu_status=0,
+        fail_network_times=0,
+        fail_response_times=0,
+        fail_unknown_times=0,
+        quarantine_times=0,
+        fail_window_start_ts=0,
+        last_fail_ts=0,
+        last_success_ts=0,
+        computed_proxy_str=proxy_str,
+    )
 
 
 def classify_proxy_failure(err: BaseException) -> ProxyFailureKind:
@@ -664,6 +696,13 @@ class RequestWithProxy:
         # cold（未验证）代理只有显式探活才放进来：全局开关用于「池子刚建立」的过渡期
         allow_cold_probe = bool(request_conf.allow_cold_probe or cfg.cold_probe_enabled)
 
+        # 固定出口：跳过所有档位 / 闸门逻辑，直接用调用方指定的那条出口。
+        # 语义是「必须与触发风控的那个请求同出口」，再走一遍随机 / 冷却只会换掉出口。
+        if request_conf.pinned_proxy:
+            pinned = request_conf.pinned_proxy.strip()
+            is_local = pinned == (to_proxy_key(CONFIG.custom_proxy) or "")
+            return pinned_proxy_tab(pinned), is_local
+
         # 只要池、不走自建出口：GetOthersLotDyn 这类必须换 IP 的批量任务。
         # 池空时明确失败，不回落自建出口（否则又会变成固定出口高频请求）。
         # 与 local_exit_only / is_use_custom_proxy 同时开启时，显式通道语义优先。
@@ -865,7 +904,9 @@ class RequestWithProxy:
         # 它们的 412/352 不代表公共池网段质量，写进去只会污染池子，
         # 还把自建前缀打进 2h 冷却、连带拖累业务通道。
         # 「本任务内已失败」去重（note_failed_proxy）仍然保留，只影响本次任务的后续重试。
-        account_health = not request_conf.local_exit_only
+        # 固定出口（pinned_proxy）同样不写池健康：它可能是池外的「当前出口」，
+        # 记进池子里会污染前缀质量统计。
+        account_health = not request_conf.local_exit_only and not request_conf.pinned_proxy
         pool_proxy = proxy
         # 专线独占请求的失败标记：日志 / 异常里能直接 grep 到 reason=local_exit_only 与出口地址
         local_tag = self._local_exit_tag(request_conf)

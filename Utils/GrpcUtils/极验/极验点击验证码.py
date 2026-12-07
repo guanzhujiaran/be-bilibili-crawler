@@ -5,7 +5,12 @@ from functools import cached_property
 import bili_ticket_gt_python
 from log.base_log import Voucher352_logger
 from Utils.GrpcUtils.UserAgentParser import UserAgentParser
-from Utils.GrpcUtils.极验.models.captcha_models import GeetestSuccessTimeCalc
+from Utils.GrpcUtils.极验.models.captcha_models import (
+    GaiaRequestIdentity,
+    GeetestSuccessTimeCalc,
+)
+from Utils.代理.mdoel.ProxyTier import ProxyTier
+from Utils.代理.mdoel.RequestConf import RequestConf
 from Service.GrpcModule.Grpc.Bapi.GeetestHandler import (
     get_geetest_reg_info,
     validate_geetest,
@@ -33,6 +38,27 @@ class GeetestV3Breaker:
         """
         return bili_ticket_gt_python.ClickPy()
 
+    @staticmethod
+    def _request_conf(session_id: str, proxy: str | None) -> RequestConf:
+        """register / validate 的通道配置：**同出口 + 同会话**。
+
+        - ``pinned_proxy``：固定成触发 -352 的那个出口。换出口等于换了个身份去领挑战，
+          服务端会直接回 ``100000 验证码获取失败``（2026-12-06 事故排障结论）；
+        - ``session_key``：固定 TLS 指纹 / UA 的会话来源，避免同一次挑战的
+          register 与 validate 落到不同指纹上；
+        - ``tier=fast``：voucher 是一次性的，等慢档预算纯粹浪费，失败就让上层换 voucher。
+
+        没有传入出口时（历史调用）仍按「专线」取，与旧行为一致。
+        """
+        return RequestConf(
+            is_use_custom_proxy=True,
+            is_use_available_proxy=False,
+            is_use_cookie=False,
+            session_key=session_id or None,
+            pinned_proxy=proxy,
+            tier=ProxyTier.FAST,
+        )
+
     async def a_validate_form_voucher_ua(
         self,
         v_voucher: str,
@@ -44,59 +70,77 @@ class GeetestV3Breaker:
         version: str = "",
         session_id: str = "",
         use_bili_ticket_gt=True,
-    ):
-        """
-        极验点击验证码
-        :param v_voucher:
-        :param ua:
-        :param ck: 传buvid的值就行了
-        :param ori:
-        :param ref:
-        :param ticket:
-        :param version:
-        :param session_id:
-        :param use_bili_ticket_gt:
-        :return:
+        identity: GaiaRequestIdentity | None = None,
+        proxy: str | None = None,
+    ) -> str:
+        """极验点击验证码：register 取挑战 → 本地识别 → validate 换 vtoken。
+
+        :param v_voucher: -352 响应头 ``x-bili-gaia-vvoucher``（一次性，别重复用）
+        :param ua: 触发 -352 的那个 gRPC UA（h5 UA 由它派生，保证版本自洽）
+        :param ck: 传 buvid 的值就行了
+        :param ori: 兼容旧签名（参考来源由配置统一控制）
+        :param ref: 兼容旧签名（同上）
+        :param ticket: 设备自己的 ``x-bili-ticket``
+        :param version: 设备声明的版本名（会被 UA 解析结果校正）
+        :param session_id: 设备会话 id（同时作为固定出口的会话键）
+        :param identity: 设备身份（buvid / 指纹 / 会话 / 版本），必须与 -352 请求同源
+        :param proxy: 触发 -352 的那个出口（如 ``http://1.2.3.4:8080``）；
+            None = 按专线取（历史行为）
         """
         h5_ua = UserAgentParser.parse_h5_ua(ua, ck, session_id=session_id)
+        request_conf = self._request_conf(session_id, proxy)
         self.log.info(
             f"\n当前成功率：{self.succ_stats.calc_succ_rate()}\n成功数：{self.succ_stats.succ_time}\t总尝试数：{self.succ_stats.total_time}"
         )
         try:
             geetest_reg_info = await get_geetest_reg_info(
-                v_voucher, h5_ua, ck, ori, ref, ticket=ticket, version=version
+                v_voucher,
+                h5_ua,
+                ck,
+                ori,
+                ref,
+                ticket=ticket,
+                version=version,
+                request_conf=request_conf,
+                identity=identity,
             )
             if geetest_reg_info is False:
                 return ""
             # 验证码获取成功才加1
             self.succ_stats.total_time += 1
-            if 1 or use_bili_ticket_gt:
-                gt, challenge = (
-                    geetest_reg_info.geetest_gt,
-                    geetest_reg_info.geetest_challenge,
+            gt, challenge = (
+                geetest_reg_info.geetest_gt,
+                geetest_reg_info.geetest_challenge,
+            )
+            validation = await asyncio.to_thread(
+                self.click.simple_match_retry, gt, challenge
+            )
+            if not validation:
+                self.log.warning(
+                    f"event=geetest_solve_failed voucher={v_voucher[:12]} "
+                    f"gt={gt} challenge={challenge}"
                 )
-                if validation := await asyncio.to_thread(
-                    self.click.simple_match_retry, gt, challenge
-                ):
-                    validate_result = await validate_geetest(
-                        geetest_reg_info.geetest_challenge,
-                        geetest_reg_info.token,
-                        validation,
-                        h5_ua,
-                        ck,
-                        ori,
-                        ref,
-                        ticket=ticket,
-                        version=version,
-                    )
-                    if validate_result:
-                        self.succ_stats.succ_time += 1
-                    return validate_result
+                return ""
+            validate_result = await validate_geetest(
+                geetest_reg_info.geetest_challenge,
+                geetest_reg_info.token,
+                validation,
+                h5_ua,
+                ck,
+                ori,
+                ref,
+                ticket=ticket,
+                version=version,
+                request_conf=request_conf,
+                identity=identity,
+            )
+            if validate_result:
+                self.succ_stats.succ_time += 1
+            return validate_result
         except Exception as e:
-            self.log.warning(f"极验验证失败！{e}")
+            self.log.warning(f"极验验证失败！{type(e).__name__}: {e}")
             self.succ_stats.total_time -= 1
-        finally:
-            ...
+            return ""
 
 
 geetest_v3_breaker = GeetestV3Breaker()

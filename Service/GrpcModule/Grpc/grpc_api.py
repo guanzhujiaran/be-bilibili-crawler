@@ -56,6 +56,7 @@ from Utils.GrpcUtils.metadata.makeMetaData import (
     gen_trace_id,
 )
 from Utils.GrpcUtils.极验.极验点击验证码 import geetest_v3_breaker
+from Utils.GrpcUtils.极验.models.captcha_models import GaiaRequestIdentity
 from Service.GrpcModule.Grpc.Bapi.BiliApi import (
     get_latest_version_builds,
     resource_abtest_abserver,
@@ -152,11 +153,57 @@ def _proxy_brief(proxy: ProxyTab | None) -> str:
     return mask_text(str(proxy.computed_proxy_str or proxy.proxy))
 
 
+def _exit_proxy_str(proxy: ProxyTab | None) -> str | None:
+    """取出口的单条代理串（http / https 同值）。
+
+    极验 register 必须与触发 -352 的请求**同出口**：换出口等于换了个身份去领挑战，
+    服务端直接回 100000。``RequestConf.pinned_proxy`` 的语义就是「一条固定出口」。
+    """
+    if proxy is None or not isinstance(proxy.proxy, dict):
+        return None
+    return str(proxy.proxy.get("https") or proxy.proxy.get("http") or "") or None
+
+
+def _gaia_identity_of(md: MetaDataWrapper | None) -> GaiaRequestIdentity:
+    """取出 register 要自证的设备身份（与触发 -352 的 gRPC 请求同源）。
+
+    设备对象（``DeviceEnv``）在时优先用它：指纹 / 会话 / 版本 / 构建号都在设备上，
+    metadata 只有 buvid / session_id / guestid / version_name 四个字段。
+    """
+    device = getattr(md, "device", None)
+    return GaiaRequestIdentity(
+        buvid=str(getattr(md, "buvid", "") or getattr(device, "buvid", "") or ""),
+        fp_local=str(getattr(device, "fp_local", "") or ""),
+        fp_remote=str(getattr(device, "fp_remote", "") or ""),
+        session_id=str(
+            getattr(md, "session_id", "") or getattr(device, "session_id", "") or ""
+        ),
+        guest_id=str(getattr(md, "guestid", "") or getattr(device, "guest_id", "") or ""),
+        ticket=str(getattr(device, "ticket", "") or ""),
+        version=str(
+            getattr(md, "version_name", "") or getattr(device, "version_name", "") or ""
+        ),
+        build=str(getattr(device, "build", "") or ""),
+        channel=str(getattr(device, "channel", "") or ""),
+        device_model=str(getattr(device, "device_model", "") or ""),
+        osver=str(getattr(device, "osver", "") or ""),
+    )
+
+
 class BiliGrpc:
-    #: -352 之后「专线优先」的时间窗（秒）：与 ``MetaDataWrapper`` 的 352 冷却同口径
-    _352_PREFER_LOCAL_WINDOW = 30 * 60
     #: 池代理「连不上」计数的衰减窗口（秒）：窗口外的失败不再影响出口决策
     _POOL_FAIL_DECAY_WINDOW = 300
+
+    @property
+    def _352_prefer_local_window(self) -> float:
+        """-352 之后「专线优先」的时间窗（秒）。
+
+        原先是硬编码 ``30 * 60``：专线出口一旦被 -352 标记，半小时内所有请求都被
+        锁在专线上（哪怕池代理已经证明可用），等于把「一个被标记的出口」绑定 30 分钟。
+        现在走 ``GRPC_DEVICE__PREFER_LOCAL_352_WINDOW_SECONDS``（0 = 关闭该偏好），
+        出口被标记时可以按 env 缩短窗口 / 关掉偏好，无需改代码。
+        """
+        return max(0.0, float(CONFIG.grpc_device.prefer_local_352_window_seconds))
 
     def __init__(self):
         self.base_uri = "https://grpc.biliapi.net"
@@ -636,6 +683,7 @@ class BiliGrpc:
         ipv6_proxy_weights: int,
         real_proxy_weights: int,
         scope: str | None = None,
+        force_exit: bool | None = None,
     ) -> bool:
         """本次请求走代理池（True）还是专线（False）。
 
@@ -645,8 +693,10 @@ class BiliGrpc:
         每条请求都等到 300s 超时，补数零产出）：
 
         1. ``debug_mode`` → 专线；``force_proxy`` → 代理池；
-        2. 最近 30 分钟内有 -352 → **专线优先**（-352 是出口风控，正确处置是
-           换设备 + 收敛出口，把请求甩给免费池只是把每条请求都拖到超时）；
+           ``force_exit`` 非 None → 直接用调用方指定的一侧（极验连续失败后的换出口重试）；
+        2. 最近 ``prefer_local_352_window_seconds`` 内有 -352 → **专线优先**
+           （-352 是出口风控，正确处置是换设备 + 收敛出口，把请求甩给免费池
+           只是把每条请求都拖到超时；窗口可配，0 = 关闭该偏好）；
         3. 池代理连续连不上（免费池对 HTTP/2 整片不可用）→ 专线；
         4. 已经拿到 ``x-bili-gaia-vtoken`` → 继续专线（换出口等于重新挑战）；
         5. 其余按历史权重随机；``ipv6_proxy_weights`` 只影响这一步的随机，
@@ -657,15 +707,17 @@ class BiliGrpc:
             return False
         if force_proxy:
             return True
-        recent_352 = (
-            int(time.time()) - self.latest_352_ts
-            <= self._352_PREFER_LOCAL_WINDOW
-        )
+        if force_exit is not None:
+            # 极验链路连续失败后的「换出口再试」：明确指定这一轮走哪一侧，
+            # 不再参与下面的权重 / 偏好判断（只换出口，不换设备）。
+            return force_exit
+        window = self._352_prefer_local_window
+        recent_352 = window > 0 and int(time.time()) - self.latest_352_ts <= window
         if recent_352:
             proxy_flag = False
             self.grpc_api_any_log.debug(
-                f"最近 {self._352_PREFER_LOCAL_WINDOW}s 内出现过 -352，本次优先专线"
-                f"（剩余 {self._352_PREFER_LOCAL_WINDOW - (int(time.time()) - self.latest_352_ts)}s）"
+                f"最近 {window:.0f}s 内出现过 -352，本次优先专线"
+                f"（剩余 {window - (int(time.time()) - self.latest_352_ts):.0f}s）"
             )
         elif self._pool_grpc_pinned():
             proxy_flag = False
@@ -837,9 +889,16 @@ class BiliGrpc:
         captcha_limit = max(1, int(CONFIG.grpc_device.captcha_fail_streak_limit))
         started_at = time.monotonic()
         attempt = 0
-        # 连续「-352 且极验未取得 token」的次数：达到阈值直接抛错，
-        # 不再走「重建设备 → 重试」——验证码服务故障时重建设备没有任何意义。
+        # 连续「-352 且极验未取得 token」的次数：达到阈值后先**换出口**再试
+        # （见 captcha_failover_max_attempts），换完仍失败才快速失败。
         captcha_fail_streak = 0
+        # 已经用掉几次「换出口重试」
+        captcha_failovers = 0
+        captcha_failover_limit = max(
+            0, int(CONFIG.grpc_device.captcha_failover_max_attempts)
+        )
+        # 下一轮强制走哪一侧出口（True=代理池 / False=专线 / None=按规则）
+        force_exit_next: bool | None = None
         req_ident = _request_ident(grpc_req_message)
         while 1:
             attempt += 1
@@ -869,7 +928,9 @@ class BiliGrpc:
                 ipv6_proxy_weights=ipv6_proxy_weights,
                 real_proxy_weights=real_proxy_weights,
                 scope=grpc_scope,
+                force_exit=force_exit_next,
             )
+            force_exit_next = None
             if proxy_flag:
                 proxy, channel = await self._get_random_channel()
             else:
@@ -1017,16 +1078,21 @@ class BiliGrpc:
                     if not validate_token:
                         # self.grpc_api_any_log.debug(f'未携带validate_token报错-352')
                         parsed_url = urlparse(url)
+                        # 换 vtoken 必须**同出口 + 同会话 + 同设备身份**：
+                        # voucher 是服务端按「出口 + 设备」签发的，换任何一个都会得到
+                        # 100000 验证码获取失败（2026-12-06 事故）。
                         validate_token = (
                             await geetest_v3_breaker.a_validate_form_voucher_ua(
-                                v_voucher=resp.headers.get("x-bili-gaia-vvoucher"),
-                                ua=headers.get("user-agent"),
+                                v_voucher=resp.headers.get("x-bili-gaia-vvoucher", ""),
+                                ua=headers.get("user-agent", ""),
                                 ck=md.buvid,
                                 ori=f"https://{parsed_url.netloc}",
                                 ref=url,
-                                ticket=headers.get("x-bili-ticket"),
+                                ticket=headers.get("x-bili-ticket", ""),
                                 version=md.version_name,
                                 session_id=md.session_id,
+                                identity=_gaia_identity_of(md),
+                                proxy=_exit_proxy_str(proxy),
                             )
                         )
                         if validate_token:
@@ -1162,12 +1228,33 @@ class BiliGrpc:
                             f"event=grpc_captcha_unavailable {captcha_detail}（已在窗口内聚合）"
                         )
                     if captcha_fail_streak >= captcha_limit:
-                        # 验证码链路连续失败：重建设备 / 换出口都救不回来，
-                        # 直接抛给调用方按失败处理（落失败队列 / 交回队列延迟重入队），
+                        # 验证码链路连续失败：先**换出口**再试（只换出口、不换设备）。
+                        # 为什么换出口有意义：voucher / vtoken 都是按出口 + 设备签发的，
+                        # 当前出口可能已被标记成「不给挑战」，换个出口往往就能拿到 geetest；
+                        # 为什么**不**换设备：-352 的口径是出口风控，一失败就剔除设备会把
+                        # 设备池逐台清空（见 _note_device_prefix_risk）。
+                        if captcha_failovers < captcha_failover_limit:
+                            captcha_failovers += 1
+                            captcha_fail_streak = 0
+                            # 换到另一侧：当前走专线就试代理池，反之亦然
+                            force_exit_next = not proxy_flag
+                            self.grpc_api_any_log.warning(
+                                f"event=grpc_captcha_failover func={func_name or 'grpc'} "
+                                f"url={url} {req_ident} buvid={md.buvid} "
+                                f"from={'池' if proxy_flag else '专线'}"
+                                f"({_proxy_brief(proxy)}) "
+                                f"to={'池' if force_exit_next else '专线'} "
+                                f"failover={captcha_failovers}/{captcha_failover_limit} "
+                                f"attempt={attempt}/{max_attempts}"
+                            )
+                            continue
+                        # 换过出口仍然拿不到 token：判定验证码链路整体不可用，
+                        # 快速失败交回调用方（落失败队列 / 延迟重入队），
                         # 不再在同一个调用栈里无限 while 1。
                         raise CaptchaServiceUnavailableError(
                             f"{func_name} 验证码链路连续 {captcha_fail_streak} 次未取得 token"
-                            f"（code={_352_err.code}，第 {attempt}/{max_attempts} 次尝试），"
+                            f"（已换出口 {captcha_failovers} 次，code={_352_err.code}，"
+                            f"第 {attempt}/{max_attempts} 次尝试），"
                             f"判定验证码服务不可用，快速失败：url={url} {req_ident} "
                             f"buvid={md.buvid} proxy={_proxy_brief(proxy)}",
                             streak=captcha_fail_streak,

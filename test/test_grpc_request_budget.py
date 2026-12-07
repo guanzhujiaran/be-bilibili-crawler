@@ -136,6 +136,9 @@ async def test_captcha_outage_fails_fast(monkeypatch, fast_sleep, local_exit):
     monkeypatch.setattr(CONFIG.grpc_device, "captcha_fail_streak_limit", 2)
     monkeypatch.setattr(CONFIG.grpc_device, "request_max_attempts", 5)
     monkeypatch.setattr(CONFIG.grpc_device, "request_budget_seconds", 120.0)
+    # 本用例只验证「快速失败」这一段：显式关掉「换出口再试」，
+    # 换出口的行为由 test_geetest_register_snapshot.py 单独覆盖。
+    monkeypatch.setattr(CONFIG.grpc_device, "captcha_failover_max_attempts", 0)
 
     calls: list[int] = []
 
@@ -185,6 +188,74 @@ async def test_captcha_outage_fails_fast(monkeypatch, fast_sleep, local_exit):
     assert elapsed < 10  # 有 sleep 桩，真实耗时应该很小
     # 失败态不新增 metadata 配额
     assert grpc.queue_num == 0
+
+
+async def test_captcha_failover_switches_exit_before_failing(
+    monkeypatch, fast_sleep, local_exit
+):
+    """极验连续失败：先**换出口**再试（不换设备），换完仍失败才快速失败。
+
+    2026-12-06 事故里 register 固定 100000，专线出口被标记后原实现在第 2 次就抛错，
+    出口一次都没换过 —— 于是只要专线被标记，GET_DYN 就永久零产出。
+    """
+    grpc = _make_grpc(debug_mode=False)
+    _patch_no_side_effect(monkeypatch, grpc)
+    monkeypatch.setattr(CONFIG.grpc_device, "captcha_fail_streak_limit", 2)
+    monkeypatch.setattr(CONFIG.grpc_device, "request_max_attempts", 5)
+    monkeypatch.setattr(CONFIG.grpc_device, "captcha_failover_max_attempts", 1)
+    monkeypatch.setattr(CONFIG.grpc_device, "prefer_local_352_window_seconds", 0.0)
+
+    calls: list[int] = []
+    seen_force_exit: list[bool | None] = []
+
+    async def _fake_request(**kwargs):
+        calls.append(1)
+        return httpx.Response(
+            status_code=200,
+            headers={
+                "bili-status-code": "-352",
+                "x-bili-gaia-vvoucher": f"vvoucher-{len(calls)}",
+                "Grpc-status": "0",
+            },
+            request=httpx.Request("POST", kwargs.get("url", "https://x")),
+        )
+
+    async def _captcha_unavailable(**kwargs):
+        return ""
+
+    async def _fake_productor(proxy):
+        return _fake_md()
+
+    async def _fake_channel(*args, **kwargs):
+        return grpc._local_exit_proxy_tab(), None
+
+    async def _spy_decide(self, **kwargs):
+        seen_force_exit.append(kwargs.get("force_exit"))
+        if kwargs.get("force_exit") is not None:
+            return kwargs["force_exit"]
+        return True  # 第一侧固定走池，便于观察 failover 是否切到专线
+
+    monkeypatch.setattr(grpc_api.my_async_httpx, "request", _fake_request)
+    monkeypatch.setattr(
+        grpc_api.geetest_v3_breaker, "a_validate_form_voucher_ua", _captcha_unavailable
+    )
+    monkeypatch.setattr(grpc, "metadata_productor", _fake_productor)
+    monkeypatch.setattr(grpc, "_get_random_channel", _fake_channel)
+    monkeypatch.setattr(BiliGrpc, "_decide_use_proxy", _spy_decide)
+
+    with pytest.raises(CaptchaServiceUnavailableError) as exc_info:
+        await grpc.handle_grpc_request(
+            "https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/DynDetail",
+            _FakeMsg(),
+            object(),
+            func_name="DynDetail",
+        )
+
+    # 2 次失败 → 换出口 → 再 2 次失败 → 抛错
+    assert len(calls) == 4
+    # attempt1/2 按规则选出口；attempt3 被显式切到「另一侧」（池 → 专线）；attempt4 回归规则
+    assert seen_force_exit == [None, None, False, None]
+    assert exc_info.value.token_acquired is False
 
 
 async def test_request_budget_limits_attempts(monkeypatch, fast_sleep, local_exit):

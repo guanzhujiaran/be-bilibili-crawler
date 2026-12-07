@@ -55,9 +55,10 @@ from google.protobuf.message import Message  # noqa: E402
 from bilibili.app.archive.middleware.v1.preload_pb2 import PlayerArgs  # noqa: E402
 from bilibili.app.dynamic.v2 import dynamic_pb2, opus_pb2  # noqa: E402
 from Service.GrpcModule.Grpc.Bapi.BapiUtils import appsign, gen_trace_id  # noqa: E402
-from Utils.GrpcUtils.UserAgentParser import UserAgentParser  # noqa: E402
 from Utils.GrpcUtils.metadata.device_env import DIRECT  # noqa: E402
 from Utils.GrpcUtils.metadata.makeMetaData import make_metadata  # noqa: E402
+from Utils.GrpcUtils.极验.极验点击验证码 import geetest_v3_breaker  # noqa: E402
+from Utils.GrpcUtils.极验.models.captcha_models import GaiaRequestIdentity  # noqa: E402
 from Utils.代理.SealedRequests import my_async_httpx  # noqa: E402
 from test.grpc_capture._loader import (  # noqa: E402
     scan_field_mismatches,
@@ -65,8 +66,6 @@ from test.grpc_capture._loader import (  # noqa: E402
 )
 
 BASE = "https://grpc.biliapi.net"
-GAIA_REGISTER = "https://api.bilibili.com/x/gaia-vgate/v1/register"
-GAIA_VALIDATE = "https://api.bilibili.com/x/gaia-vgate/v1/validate"
 CAPTURE_DIR = ROOT / "test" / "grpc_capture" / "captures"
 
 # 探针用的真实业务 id：取自已抓取的 OpusDetail 响应
@@ -93,23 +92,6 @@ def _dyn_space_req() -> Message:
     req = dynamic_pb2.DynSpaceReq(host_uid=UID, history_offset="", page=1, local_time=8)
     setattr(req, "from", "space")  # `from` 是 Python 关键字，只能 setattr
     return req
-
-
-def _gaia_headers(ua: str, buvid: str, ticket: str) -> tuple:
-    return (
-        ("native_api_from", "h5"),
-        ("cookie", f"Buvid={buvid}"),
-        ("buvid", buvid),
-        ("accept", "application/json, text/plain, */*"),
-        ("referer", "https://www.bilibili.com/h5/risk-captcha"),
-        ("env", "prod"),
-        ("app-key", "android"),
-        ("user-agent", ua),
-        ("x-bili-trace-id", gen_trace_id()),
-        ("x-bili-gaia-vtoken", ""),
-        ("x-bili-ticket", ticket),
-        ("content-type", "application/x-www-form-urlencoded; charset=utf-8"),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -218,70 +200,47 @@ class Probe:
         )
 
     async def get_vtoken(self, voucher: str) -> str:
-        """-352 后走极验换 x-bili-gaia-vtoken（与 grpc_api 同款链路）。"""
-        device = self.basic.device
-        h5_ua = UserAgentParser.parse_h5_ua(
-            device.ua_http, device.buvid, session_id=device.session_id
-        )
-        statistics = json.dumps(
-            {"appId": 1, "platform": 3, "version": device.version_name, "abtest": ""},
-            separators=(",", ":"),
-        )
-        headers = _gaia_headers(h5_ua, device.buvid, self.basic.ticket)
-        reg = await my_async_httpx.request(
-            method="POST",
-            url=GAIA_REGISTER,
-            data=appsign(
-                {
-                    "disable_rcmd": 0,
-                    "mobi_app": "android",
-                    "platform": "android",
-                    "statistics": statistics,
-                    "ts": int(time.time()),
-                    "v_voucher": voucher,
-                }
-            ),
-            headers=headers,
-            proxies=self._proxies,
-            verify=False,
-            timeout=15,
-        )
-        data = (reg.json() or {}).get("data") or {}
-        if not data.get("geetest"):
-            print(f"{P}   gaia register 未返回 geetest：{reg.text[:120]}")
-            return ""
-        import bili_ticket_gt_python
+        """-352 后走极验换 x-bili-gaia-vtoken。
 
-        validate = await asyncio.to_thread(
-            bili_ticket_gt_python.ClickPy().simple_match_retry,
-            data["geetest"]["gt"],
-            data["geetest"]["challenge"],
+        直接复用**生产链路**（``GeetestV3Breaker``）：探针的价值就是「用线上的
+        代码路径跑一遍」，自己再实现一份 register 只会让两边参数继续漂移
+        （2026-12-06 事故里探针与生产各写一套，两边一起错）。
+        """
+        device = self.basic.device
+        identity = GaiaRequestIdentity(
+            buvid=device.buvid,
+            fp_local=device.fp_local,
+            fp_remote=device.fp_remote,
+            session_id=device.session_id,
+            guest_id=str(device.guest_id),
+            ticket=self.basic.ticket or "",
+            version=device.version_name,
+            build=str(device.build),
+            channel=device.channel,
+            device_model=device.device_model,
+            osver=device.osver,
         )
-        if not validate:
-            print(f"{P}   极验求解失败")
-            return ""
-        vr = await my_async_httpx.request(
-            method="POST",
-            url=GAIA_VALIDATE,
-            data=appsign(
-                {
-                    "challenge": data["geetest"]["challenge"],
-                    "disable_rcmd": 0,
-                    "mobi_app": "android",
-                    "platform": "android",
-                    "seccode": validate + "|jordan",
-                    "statistics": statistics,
-                    "token": data["token"],
-                    "ts": int(time.time()),
-                    "validate": validate,
-                }
-            ),
-            headers=headers,
-            proxies=self._proxies,
-            verify=False,
-            timeout=15,
+        token = await geetest_v3_breaker.a_validate_form_voucher_ua(
+            v_voucher=voucher,
+            ua=device.ua_http,
+            ck=device.buvid,
+            ticket=self.basic.ticket or "",
+            version=device.version_name,
+            session_id=device.session_id,
+            identity=identity,
+            proxy=self._exit_proxy,
         )
-        return data["token"] if (vr.json() or {}).get("code") == 0 else ""
+        if not token:
+            print(f"{P}   gaia 换 vtoken 失败（详见 Voucher352 / BAPI 日志）")
+        return token
+
+    @property
+    def _exit_proxy(self) -> str | None:
+        """本次探针的出口串（与 gRPC 请求同一个 ``proxies``），供 register 复用。"""
+        proxies = self._proxies
+        if not isinstance(proxies, dict):
+            return None
+        return proxies.get("https") or proxies.get("http")
 
     @property
     def _proxies(self):

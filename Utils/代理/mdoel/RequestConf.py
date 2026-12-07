@@ -97,6 +97,14 @@ class RequestConf(CustomBaseModel):
         "（tier=slow，可用未验证代理），实际取代理档位请用 tier",
     )
     is_use_custom_proxy: bool = Field(False)
+    pinned_proxy: str | None = Field(
+        default=None,
+        description="固定走这条出口（代理串，如 ``http://1.2.3.4:8080``），"
+        "跳过按档位选出口的流程，也不参与池健康 / 前缀冷却记账。"
+        "用于「必须与触发风控的那个请求同出口」的后续请求（如 -352 之后的极验 register）："
+        "换出口等于换了个身份去领挑战，服务端会直接判失败。"
+        "这是「通道选择语义」，与站点 / 业务无关；None = 按档位正常选出口",
+    )
     local_exit_only: bool = Field(
         default=False,
         description="专线独占：本次请求只允许走自建出口（CONFIG.custom_proxy），"

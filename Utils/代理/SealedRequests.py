@@ -324,13 +324,11 @@ class MYASYNCHTTPX:
         :param session_key: 会话键（cookie 的 _uuid / buvid3），决定固定指纹
         :param ephemeral: True = 一次性短连接，不进会话池（local_exit_only 必须为 True）
         """
-        if (
-            "api.bilibili.com/x/gaia-vgate/v1/register" in url
-            or "api.bilibili.com/x/gaia-vgate/v1/validate" in url
-        ):
-            format_proxy_str = None
-        else:
-            format_proxy_str = format_httpx_proxy(proxies)
+        # 不再对 gaia-vgate register / validate 强制直连：v_voucher 是「按出口 + 设备」
+        # 签发的，领挑战的请求必须与触发 -352 的请求同出口、同会话，
+        # 否则服务端直接回 100000 验证码获取失败（2026-12-06 生产事故）。
+        # 出口由调用方通过 proxies / RequestConf.pinned_proxy 决定，这里是纯通道层。
+        format_proxy_str = format_httpx_proxy(proxies)
         if type(headers) is tuple:
             headers = list(headers)
         async with self._lease(

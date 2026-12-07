@@ -953,6 +953,18 @@ class GrpcDeviceConfig(BaseModel):
         description="连续多少次「-352 且极验未取得 token」（验证码服务不可用 / 验证码获取失败）"
         "就判定验证码链路故障并快速失败：这时重建设备没有任何意义，只会把设备池与内存耗空",
     )
+    captcha_failover_max_attempts: int = Field(
+        default=1,
+        description="极验链路连续失败达到 captcha_fail_streak_limit 后，先**换出口**再试几次"
+        "（0 = 直接快速失败）。只换出口、不换设备：-352 是出口风控信号，"
+        "换设备会把设备池逐台清空（见 _note_device_prefix_risk）",
+    )
+    prefer_local_352_window_seconds: float = Field(
+        default=30 * 60.0,
+        description="-352 之后「专线优先」的时间窗（秒，原硬编码 30 分钟）："
+        "窗口内即使抽到代理池也改走专线。0 = 关闭该偏好（出口完全交给闸门 / 风控冷却决定），"
+        "专线出口被 -352 标记时调小它即可避免长时间锁死专线",
+    )
     # ---- metadata 池（配额 / 建链）----
     metadata_wait_timeout_seconds: float = Field(
         default=60.0,
@@ -972,6 +984,50 @@ class GrpcDeviceConfig(BaseModel):
         default=60.0,
         description="同类事件（-352 / 专线降级 / 池无 http 代理 / 极验失败）的日志聚合间隔（秒）："
         "同一原因每个窗口只打 1 条 WARNING，明细降 debug",
+    )
+
+
+class GaiaRegisterConfig(BaseModel):
+    """gaia-vgate register / validate 的请求构造参数（见
+    ``Service/GrpcModule/Grpc/Bapi/GeetestHandler.py``）。
+
+    2026-12-06 生产事故：register 固定返回 ``{"code":100000,"message":"验证码获取失败"}``
+    （单次启动累计 8,184 条），-352 永远换不到 ``x-bili-gaia-vtoken``。排障结论是
+    「请求自证的身份前后不一致 + 出口/会话与触发 -352 的请求漂移」，因此这里把
+    「发哪些身份头」「版本取谁」做成可配项，线上不重启代码即可调整：
+
+    env 覆盖（嵌套双下划线）：
+      ``GAIA_REGISTER__SEND_DEVICE_IDENTITY_HEADERS=false``
+      ``GAIA_REGISTER__REFERER=https://www.bilibili.com/h5/risk-captcha``
+    """
+
+    referer: str = Field(
+        default="https://www.bilibili.com/h5/risk-captcha",
+        description="register / validate 的 referer：留空表示不发该头（纯 App 请求不带 referer）",
+    )
+    send_device_identity_headers: bool = Field(
+        default=True,
+        description="是否携带设备身份头（buvid / fp_local / fp_remote / session_id / guestid / "
+        "x-bili-ticket）：这些头与触发 -352 的 gRPC 请求同源，服务端据此判断「挑战的请求者"
+        "是不是同一台设备」。关掉即退回「只带 buvid + ticket」的老口径（排障对比用）",
+    )
+    align_statistics_with_ua: bool = Field(
+        default=True,
+        description="statistics.version / build 是否以 **UA 里声明的版本**为准："
+        "历史问题是 UA 写着 BiliApp/8130300（=8.13.0）而 statistics.version 传 9.20.0，"
+        "同一请求自证两个版本号，register 直接回 100000",
+    )
+    send_build_param: bool = Field(
+        default=True, description="是否在 register 表单里补 ``build`` / ``channel`` / ``c_locale``"
+    )
+    voucher_single_use: bool = Field(
+        default=True,
+        description="同一 v_voucher 只允许请求一次（官方文档：同一有效 v_voucher 只能请求一次）："
+        "重复发送必然 100000，属于把「验证码获取失败」刷成日志噪音；"
+        "打开后重复的 voucher 直接跳过、不再发请求",
+    )
+    voucher_log_prefix_len: int = Field(
+        default=12, description="日志里 voucher 保留的前缀长度（完整值不落盘）"
     )
 
 
@@ -1348,6 +1404,8 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     space_monitor: BiliSpaceMonitorConfig = BiliSpaceMonitorConfig()
     # ===== gRPC 设备池（-352 按「出口前缀 + 设备」记账）=====
     grpc_device: GrpcDeviceConfig = GrpcDeviceConfig()
+    # ===== gaia-vgate register / validate 请求构造（极验换 vtoken）=====
+    gaia_register: GaiaRegisterConfig = GaiaRegisterConfig()
     # ===== 事件循环卡顿监控 / 取证（阈值 / 采样 / 抓栈节流）=====
     loop_monitor: LoopMonitorConfig = LoopMonitorConfig()
     # ===== 周期内存采样（RSS / cgroup anon / GC 类型增量 / task 数）=====
@@ -1755,6 +1813,8 @@ class _CONFIG:
     crawler_throttle = settings.crawler_throttle
     space_monitor = settings.space_monitor
     grpc_device = settings.grpc_device
+    # gaia register / validate 的请求构造参数（极验换 vtoken 链路）
+    gaia_register = settings.gaia_register
     # 事件循环卡顿监控 / 取证（Utils/FastAPI/loop_monitor.py 读这里）
     loop_monitor = settings.loop_monitor
     # 周期内存采样（Utils/FastAPI/memory_sampler.py 读这里）
