@@ -997,18 +997,43 @@ class SQLHelper(SqlHelperBase):
                 插入 返回{'mode':'insert'}
         """
         lottery_id = lot_data_dict.get("lottery_id")
+        if lottery_id is None:
+            raise ValueError("lot_data_dict 缺少 lottery_id，无法 upsert lotdata")
         async with self.async_session() as session:
             existing_record = await session.execute(
-                select(Lotdata).where(Lotdata.lottery_id == lottery_id)
+                select(Lotdata.lottery_id).where(Lotdata.lottery_id == lottery_id)
             )
             _exists = existing_record.scalars().first() is not None
 
             # 使用 process_resp_data_dict_2_lotdata 过滤掉不属于 Lotdata 的字段（如 is_grand_prize）
             lot_data_obj = self.process_resp_data_dict_2_lotdata(lot_data_dict)
-            await session.merge(lot_data_obj)
 
-            # 判断是插入还是更新
-            mode = "insert" if _exists == 1 else "update"
+            # 并发下 session.merge 的「先 SELECT 再 INSERT」会撞 PRIMARY：
+            # 两个消费者同时判定不存在，后提交者收到 Duplicate entry。
+            # 改用 INSERT ... ON DUPLICATE KEY UPDATE，一条语句原子完成插入 / 更新；
+            # 只取显式赋值的列，created_at / updated_at 仍由数据库默认值维护。
+            values = {
+                column.name: lot_data_obj.__dict__[column.name]
+                for column in Lotdata.__table__.columns
+                if column.name in lot_data_obj.__dict__
+            }
+            stmt = insert(Lotdata).values(**values)
+            update_values = {
+                name: stmt.inserted[name]
+                for name in values
+                if name != "lottery_id"
+            }
+            if update_values:
+                stmt = stmt.on_duplicate_key_update(**update_values)
+            else:
+                # 极端情况下只有主键：把主键更新为自身，保证语句幂等而不是抛重复键
+                stmt = stmt.on_duplicate_key_update(
+                    lottery_id=stmt.inserted.lottery_id
+                )
+            await session.execute(stmt)
+
+            # 判断是插入还是更新（原判断写反了：存在时应为 update）
+            mode = "update" if _exists else "insert"
             await session.commit()
 
         return {"mode": mode}
@@ -1330,12 +1355,21 @@ class SQLHelper(SqlHelperBase):
         day_expr = func.date_format(Lotdata.created_at, "%Y-%m-%d")
         stmt = (
             select(day_expr.label("d"), Lotdata.business_type, func.count())
-            .where(Lotdata.created_at >= start_dt)
+            # business_type 允许为 NULL（历史数据 / 未归类数据）；这里跳过，
+            # 否则 int(None) 会让整条趋势查询失败（上层只能整段降级为 0）。
+            .where(
+                Lotdata.created_at >= start_dt,
+                Lotdata.business_type.is_not(None),
+            )
             .group_by(day_expr, Lotdata.business_type)
         )
         async with self.async_session() as session:
             res = await session.execute(stmt)
-            return [(str(row[0]), int(row[1]), int(row[2])) for row in res.all()]
+            return [
+                (str(row[0]), int(row[1]), int(row[2]))
+                for row in res.all()
+                if row[1] is not None
+            ]
 
     @log_sql_retry_wrapper()
     async def get_lottery_daily_draw_trend(
