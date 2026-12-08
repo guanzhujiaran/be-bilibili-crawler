@@ -74,12 +74,19 @@ def app():
     所有路由均正常注册，外部服务依赖由具体测试 mock。
     """
     from fastapi import FastAPI
+    from fastapi_cache import FastAPICache
+    from fastapi_cache.backends.inmemory import InMemoryBackend
 
     app = FastAPI(title="Test App")
     app.debug = True
 
+    # 查询路由带 @cache 装饰器（fastapi-cache）：未 init 时调用会直接
+    # AssertionError("You must call init first!")，与 main.py / query_main.py 对齐
+    FastAPICache.init(InMemoryBackend(), prefix="fastapi-cache-test")
+
     # 注册所有路由（跳过需要 broker 连接的 faststream MQ 路由）
     from controller.v1.lotttery_database.bili import LotteryData
+    from controller.v1.lotttery_database.bili import ScrapyStatus
     from controller.v1.lotttery_database.bili.lottery_statistic import LotteryStatistic
     from controller.v1.ip_info import get_ip_info as ip_info_module
     from controller.v1.background_service import BackgroundServiceController
@@ -90,6 +97,11 @@ def app():
     from controller.v1.lotttery_database.bili.zhuanlan import zhuanlanController
 
     app.include_router(LotteryData.router)
+    # 只读查询路由（GetReserveLottery / GetAllLottery / 趋势汇总等）单独挂在
+    # query_router：爬虫角色 main.py 与查询角色 query_main.py 都会挂载，
+    # 测试 app 必须同样挂载，否则这些用例全部 404。
+    app.include_router(LotteryData.query_router)
+    app.include_router(ScrapyStatus.router)
     app.include_router(LotteryStatistic.router)
     app.include_router(ip_info_module.router)
     app.include_router(BackgroundServiceController.router)

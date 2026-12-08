@@ -34,12 +34,12 @@ def _base_body(**kwargs):
 
 
 # ============================================================================
-# POST /GetReserveLottery
+# GET /GetReserveLottery
 # ============================================================================
 
 
 class TestGetReserveLottery:
-    """POST /GetReserveLottery"""
+    """GET /GetReserveLottery（参数走 query string）"""
 
     @pytest.mark.asyncio
     async def test_basic(self, client):
@@ -49,8 +49,8 @@ class TestGetReserveLottery:
             new_callable=mock.AsyncMock,
             return_value=([], 0),
         ):
-            response = await client.post(
-                f"{PREFIX}/GetReserveLottery", json=_base_body()
+            response = await client.get(
+                f"{PREFIX}/GetReserveLottery", params=_base_body()
             )
         assert response.status_code == 200
         assert response.json()["code"] == 0
@@ -63,23 +63,23 @@ class TestGetReserveLottery:
             new_callable=mock.AsyncMock,
             return_value=([], 0),
         ):
-            response = await client.post(
+            response = await client.get(
                 f"{PREFIX}/GetReserveLottery",
-                json=_base_body(status="unfinished"),
+                params=_base_body(status="unfinished"),
             )
         assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_invalid_page(self, client):
         """页码小于最小值应返回 422"""
-        response = await client.post(
-            f"{PREFIX}/GetReserveLottery", json={"page_num": 0, "page_size": 10}
+        response = await client.get(
+            f"{PREFIX}/GetReserveLottery", params={"page_num": 0, "page_size": 10}
         )
         assert response.status_code == 422
 
 
 # ============================================================================
-# POST /GetOfficialLottery
+# GET /GetOfficialLottery
 # ============================================================================
 
 
@@ -91,14 +91,14 @@ class TestGetOfficialLottery:
             new_callable=mock.AsyncMock,
             return_value=([], 0),
         ):
-            response = await client.post(
-                f"{PREFIX}/GetOfficialLottery", json=_base_body()
+            response = await client.get(
+                f"{PREFIX}/GetOfficialLottery", params=_base_body()
             )
         assert response.status_code == 200
 
 
 # ============================================================================
-# POST /GetChargeLottery
+# GET /GetChargeLottery
 # ============================================================================
 
 
@@ -110,14 +110,14 @@ class TestGetChargeLottery:
             new_callable=mock.AsyncMock,
             return_value=([], 0),
         ):
-            response = await client.post(
-                f"{PREFIX}/GetChargeLottery", json=_base_body()
+            response = await client.get(
+                f"{PREFIX}/GetChargeLottery", params=_base_body()
             )
         assert response.status_code == 200
 
 
 # ============================================================================
-# POST /GetLiveLottery
+# GET /GetLiveLottery
 # ============================================================================
 
 
@@ -129,12 +129,14 @@ class TestGetLiveLottery:
             new_callable=mock.AsyncMock,
             return_value=([], 0),
         ):
-            response = await client.post(f"{PREFIX}/GetLiveLottery", json=_base_body())
+            response = await client.get(
+                f"{PREFIX}/GetLiveLottery", params=_base_body()
+            )
         assert response.status_code == 200
 
 
 # ============================================================================
-# POST /GetTopicLottery
+# GET /GetTopicLottery
 # ============================================================================
 
 
@@ -146,7 +148,9 @@ class TestGetTopicLottery:
             new_callable=mock.AsyncMock,
             return_value=([], 0),
         ):
-            response = await client.post(f"{PREFIX}/GetTopicLottery", json=_base_body())
+            response = await client.get(
+                f"{PREFIX}/GetTopicLottery", params=_base_body()
+            )
         assert response.status_code == 200
 
 
@@ -170,14 +174,16 @@ class TestGetAllLottery:
             new_callable=mock.AsyncMock,
             return_value=empty,
         ):
-            # GetAllLottery 是 POST 端点
-            response = await client.post(f"{PREFIX}/GetAllLottery")
+            # GetAllLottery 是 GET 端点，参数走 query string
+            response = await client.get(f"{PREFIX}/GetAllLottery")
         assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_invalid_page_size(self, client):
         """page_size 超出最大值"""
-        response = await client.post(f"{PREFIX}/GetAllLottery?page_size=2000")
+        response = await client.get(
+            f"{PREFIX}/GetAllLottery", params={"page_size": 2000}
+        )
         assert response.status_code == 422
 
 
@@ -347,23 +353,18 @@ class TestGetAllLotScrapyStatus:
 
 
 # ============================================================================
-# POST /GetOthersLotDynList — 需登录
+# GET /GetOthersLotDynList — 需登录
 # ============================================================================
 
 
 class TestGetOthersLotDynList:
     @pytest.mark.asyncio
     async def test_unauthorized(self, client):
-        with mock.patch(
-            "controller.v1.lotttery_database.bili.LotteryData.require_gateway_login",
-        ) as mock_auth:
-            from fastapi import HTTPException
-
-            mock_auth.side_effect = HTTPException(status_code=401, detail="未登录")
-            response = await client.post(
-                f"{PREFIX}/GetOthersLotDynList", json=_base_body()
-            )
-            assert response.status_code == 401
+        # 不带网关注入的 x-bili-* 头 → require_gateway_login 在进入 handler 前抛 401
+        response = await client.get(
+            f"{PREFIX}/GetOthersLotDynList", params=_base_body()
+        )
+        assert response.status_code == 401
 
 
 # ============================================================================
