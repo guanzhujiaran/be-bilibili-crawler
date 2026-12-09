@@ -1,9 +1,13 @@
 import asyncio
 import os
 from functools import cached_property
+from typing import Awaitable, Callable
 
 import bili_ticket_gt_python
 from log.base_log import Voucher352_logger
+from Service.GrpcModule.Models.CustomRequestErrorModel import (
+    CaptchaUnresolvableError,
+)
 from Utils.GrpcUtils.UserAgentParser import UserAgentParser
 from Utils.GrpcUtils.极验.models.captcha_models import (
     GaiaRequestIdentity,
@@ -72,6 +76,8 @@ class GeetestV3Breaker:
         use_bili_ticket_gt=True,
         identity: GaiaRequestIdentity | None = None,
         proxy: str | None = None,
+        on_exit_unavailable: Callable[[str], Awaitable[None]] | None = None,
+        raise_unresolvable: bool = False,
     ) -> str:
         """极验点击验证码：register 取挑战 → 本地识别 → validate 换 vtoken。
 
@@ -86,6 +92,11 @@ class GeetestV3Breaker:
         :param identity: 设备身份（buvid / 指纹 / 会话 / 版本），必须与 -352 请求同源
         :param proxy: 触发 -352 的那个出口（如 ``http://1.2.3.4:8080``）；
             None = 按专线取（历史行为）
+        :param on_exit_unavailable: register 明确不下发挑战（``code=0`` 且无 geetest）
+            时的回调，参数是出口串；调用方据此对该出口做阶梯冷却
+        :param raise_unresolvable: ``True`` 时把硬拒绝以
+            :class:`CaptchaUnresolvableError` 抛给调用方（gRPC 链路用它立即快速失败）；
+            默认 ``False`` 与历史行为一致（返回空串），供 MQ / 探针等无 grpc 上下文调用
         """
         h5_ua = UserAgentParser.parse_h5_ua(ua, ck, session_id=session_id)
         request_conf = self._request_conf(session_id, proxy)
@@ -103,6 +114,7 @@ class GeetestV3Breaker:
                 version=version,
                 request_conf=request_conf,
                 identity=identity,
+                on_exit_unavailable=on_exit_unavailable,
             )
             if geetest_reg_info is False:
                 return ""
@@ -137,6 +149,16 @@ class GeetestV3Breaker:
             if validate_result:
                 self.succ_stats.succ_time += 1
             return validate_result
+        except CaptchaUnresolvableError:
+            # 硬拒绝（code=0 但无 geetest）：不做任何重试，按调用方要求抛出或吞掉。
+            # 出口冷却 / 设备多前缀记账已由 GeetestHandler 的 hook 与上层完成。
+            if raise_unresolvable:
+                raise
+            self.log.warning(
+                f"event=gaia_captcha_unresolvable_drop voucher={v_voucher[:12]} "
+                f"proxy={proxy or '-'}（调用方未要求抛出，返回空串）"
+            )
+            return ""
         except Exception as e:
             self.log.warning(f"极验验证失败！{type(e).__name__}: {e}")
             self.succ_stats.total_time -= 1

@@ -21,6 +21,7 @@ from CONFIG import CONFIG, settings
 from log.base_log import sql_log
 from Utils.通用.Common import asyncio_gather
 from Utils.代理.SealedRequests import my_async_httpx as _sealed_httpx
+from Utils.代理.network_loop import bridge_async_iterable
 from Utils.代理.数据库操作.SqlAlcheyObj.ProxyModel import ProxyTab
 from Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver import (
     ProxyKeyLookup,
@@ -233,6 +234,28 @@ class MirrorAwareHttpx:
         timeout: float = _SOURCE_TASK_TIMEOUT,
     ) -> AsyncGenerator[str, None]:
         """按行流式读取文本源：拿到一行就交出去，不在内存里攒完整文件。
+
+        实际读取跑在网络 I/O 循环里（见 ``Utils.代理.network_loop``），这里只消费
+        桥接后的行：代理源动辄 1MB+ / 50 万行，这种量级的 curl socket 回调留在
+        主事件循环上会直接造成 ``event_loop_stall``。桥接按批交接 + 有界队列背压，
+        内存峰值仍然只有一批，与源文件大小无关。
+        """
+        source = bridge_async_iterable(
+            lambda: self._iter_lines_on_network(
+                url, headers=headers, proxies=proxies, timeout=timeout
+            )
+        )
+        async for line in source:
+            yield line
+
+    async def _iter_lines_on_network(
+        self,
+        url: str,
+        headers: dict | None = None,
+        proxies: dict | None = None,
+        timeout: float = _SOURCE_TASK_TIMEOUT,
+    ) -> AsyncGenerator[str, None]:
+        """``iter_lines`` 的实际读取体（运行在网络 I/O 循环里）。
 
         与 ``get()`` 共用镜像候选与超时策略；某个候选读失败就换下一个候选，
         已经 yield 出去的行无法撤回，由调用方的跨源去重兜底。

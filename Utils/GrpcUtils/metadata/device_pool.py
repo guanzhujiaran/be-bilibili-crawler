@@ -111,8 +111,16 @@ class DevicePool(RedisManagerBase):
 
     # 风控记账（按「出口前缀 + 设备」）---------------------------------
     @staticmethod
-    def _risk_key(buvid: str) -> str:
-        return f"{DEVICE_RISK_PREFIX_KEY}{buvid}"
+    def _risk_key(buvid: str, kind: str = "352") -> str:
+        """设备风险前缀集合的 key。
+
+        ``kind`` 用来隔离不同信号（-352 / captcha 硬拒绝 no_geetest）：
+        两者的阈值和处置不同，混在一个集合里会让「1 个 -352 前缀 + 1 个 no_geetest
+        前缀」被误判成设备已咬死。``kind="352"`` 保持旧 key，兼容线上已有记录。
+        """
+        if kind == "352":
+            return f"{DEVICE_RISK_PREFIX_KEY}{buvid}"
+        return f"{DEVICE_RISK_PREFIX_KEY}{kind}:{buvid}"
 
     async def note_prefix_risk(
         self,
@@ -121,20 +129,26 @@ class DevicePool(RedisManagerBase):
         *,
         max_prefixes: int = 3,
         ttl: int = 6 * 3600,
+        kind: str = "352",
     ) -> bool:
-        """记录一次「该设备从这个出口前缀收到 -352」，返回是否把设备整台剔除。
+        """记录一次「该设备从这个出口前缀收到 -352 / captcha 硬拒绝」，返回是否剔除设备。
 
         - 同一前缀重复命中**只算一次**（坏的是前缀，不是设备；前缀冷却由
           ``ProxyHealth`` 负责，这里再按次数剔除设备等于重复惩罚）；
         - 不同前缀累计达到 ``max_prefixes`` 才认为设备本身不可用 → 从池里删掉；
+        - ``kind`` 区分信号：``352``（历史口径，阈值默认 3）与
+          ``captcha_unresolvable``（阈值默认 2，见 CONFIG.grpc_device）；
         - 返回 ``True`` 表示已剔除，``False`` 表示只是记录（设备继续留在池里）。
         """
         buvid = device.buvid if isinstance(device, DeviceEnv) else device
         if not buvid:
             return False
-        key = self._risk_key(buvid)
+        key = self._risk_key(buvid, kind)
         if not prefix:
-            # 拿不到前缀（无代理直连）时退回旧行为：设备维度直接剔除
+            # 拿不到前缀（无代理直连）：-352 沿用旧行为直接剔除；
+            # captcha 硬拒绝必须按「多出口前缀」判定，单次无前缀不足以定性，不剔除。
+            if kind != "352":
+                return False
             await self.drop(buvid)
             return True
         try:
@@ -144,18 +158,18 @@ class DevicePool(RedisManagerBase):
                 hit_prefixes = int(await r.scard(key) or 0)
         except Exception as e:  # noqa: BLE001 —— 记账失败不影响主流程
             BiliGrpcApi_logger.warning(
-                f"记录设备 {buvid} 的 -352 前缀失败：{type(e).__name__} {e}"
+                f"记录设备 {buvid} 的 {kind} 前缀失败：{type(e).__name__} {e}"
             )
             return False
         if hit_prefixes < max(1, max_prefixes):
             BiliGrpcApi_logger.debug(
-                f"设备 {buvid} 在出口前缀 {prefix} 触发-352（累计不同前缀 "
+                f"设备 {buvid} 在出口前缀 {prefix} 触发 {kind}（累计不同前缀 "
                 f"{hit_prefixes}/{max_prefixes}），仅冷却该前缀，设备保留"
             )
             return False
         await self.drop(buvid)
         BiliGrpcApi_logger.warning(
-            f"设备 {buvid} 已在 {hit_prefixes} 个不同出口前缀触发-352，"
+            f"设备 {buvid} 已在 {hit_prefixes} 个不同出口前缀触发 {kind}，"
             f"判定设备本身不可用，已从设备池剔除"
         )
         return True

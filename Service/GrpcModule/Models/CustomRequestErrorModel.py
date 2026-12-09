@@ -58,6 +58,35 @@ class CaptchaServiceUnavailableError(Request352Error):
         self.limit = limit
 
 
+class CaptchaUnresolvableError(Request352Error):
+    """captcha **硬拒绝**：``code=0`` 但服务端不下发 ``data.geetest``。
+
+    与 ``CaptchaServiceUnavailableError``（验证码服务抖动 / 获取失败）严格分开：
+
+    - 这是服务端对该（出口 + 设备 + 请求指纹）的明确判定，
+      **不可通过 captcha 解除**；继续换 voucher / 反复 register 没有意义，
+      还会增加「恶意重试」特征；
+    - 处置是「立即快速失败 + 冷却出口前缀（按命中次数阶梯）+ 多前缀命中才动设备」，
+      不做 captcha failover、不重试同一 voucher；
+    - 仍继承 ``Request352Error``：上层现有「风控类失败」分类可以接住它，
+      需要区分硬拒绝的调用方按本类型判断。
+    """
+
+    def __init__(
+        self,
+        message="",
+        code=-352,
+        *,
+        exit_key: str = "",
+        buvid: str = "",
+    ):
+        super().__init__(message, code, token_acquired=False)
+        self.exit_key = exit_key
+        self.buvid = buvid
+        #: 明确标记「不可重试」：request_wrapper / 调用方不得再循环 register
+        self.unresolvable = True
+
+
 class GrpcRequestBudgetExhausted(RequestKnownError):
     """单次 gRPC 请求的尝试次数 / 总时长预算耗尽（快速失败）。
 

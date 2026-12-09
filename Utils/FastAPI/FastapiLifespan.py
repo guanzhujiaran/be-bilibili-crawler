@@ -183,6 +183,30 @@ async def life_span(app: FastAPI):
             "周期内存采样已关闭（MEMORY_SAMPLER__ENABLED=false）"
         )
         stage.mark("memory_sampler_disabled")
+    # curl_cffi 请求执行是否已隔离到独立事件循环线程（见 Utils/代理/network_loop.py）：
+    # 开 = 主循环只等 future，multi socket 回调全部在网络线程里执行。
+    if CONFIG.web_session.network_loop_enabled:
+        from Utils.代理.network_loop import network_loop
+
+        # 启动期就把网络线程拉起来：避免第一个业务请求承担建线程 / 建循环的延迟，
+        # 也让「线程起不来」在这里暴露，而不是等第一批抓取任务失败才发现。
+        try:
+            network_loop.start()
+            stage.mark("network_loop_started")
+        except Exception as e:  # noqa: BLE001 起不来不阻断启动，请求时会再次尝试并报错
+            myfastapi_logger.warning(
+                f"网络 I/O 事件循环启动失败（将在首个请求重试）：{type(e).__name__}: {e}"
+            )
+        myfastapi_logger.warning(
+            "curl_cffi 请求执行已隔离到独立事件循环线程（curl-network-loop），"
+            "主事件循环不再承担 multi socket 回调"
+        )
+    else:
+        myfastapi_logger.warning(
+            "curl_cffi 线程隔离已关闭（WEB_SESSION__NETWORK_LOOP_ENABLED=false）："
+            "请求仍在 uvicorn 事件循环里执行，仅用于紧急回滚"
+        )
+        stage.mark("network_loop_isolation_disabled")
     if settings.IS_DEV:
         myfastapi_logger.info("开发环境不启动定时任务喵~")
         stage.mark("dev_skip_scheduler")
@@ -222,9 +246,14 @@ async def life_span(app: FastAPI):
     # 关闭 Web 会话池：AsyncSession 的 curl 句柄必须在事件循环结束前显式释放，
     # 否则进程退出时连接会以「半开」状态留在系统里（容器重启后上游侧仍见到旧连接）。
     from Utils.代理.SessionPool import web_session_pool
+    from Utils.代理.network_loop import network_loop
 
+    # 顺序不能反：会话（含 AsyncCurl 的 reader / timer）绑定在网络 I/O 循环上，
+    # 必须先在该循环里关掉会话，最后才能停掉这条循环。
     await web_session_pool.aclose()
     stage.mark("web_session_pool_closed")
+    await network_loop.shutdown()
+    stage.mark("network_loop_stopped")
     myfastapi_logger.info("其他服务已取消")
 
 

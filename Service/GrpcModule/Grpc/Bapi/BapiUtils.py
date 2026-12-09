@@ -8,6 +8,7 @@ from CONFIG import CONFIG
 from log.base_log import bapi_log
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     CaptchaServiceUnavailableError,
+    CaptchaUnresolvableError,
     ProxyRetryBudgetExhausted,
     Request352Error,
     Request412Error,
@@ -150,6 +151,10 @@ def request_wrapper(
                             f"（tier={effective_tier.value}，累计等待 {waited_seconds:.1f}s）"
                         )
                     return resp_dict
+                except CaptchaUnresolvableError:
+                    # captcha 硬拒绝（code=0 但不下发 geetest）：重试同一 voucher /
+                    # 同一出口没有任何意义，只会增加「恶意重试」特征，直接交回调用方。
+                    raise
                 except CaptchaServiceUnavailableError:
                     # 验证码服务不可用（挑战根本做不完）：在本 wrapper 里重试没有意义，
                     # 直接抛给调用方按失败处理（落失败队列 / 交回队列延迟重入队），

@@ -253,11 +253,18 @@ class ProxyHealthCounts(CustomBaseModel):
 class ProxyPrefixRecord(ProxyHealthRecord):
     """前缀级健康明细（IPv6 /64、IPv4 /24 归并后的一条记录）。
 
-    字段复用地址级（state / cf / ewma / cd / 计数），只多一个 ``risk_level``：
-    风控冷却阶梯档位（0 = 还没被风控命中过），每进入一轮新冷却升一级、成功后回落一级。
+    字段复用地址级（state / cf / ewma / cd / 计数），只多出两个专属字段：
+
+    - ``risk_level``：412/352 风控冷却阶梯（0 = 还没被风控命中过），
+      每进入一轮新冷却升一级、成功后回落一级；
+    - ``unresolvable_hits``：captcha 硬拒绝（no_geetest）累计命中次数，
+      用来决定出口隔离的阶梯时长（30→60→120 分钟），成功后同样回落。
     """
 
     risk_level: int = Field(default=0, description="风控冷却阶梯档位（0 起）")
+    unresolvable_hits: int = Field(
+        default=0, description="captcha 硬拒绝（no_geetest）累计命中次数"
+    )
 
 
 class ProxyPrefixMap(CustomBaseModel):
@@ -342,6 +349,16 @@ class PrefixFailurePlan(CustomBaseModel):
     claim_episode: bool = Field(default=False, description="是否需要抢占本轮冷却的互斥标记")
     next_risk_level: int = Field(default=0, description="抢占成功后写入的阶梯档位")
     risk_control: bool = Field(default=False, description="是否为 412/352 类风控信号")
+
+
+class CaptchaUnresolvableIsolation(CustomBaseModel):
+    """一次 captcha 硬拒绝（no_geetest）施加到出口前缀上的隔离结果。"""
+
+    prefix: str = Field(description="出口前缀（IPv4 /24、IPv6 /64 …）")
+    scope: str = Field(description="生效的风控域（归一化后的 scope 桶）")
+    hits: int = Field(description="该前缀累计命中次数（决定阶梯档位）")
+    cooldown: int = Field(description="本次施加的冷却秒数")
+    until: int = Field(description="冷却到期时间（unix 秒）")
 
 
 def seed_health_record(
@@ -597,6 +614,7 @@ class ProxyHealthStore:
             return ProxyPrefixRecord(
                 **base.model_dump(),
                 risk_level=int(raw.get("rl") or 0),
+                unresolvable_hits=int(raw.get("uc") or 0),
             )
         except Exception:  # noqa: BLE001 脏数据按 cold 处理
             return ProxyPrefixRecord()
@@ -997,6 +1015,74 @@ class ProxyHealthStore:
     ) -> bool:
         """该前缀在指定风控域是否处于冷却（专线闸门用，一次 HGET）。"""
         return await self.prefix_cooldown_until(prefix, scope) > 0
+
+    async def cool_prefix_for_captcha(
+        self,
+        proxy_key: str,
+        *,
+        scope: str | None = None,
+        cooldown_ladder: Sequence[int],
+    ) -> CaptchaUnresolvableIsolation:
+        """captcha 硬拒绝（``code=0`` 但不下发 geetest）：对出口前缀做**阶梯**隔离。
+
+        与 ``record_failure(RISK_CONTROL)`` 的区别（这是 no_geetest 专用语义）：
+
+        - 不推进 412/352 的风控阶梯（2h → 6h → 24h），按 ``unresolvable_hits``
+          走自己的冷却阶梯（默认 30 → 60 → 120 分钟，末级封顶）；
+        - 不写地址级状态（不改分档集合 / 不剔除代理行），只写 ``(scope, 前缀)``；
+        - 网络超时 / 抖动不走这里 —— 只有「服务端明确回了 code=0 但没有 geetest」
+          才代表这个出口无法通过 captcha 解除风控；重复命中同一前缀会升级阶梯。
+
+        Redis 不可用时退化为「不冷却」（返回 0 命中的空结果），不能把异常抛进请求路径。
+        """
+        prefix = proxy_prefix_of(proxy_key)
+        ladder = [int(step) for step in cooldown_ladder if int(step) > 0]
+        empty = CaptchaUnresolvableIsolation(
+            prefix=prefix, scope=str(scope or "*"), hits=0, cooldown=0, until=0
+        )
+        if not prefix or not ladder:
+            return empty
+        effective = self._effective_scope(scope)
+        now = int(time.time())
+        try:
+            _, prefix_records = await self._read_state(
+                proxy_key, prefix, [effective], None, want_address=False
+            )
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"读取 captcha 出口隔离状态失败：{type(e).__name__} {e}")
+            return empty
+        record = prefix_records.get(effective) or ProxyPrefixRecord()
+        previous_state = record.state
+        record.unresolvable_hits = max(0, record.unresolvable_hits) + 1
+        hits = record.unresolvable_hits
+        seconds = ladder[min(hits - 1, len(ladder) - 1)]
+        # 用 RISK_CONTROL 作为 last_kind：冷却期内的「成功」不解冻这轮隔离
+        # （与 _prefix_success_transition 的口径一致），但仍不动 risk_level 阶梯。
+        record.state = ProxyHealthState.QUARANTINE
+        record.cooldown_until = max(record.cooldown_until, now + seconds)
+        record.last_kind = ProxyFailureKind.RISK_CONTROL
+        record.update_ts = now
+        await self._save_state(
+            proxy_key=proxy_key,
+            record=ProxyHealthRecord(),
+            previous_state=None,
+            prefix=prefix,
+            prefix_records={effective: record},
+            prefix_previous_states={effective: previous_state},
+            # 只写前缀级：no_geetest 不是设备 / 地址级失败
+            write_address=False,
+            register_member=False,
+        )
+        self._note_prefix_cooldown(
+            prefix, True, record.cooldown_until, now, effective
+        )
+        return CaptchaUnresolvableIsolation(
+            prefix=prefix,
+            scope=effective,
+            hits=hits,
+            cooldown=seconds,
+            until=record.cooldown_until,
+        )
 
     async def list_prefix_cooling(
         self, limit: int = 1000, scope: str | None = None
@@ -1439,6 +1525,8 @@ class ProxyHealthStore:
         record.cooldown_until = 0
         record.last_kind = None
         record.risk_level = max(0, record.risk_level - 1)
+        # 硬拒绝阶梯同样回落：隔离到期后能正常跑通的出口，不该永久背着 120 分钟
+        record.unresolvable_hits = max(0, record.unresolvable_hits - 1)
 
     def _failure_transition(
         self,
@@ -1854,6 +1942,7 @@ class ProxyHealthStore:
             mapping["state"] = record.state.value
             mapping["cd"] = record.cooldown_until
             mapping["rl"] = record.risk_level
+            mapping["uc"] = record.unresolvable_hits
         return mapping
 
     async def bulk_seed(self, items: Iterable[tuple[str, ProxyHealthRecord]]) -> int:

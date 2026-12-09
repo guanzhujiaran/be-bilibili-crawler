@@ -19,7 +19,11 @@ from Service.GrpcModule.Grpc.grpc_api import BiliGrpc
 from Service.GrpcModule.Models.CustomRequestErrorModel import Request352Error
 from Service.GrpcModule.Models.GrpcApiBaseModel import MetaDataWrapper
 from Utils.代理.数据库操作 import ProxyEvent
-from Utils.代理.数据库操作.ProxyHealth import ProxyFailureKind
+from Utils.代理.数据库操作.ProxyHealth import (
+    CaptchaUnresolvableIsolation,
+    ProxyFailureKind,
+    proxy_prefix_of,
+)
 from Utils.代理.数据库操作.SqlAlcheyObj.ProxyModel import ProxyTab
 from Utils.代理.mdoel.request_context import (
     ProxyAttemptState,
@@ -63,12 +67,13 @@ def _pool_proxy(proxy: dict, proxy_id: int = 2) -> ProxyTab:
 
 
 class _FakeHealthStore:
-    """只实现本次改动用到的两个方法。"""
+    """只实现本次改动用到的几个方法。"""
 
     def __init__(self, *, cooling: bool = False) -> None:
         self.cooling = cooling
         self.failures: list[tuple[str, object]] = []
         self.prefix_only_flags: list[bool] = []
+        self.captcha_cools: list[tuple[str, str | None, list[int]]] = []
 
     async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
         return self.cooling
@@ -77,6 +82,23 @@ class _FakeHealthStore:
         self, prefix: str, scope: str | None = None
     ) -> int:
         return int(time.time()) + 3600 if self.cooling else 0
+
+    async def cool_prefix_for_captcha(
+        self,
+        proxy_key: str,
+        *,
+        scope: str | None = None,
+        cooldown_ladder: list[int],
+    ) -> CaptchaUnresolvableIsolation:
+        self.captcha_cools.append((proxy_key, scope, list(cooldown_ladder)))
+        seconds = cooldown_ladder[0]
+        return CaptchaUnresolvableIsolation(
+            prefix=proxy_prefix_of(proxy_key),
+            scope=str(scope or "*"),
+            hits=1,
+            cooldown=seconds,
+            until=int(time.time()) + seconds,
+        )
 
     async def record_failure(
         self,
@@ -254,6 +276,89 @@ async def test_get_random_channel_falls_back_to_local_exit(monkeypatch, local_ex
     proxy_tab, _ = await _make_grpc()._get_random_channel()
     assert proxy_tab.proxy == CONFIG.custom_proxy
     assert proxy_tab.computed_proxy_str == _LOCAL_EXIT
+
+
+# ---------------------------------------------------------------------------
+# 2b. captcha 换出口：池代理要跳过「刚失败 / 前缀被隔离」的出口
+# ---------------------------------------------------------------------------
+
+
+async def test_pick_pool_proxy_skips_failed_key_and_cooling_prefix(
+    monkeypatch, local_exit
+):
+    """取池代理必须真的换：本任务失败 key 与隔离前缀都要跳过。"""
+    failed = _pool_proxy(
+        {"http": "http://61.52.131.172:8443", "https": "http://61.52.131.172:8443"},
+        proxy_id=3,
+    )
+    cooling_same_prefix = _pool_proxy(
+        {"http": "http://61.52.131.200:8443", "https": "http://61.52.131.200:8443"},
+        proxy_id=4,
+    )
+    healthy = _pool_proxy(
+        {"http": "http://8.8.4.4:8080", "https": "http://8.8.4.4:8080"}, proxy_id=5
+    )
+    rows = [failed, cooling_same_prefix, healthy]
+
+    async def _fake_get_available_proxy(*args, **kwargs):
+        return (rows.pop(0) if rows else None), False
+
+    cooling_prefix = proxy_prefix_of("http://61.52.131.200:8443")
+
+    class _Store:
+        async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
+            return prefix == cooling_prefix
+
+    monkeypatch.setattr(grpc_api, "get_available_proxy", _fake_get_available_proxy)
+    monkeypatch.setattr(grpc_api, "proxy_health_store", _Store())
+
+    token = bind_attempt_state(ProxyAttemptState())
+    try:
+        note_failed_proxy("http://61.52.131.172:8443")
+        picked = await _make_grpc()._pick_pool_proxy_for_grpc("grpc.DynDetail")
+    finally:
+        reset_attempt_state(token)
+
+    assert picked is healthy
+
+
+async def test_get_random_channel_refuses_excluded_local_exit(monkeypatch, local_exit):
+    """池空 + 专线本任务已失败：不能回退同一个坏出口（返回 None 由调用方快速失败）。"""
+
+    async def _no_pool(*args, **kwargs):
+        return None, False
+
+    monkeypatch.setattr(grpc_api, "get_available_proxy", _no_pool)
+    grpc = _make_grpc()
+
+    token = bind_attempt_state(ProxyAttemptState())
+    try:
+        note_failed_proxy(grpc._local_exit_proxy_key())
+        proxy_tab, channel = await grpc._get_random_channel()
+    finally:
+        reset_attempt_state(token)
+
+    assert proxy_tab is None
+    assert channel is None
+
+
+async def test_note_captcha_no_geetest_cools_prefix_in_scope(monkeypatch, local_exit):
+    """no_geetest 只隔离出口前缀（阶梯冷却 + 指定 grpc 风控域），不碰设备 / 地址级。"""
+    store = _FakeHealthStore()
+    monkeypatch.setattr(grpc_api, "proxy_health_store", store)
+    grpc = _make_grpc()
+    exit_key = "http://61.52.131.172:8443"
+
+    until = await grpc._note_captcha_no_geetest(exit_key, "grpc.DynDetail")
+
+    assert until > int(time.time())
+    assert store.captcha_cools == [
+        (
+            exit_key,
+            "grpc.DynDetail",
+            list(CONFIG.grpc_device.captcha_unresolvable_cooldown_ladder),
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------

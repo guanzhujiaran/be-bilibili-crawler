@@ -3,7 +3,8 @@
 
 覆盖：
 1. ``Settings.web_session_pool_max_clients`` 随 ``CONCURRENCY__LOTTERY_API`` 变化，
-   且始终落在 [32, 256]；显式 ``WEB_SESSION__POOL_MAX_CLIENTS`` 优先；
+   且始终落在 [8, 32]（上限 32 = 单会话 curl 句柄并发，抑制 multi 回调风暴）；
+   显式 ``WEB_SESSION__POOL_MAX_CLIENTS`` 优先；
 2. ``local_ipv6_qps=0`` 时 ``_acquire_local_exit`` 不做配额计数、永不因配额返回
    ``proxy=None``（回滚到 >0 时行为由 ``test_local_exit_only_channel.py`` 覆盖）。
 """
@@ -39,15 +40,17 @@ class _AlwaysDenyQuotaStore:
         return False
 
 
-def test_web_session_pool_max_clients_scales_with_lottery_api(monkeypatch):
+def test_web_session_pool_max_clients_capped_at_32(monkeypatch):
     monkeypatch.setenv("CONCURRENCY__LOTTERY_API", "5")
     small = Settings().web_session_pool_max_clients
     monkeypatch.setenv("CONCURRENCY__LOTTERY_API", "120")
     large = Settings().web_session_pool_max_clients
 
-    assert large > small
-    assert 32 <= small <= 256
-    assert 32 <= large <= 256
+    # 总在途由 worker 并发决定，单会话句柄上限固定夹在 [8, 32]：
+    # 上限 32 = 抑制「一个会话挂上百个失败连接」造成的 curl multi 回调风暴
+    assert 8 <= small <= 32
+    assert 8 <= large <= 32
+    assert large >= small
 
 
 def test_web_session_pool_max_clients_explicit_value_wins(monkeypatch):

@@ -15,6 +15,7 @@ import time
 from CONFIG import CONFIG
 from Utils.代理.数据库操作.ProxyHealth import (
     ProxyFailureKind,
+    ProxyHealthRecord,
     ProxyHealthState,
     ProxyHealthStore,
     ProxyInFlightMap,
@@ -293,3 +294,78 @@ async def test_qps_zero_means_unlimited(monkeypatch):
     for _ in range(20):
         assert await _store.acquire_qps("local-ipv6", per_second=0, max_wait=0) is True
     assert fake.counters == {}
+
+
+# ---------------------------------------------------------------------------
+# captcha no_geetest 的短期出口隔离
+# ---------------------------------------------------------------------------
+
+
+async def test_cool_prefix_for_captcha_is_short_and_prefix_only(monkeypatch):
+    """no_geetest：只压 (scope, 前缀) 的阶梯冷却，不写地址级、不推进风控阶梯。"""
+    store = ProxyHealthStore()
+    record = ProxyPrefixRecord(state=ProxyHealthState.HOT, risk_level=2)
+    captured: dict = {}
+
+    async def _read(proxy_key, prefix, scopes, previous, want_address=True):
+        return ProxyHealthRecord(), {scopes[0]: record}
+
+    async def _save(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(store, "_read_state", _read, raising=False)
+    monkeypatch.setattr(store, "_save_state", _save, raising=False)
+    monkeypatch.setattr(
+        store, "_note_prefix_cooldown", lambda *args, **kwargs: None, raising=False
+    )
+
+    starts = int(time.time())
+    ladder = [1800, 3600, 7200]
+    isolation = await store.cool_prefix_for_captcha(
+        "http://45.74.31.7:8080", scope="grpc.DynDetail", cooldown_ladder=ladder
+    )
+
+    assert isolation.hits == 1
+    assert isolation.cooldown == 1800
+    assert isolation.until >= starts + 1800
+    assert isolation.scope == "grpc.DynDetail"
+    assert record.state is ProxyHealthState.QUARANTINE
+    assert record.last_kind is ProxyFailureKind.RISK_CONTROL
+    # 阶梯不动：no_geetest 不是 412/352，不能因为隔离一次就把 2h 变成 6h
+    assert record.risk_level == 2
+    assert record.unresolvable_hits == 1
+    assert captured["write_address"] is False
+    assert list(captured["prefix_records"]) == ["grpc.DynDetail"]
+    assert captured["prefix_records"]["grpc.DynDetail"].cooldown_until == isolation.until
+
+    # 第二次命中同一前缀：阶梯升级到 60 分钟
+    second = await store.cool_prefix_for_captcha(
+        "http://45.74.31.7:8080", scope="grpc.DynDetail", cooldown_ladder=ladder
+    )
+    assert second.hits == 2
+    assert second.cooldown == 3600
+
+    # 超出末级按上限
+    third = await store.cool_prefix_for_captcha(
+        "http://45.74.31.7:8080", scope="grpc.DynDetail", cooldown_ladder=ladder
+    )
+    fourth = await store.cool_prefix_for_captcha(
+        "http://45.74.31.7:8080", scope="grpc.DynDetail", cooldown_ladder=ladder
+    )
+    assert third.cooldown == 7200
+    assert fourth.hits == 4
+    assert fourth.cooldown == 7200
+
+
+async def test_cool_prefix_for_captcha_ignores_empty_or_no_ladder():
+    store = ProxyHealthStore()
+    assert (
+        await store.cool_prefix_for_captcha(
+            "", scope="grpc.DynDetail", cooldown_ladder=[1800]
+        )
+    ).until == 0
+    assert (
+        await store.cool_prefix_for_captcha(
+            "http://45.74.31.7:8080", scope="grpc.DynDetail", cooldown_ladder=[]
+        )
+    ).until == 0

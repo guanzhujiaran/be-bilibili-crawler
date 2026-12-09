@@ -43,6 +43,7 @@ from Utils.推送.PushMe import a_push_error
 from log.base_log import BiliGrpcApi_logger, Voucher352_logger
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     CaptchaServiceUnavailableError,
+    CaptchaUnresolvableError,
     GrpcRequestBudgetExhausted,
     MetadataUnavailableError,
     Request352Error,
@@ -302,17 +303,33 @@ class BiliGrpc:
         channel = self.channel
         if not channel:
             proxy, channel = await self._get_random_channel(is_need_channel=True)
+            if proxy is None:
+                raise GrpcRequestBudgetExhausted(
+                    "无可用出口（池无 gRPC 代理，专线本任务内已失败或正在隔离）",
+                    reason="no_exit",
+                )
         return proxy, channel
 
     async def _get_random_channel(
-        self, is_need_channel: bool = False, is_use_available_proxy: bool = False
-    ) -> tuple[ProxyTab, grpc.aio.Channel | None]:
+        self,
+        is_need_channel: bool = False,
+        is_use_available_proxy: bool = False,
+        scope: str | None = None,
+    ) -> tuple[ProxyTab | None, grpc.aio.Channel | None]:
         # 档位跟随当前爬虫上下文（is_use_available_proxy 已废弃为死参数：
         # 「是否用探测档」由 CrawlerConfig.proxy_tier / RequestConf.tier 决定）
-        proxy_tab = await self._pick_pool_proxy_for_grpc()
+        proxy_tab = await self._pick_pool_proxy_for_grpc(scope)
         if proxy_tab is None:
             # 池里没有 gRPC 可用的 http/https 代理：回退本地 ipv6 代理（它不是池成员，
             # 不参与打分），不能让 proxy 为 None —— 下面的 using_proxy 会直接取 proxy.proxy。
+            # 但专线本任务内已失败 / 前缀正在隔离时**不**回退：这正是 captcha 换出口
+            # 要绕开的出口，返回 None 由调用方快速失败（否则还会带着坏出口重试）。
+            blocked = await self._local_exit_blocked_reason(scope)
+            if blocked:
+                self.grpc_api_any_log.debug(
+                    f"池无可用 gRPC 代理且专线不可用（{blocked}），不回退专线"
+                )
+                return None, None
             proxy_tab = self._local_exit_proxy_tab()
         channel = None
         if is_need_channel:
@@ -385,42 +402,73 @@ class BiliGrpc:
             return False
         return all(value.lower().startswith(allowed) for value in values)
 
-    async def _pick_pool_proxy_for_grpc(self) -> ProxyTab | None:
-        """从代理池取一条 **gRPC 可用** 的代理（只接受 http / https 协议）。
+    async def _pick_pool_proxy_for_grpc(
+        self, scope: str | None = None
+    ) -> ProxyTab | None:
+        """从代理池取一条 **gRPC 可用、且出口未被隔离** 的代理。
 
-        取到不合协议的行（socks4 / socks5 / 无协议）就丢弃重取，最多
-        ``_GRPC_PROXY_PICK_TRIES`` 次；仍取不到返回 None，由调用方回退专线。
-        线上教训：这条过滤缺失时，gRPC 请求会拿着 socks4 代理去发 HTTP/2 + TLS，
-        每条都 curl 28/35/97 超时，补数零产出。
+        取到不合协议的行的处理见 :meth:`_grpc_proxy_allows`；此外还要跳过：
+
+        - **本任务内已失败**的代理（``excluded_proxy_keys``）：换出口必须真的换，
+          不能原地重取刚失败的那一条；
+        - 在**当前 gRPC 风控域**处于冷却 / 隔离的前缀：captcha 明确不下发挑战
+          （``gaia_register no_geetest``）时会对该前缀做短期隔离，同段换地址没有意义。
+
+        取不到返回 None，由调用方回退专线。
         """
         skipped: list[str] = []
         seen: set[str] = set()
+        excluded = excluded_proxy_keys()
         for _ in range(max(1, _GRPC_PROXY_PICK_TRIES)):
             proxy_tab, _ = await get_available_proxy()
             if proxy_tab is None:
                 break
-            if self._grpc_proxy_allows(proxy_tab):
-                return proxy_tab
             key = to_proxy_key(proxy_tab.proxy) or str(proxy_tab.proxy)
             if key in seen:
                 continue
             seen.add(key)
-            skipped.append(key)
-            self.grpc_api_any_log.debug(
-                f"池代理 {mask_text(key)} 协议不被 gRPC 支持"
-                f"（允许 {CONFIG.grpc_device.grpc_proxy_schemes}），丢弃重取"
-            )
+            if not self._grpc_proxy_allows(proxy_tab):
+                skipped.append(key)
+                self.grpc_api_any_log.debug(
+                    f"池代理 {mask_text(key)} 协议不被 gRPC 支持"
+                    f"（允许 {CONFIG.grpc_device.grpc_proxy_schemes}），丢弃重取"
+                )
+                continue
+            if key in excluded:
+                skipped.append(key)
+                self.grpc_api_any_log.debug(
+                    f"池代理 {mask_text(key)} 本任务内已失败，丢弃重取"
+                )
+                continue
+            prefix = proxy_prefix_of(key)
+            if prefix:
+                try:
+                    cooling = await proxy_health_store.is_prefix_cooling(prefix, scope)
+                except Exception as e:  # noqa: BLE001 读冷却失败不能挡住取代理
+                    self.grpc_api_any_log.debug(
+                        f"读取池代理前缀冷却失败：{type(e).__name__} {e}"
+                    )
+                    cooling = False
+                if cooling:
+                    skipped.append(key)
+                    self.grpc_api_any_log.debug(
+                        f"池代理 {mask_text(key)} 所在前缀 {prefix} 在风控域 "
+                        f"{scope_label(scope)} 处于隔离，丢弃重取"
+                    )
+                    continue
+            return proxy_tab
         if skipped:
             decision = _aggregated("grpc_pool_proxy", "no_http_proxy")
             if decision.allowed:
                 self.grpc_api_any_log.warning(
-                    f"代理池连续 {len(skipped)} 条都不是 http/https 代理，回退专线"
+                    f"代理池连续 {len(skipped)} 条都不可用于 gRPC（协议 / 本任务失败 / "
+                    f"前缀隔离），回退专线"
                     f"（已跳过：{mask_text('、'.join(skipped[:5]))}）"
                     f" suppressed={decision.suppressed}"
                 )
             else:
                 self.grpc_api_any_log.debug(
-                    f"代理池无 http/https 代理，回退专线（已在窗口内聚合，"
+                    f"代理池无可用 gRPC 代理，回退专线（已在窗口内聚合，"
                     f"key={mask_text('、'.join(skipped[:3]))}）"
                 )
         return None
@@ -763,6 +811,85 @@ class BiliGrpc:
             return True
         return False
 
+    async def _note_captcha_no_geetest(self, exit_key: str, scope: str) -> int:
+        """captcha 硬拒绝（``code=0`` 但不下发挑战）：对出口前缀做**阶梯**隔离。
+
+        这是**唯一**会把出口判定成「无法通过 captcha 解除风控」的信号：
+
+        - 只有 ``code=0`` 且 ``data.geetest`` 为空才触发（服务端明确不给挑战）；
+        - 网络超时 / 抖动不触发（仍按原逻辑重试），也不推进 412/352 的风控阶梯；
+        - 冷却按该前缀累计命中次数走 ``captcha_unresolvable_cooldown_ladder``
+          （默认 30 → 60 → 120 分钟）；
+        - 单出口命中**不剔除设备**：设备是否被咬死由
+          ``_note_captcha_unresolvable_device`` 按「不同出口前缀数」判定。
+
+        返回隔离到期时间（0 = 没做隔离），便于调用方/日志核对。
+        """
+        key = (exit_key or "").strip()
+        if not key:
+            return 0
+        isolation = await proxy_health_store.cool_prefix_for_captcha(
+            key,
+            scope=scope,
+            cooldown_ladder=CONFIG.grpc_device.captcha_unresolvable_cooldown_ladder,
+        )
+        self.grpc_api_any_log.warning(
+            f"event=grpc_captcha_exit_cooled exit={mask_text(key)} "
+            f"prefix={isolation.prefix or '-'} scope={scope_label(scope)} "
+            f"hits={isolation.hits} cooldown={isolation.cooldown}s "
+            f"until={isolation.until}（captcha_unresolvable：该出口无法通过 captcha "
+            f"解除风控，按命中次数阶梯隔离；不剔除设备、不推进风控阶梯）"
+        )
+        return isolation.until
+
+    async def _note_captcha_unresolvable_device(
+        self, md: MetaDataWrapper | None, proxy: ProxyTab | None
+    ) -> bool:
+        """captcha 硬拒绝的设备维度记账：**多出口前缀命中**才判定设备被咬死。
+
+        - 单个前缀命中只冷却出口（由 ``_note_captcha_no_geetest`` 负责），设备保留；
+        - 同一设备累计在 ``captcha_unresolvable_device_prefix_limit``（默认 2）个
+          不同出口前缀收到 no_geetest → 设备身份被咬死，从设备池剔除并摘掉当前
+          metadata（下一次请求会重建）；返回是否已剔除。
+        """
+        device = getattr(md, "device", None) if md else None
+        if not device:
+            return False
+        prefix = proxy_prefix_of(to_proxy_key(proxy.proxy)) if proxy else ""
+        try:
+            dropped = await asyncio.wait_for(
+                get_pool().note_prefix_risk(
+                    device,
+                    prefix,
+                    max_prefixes=CONFIG.grpc_device.captcha_unresolvable_device_prefix_limit,
+                    ttl=CONFIG.grpc_device.risk_ttl_seconds,
+                    kind="captcha_unresolvable",
+                ),
+                timeout=10,
+            )
+        except Exception as pool_err:  # noqa: BLE001 设备池故障不能拖垮请求
+            self.grpc_api_any_log.error(
+                f"设备池 captcha_unresolvable 记账失败："
+                f"{type(pool_err).__name__} {pool_err}"
+            )
+            return False
+        if not dropped:
+            self.grpc_api_any_log.debug(
+                f"设备 {md.buvid} 在出口前缀 {prefix} 收到 captcha 硬拒绝，"
+                f"仅冷却该前缀，设备保留"
+            )
+            return False
+        # 设备被咬死：把当前 metadata 从缓存池摘掉（配额归还），下一次重建新设备
+        if md in self.metadata_list:
+            self.metadata_list.remove(md)
+            self._release_metadata_quota()
+        self.grpc_api_any_log.warning(
+            f"event=grpc_captcha_device_burned buvid={md.buvid} prefix={prefix or '-'} "
+            f"—— 设备已在多个不同出口前缀收到 captcha 硬拒绝（no_geetest），"
+            f"判定身份被咬死：已从设备池剔除并摘掉当前 metadata"
+        )
+        return True
+
     # region 池代理可用性（gRPC 通道口径）
     def _note_pool_grpc_fail(self) -> None:
         """记一次「池代理连不上」（只统计连接层失败，352 不算）。"""
@@ -932,7 +1059,18 @@ class BiliGrpc:
             )
             force_exit_next = None
             if proxy_flag:
-                proxy, channel = await self._get_random_channel()
+                proxy, channel = await self._get_random_channel(scope=grpc_scope)
+                if proxy is None:
+                    # 池里没有可用 gRPC 代理，且专线本任务内已失败 / 正在隔离：
+                    # 继续硬发只会带着已知坏出口重试，直接快速失败交回调用方。
+                    raise GrpcRequestBudgetExhausted(
+                        f"{func_name} 无可用出口（池无 gRPC 代理，专线已失败或隔离），"
+                        f"快速失败：url={url} {req_ident} "
+                        f"attempt={attempt}/{max_attempts}",
+                        attempts=attempt - 1,
+                        elapsed_seconds=time.monotonic() - started_at,
+                        reason="no_exit",
+                    )
             else:
                 proxy: ProxyTab = self._local_exit_proxy_tab()
 
@@ -1078,6 +1216,11 @@ class BiliGrpc:
                     if not validate_token:
                         # self.grpc_api_any_log.debug(f'未携带validate_token报错-352')
                         parsed_url = urlparse(url)
+
+                        async def _on_exit_unavailable(exit_key: str) -> None:
+                            """register 明确不下发挑战 → 隔离这个出口（只换出口，不换设备）。"""
+                            await self._note_captcha_no_geetest(exit_key, grpc_scope)
+
                         # 换 vtoken 必须**同出口 + 同会话 + 同设备身份**：
                         # voucher 是服务端按「出口 + 设备」签发的，换任何一个都会得到
                         # 100000 验证码获取失败（2026-12-06 事故）。
@@ -1093,6 +1236,10 @@ class BiliGrpc:
                                 session_id=md.session_id,
                                 identity=_gaia_identity_of(md),
                                 proxy=_exit_proxy_str(proxy),
+                                on_exit_unavailable=_on_exit_unavailable,
+                                # 硬拒绝（no_geetest）必须以异常形式交回这里：
+                                # 当前请求立即停止 captcha 重试并快速失败。
+                                raise_unresolvable=True,
                             )
                         )
                         if validate_token:
@@ -1186,6 +1333,21 @@ class BiliGrpc:
                     # 已经在 handle_proxy_request_fail 里做，这里不重复排除网段。
                     note_failed_proxy(to_proxy_key(proxy.proxy) or "")
             except Request352Error as _352_err:
+                if isinstance(_352_err, CaptchaUnresolvableError):
+                    # captcha 硬拒绝（code=0 但服务端不下发 geetest）：
+                    # **立即停止** captcha 重试 / failover，直接快速失败。
+                    # 出口冷却已在 GeetestHandler 的 hook 里完成；这里只做设备维度
+                    # 「多出口前缀命中」判定（单前缀不剔除设备）。
+                    dropped = await self._note_captcha_unresolvable_device(md, proxy)
+                    self.grpc_api_any_log.warning(
+                        f"event=grpc_captcha_unresolvable func={func_name or 'grpc'} "
+                        f"url={url} {req_ident} buvid={md.buvid if md else '-'} "
+                        f"proxy={_proxy_brief(proxy)} exit={mask_text(_352_err.exit_key or '-')} "
+                        f"device_burned={dropped} "
+                        f"attempt={attempt}/{max_attempts} —— 服务端明确不下发挑战，"
+                        f"停止 captcha 重试并快速失败（不计失败 streak / 不做 failover）"
+                    )
+                    raise
                 self.grpc_api_any_log.debug(
                     f"请求url：{url}\n请求body：{grpc_req_message}\n请求headers：{new_headers}\n请求代理：{using_proxy}"
                     f"352错误：{_352_err}"
@@ -1228,6 +1390,10 @@ class BiliGrpc:
                             f"event=grpc_captcha_unavailable {captcha_detail}（已在窗口内聚合）"
                         )
                     if captcha_fail_streak >= captcha_limit:
+                        # 注意：这里只处理 captcha_unavailable（code!=0 的验证码服务抖动 /
+                        # 网络层失败）。captcha 硬拒绝（code=0 但无 geetest）在进入本分支前
+                        # 就以 CaptchaUnresolvableError 快速失败，**不会**换 voucher 重试。
+                        #
                         # 验证码链路连续失败：先**换出口**再试（只换出口、不换设备）。
                         # 为什么换出口有意义：voucher / vtoken 都是按出口 + 设备签发的，
                         # 当前出口可能已被标记成「不给挑战」，换个出口往往就能拿到 geetest；
@@ -1236,14 +1402,24 @@ class BiliGrpc:
                         if captcha_failovers < captcha_failover_limit:
                             captcha_failovers += 1
                             captcha_fail_streak = 0
-                            # 换到另一侧：当前走专线就试代理池，反之亦然
-                            force_exit_next = not proxy_flag
+                            # 真正换出口：把刚失败的那条 proxy key 加进本任务排除集合，
+                            # 下一轮取池代理会跳过它（及同前缀）。只切池/专线而不排除
+                            # 失败 key 时，池子仍可能原样抽回同一条代理 —— 等于没换。
+                            failed_key = (
+                                to_proxy_key(proxy.proxy)
+                                if proxy and isinstance(proxy.proxy, dict)
+                                else ""
+                            )
+                            if failed_key:
+                                note_failed_proxy(failed_key)
+                            # 专线失败 → 转池；池代理失败 → 换**另一条**池代理
+                            force_exit_next = True
                             self.grpc_api_any_log.warning(
                                 f"event=grpc_captcha_failover func={func_name or 'grpc'} "
                                 f"url={url} {req_ident} buvid={md.buvid} "
                                 f"from={'池' if proxy_flag else '专线'}"
                                 f"({_proxy_brief(proxy)}) "
-                                f"to={'池' if force_exit_next else '专线'} "
+                                f"to=池(排除 {mask_text(failed_key or '-')}) "
                                 f"failover={captcha_failovers}/{captcha_failover_limit} "
                                 f"attempt={attempt}/{max_attempts}"
                             )

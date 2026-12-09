@@ -22,6 +22,7 @@ from Service.GrpcModule.Grpc import grpc_api
 from Service.GrpcModule.Grpc.grpc_api import BiliGrpc
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     CaptchaServiceUnavailableError,
+    CaptchaUnresolvableError,
     GrpcRequestBudgetExhausted,
     MetadataUnavailableError,
 )
@@ -190,6 +191,57 @@ async def test_captcha_outage_fails_fast(monkeypatch, fast_sleep, local_exit):
     assert grpc.queue_num == 0
 
 
+async def test_captcha_unresolvable_stops_retry_immediately(
+    monkeypatch, fast_sleep, local_exit
+):
+    """no_geetest 硬拒绝：当前请求直接快速失败，不做 captcha failover / 重试。"""
+    grpc = _make_grpc()
+    _patch_no_side_effect(monkeypatch, grpc)
+    monkeypatch.setattr(CONFIG.grpc_device, "captcha_fail_streak_limit", 2)
+    monkeypatch.setattr(CONFIG.grpc_device, "request_max_attempts", 5)
+    monkeypatch.setattr(CONFIG.grpc_device, "captcha_failover_max_attempts", 1)
+
+    calls: list[int] = []
+
+    async def _fake_request(**kwargs):
+        calls.append(1)
+        return httpx.Response(
+            status_code=200,
+            headers={
+                "bili-status-code": "-352",
+                "x-bili-gaia-vvoucher": "vvoucher",
+                "Grpc-status": "0",
+            },
+            request=httpx.Request("POST", kwargs.get("url", "https://x")),
+        )
+
+    async def _hard_reject(**kwargs):
+        raise CaptchaUnresolvableError(
+            "code=0 but no geetest", exit_key=_LOCAL_EXIT, buvid="buvid-test"
+        )
+
+    async def _fake_productor(proxy):
+        return _fake_md()
+
+    monkeypatch.setattr(grpc_api.my_async_httpx, "request", _fake_request)
+    monkeypatch.setattr(
+        grpc_api.geetest_v3_breaker, "a_validate_form_voucher_ua", _hard_reject
+    )
+    monkeypatch.setattr(grpc, "metadata_productor", _fake_productor)
+
+    with pytest.raises(CaptchaUnresolvableError):
+        await grpc.handle_grpc_request(
+            "https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/DynDetail",
+            _FakeMsg(),
+            object(),
+            func_name="DynDetail",
+        )
+
+    # 只发了一次业务请求：没有第 2 次 register，也没有换出口重试
+    assert len(calls) == 1
+    assert grpc.queue_num == 0
+
+
 async def test_captcha_failover_switches_exit_before_failing(
     monkeypatch, fast_sleep, local_exit
 ):
@@ -253,8 +305,9 @@ async def test_captcha_failover_switches_exit_before_failing(
 
     # 2 次失败 → 换出口 → 再 2 次失败 → 抛错
     assert len(calls) == 4
-    # attempt1/2 按规则选出口；attempt3 被显式切到「另一侧」（池 → 专线）；attempt4 回归规则
-    assert seen_force_exit == [None, None, False, None]
+    # attempt1/2 按规则选出口；attempt3 被显式切到**池**（排除刚失败的 key，
+    # 不再只是 pool↔专线互切）；attempt4 回归规则
+    assert seen_force_exit == [None, None, True, None]
     assert exc_info.value.token_acquired is False
 
 

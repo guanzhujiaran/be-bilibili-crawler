@@ -20,6 +20,7 @@ import pytest
 
 from CONFIG import CONFIG
 from Service.GrpcModule.Grpc import grpc_api
+from Service.GrpcModule.Grpc.Bapi import BapiUtils
 from Service.GrpcModule.Grpc.Bapi import GeetestHandler as gg
 from Service.GrpcModule.Grpc.grpc_api import BiliGrpc
 from Utils.代理.mdoel.RequestConf import RequestConf
@@ -55,10 +56,12 @@ _EXIT = "http://203.0.113.9:8080"
 
 @pytest.fixture(autouse=True)
 def _reset_voucher_cache():
-    """voucher 一次性记忆是模块级缓存，逐个用例清空，避免互相干扰。"""
+    """voucher 记账是模块级缓存，逐个用例清空，避免互相干扰。"""
     gg._USED_VOUCHERS.clear()
+    gg._VOUCHER_ATTEMPTS.clear()
     yield
     gg._USED_VOUCHERS.clear()
+    gg._VOUCHER_ATTEMPTS.clear()
 
 
 @pytest.fixture
@@ -216,6 +219,127 @@ async def test_repeated_voucher_is_not_sent_twice(monkeypatch, freeze):
     assert first is False
     assert second is False
     assert len(captured) == 1
+
+
+async def test_network_error_allows_one_voucher_retry(monkeypatch, freeze):
+    """网络层失败（没收到响应）不能把 voucher 提前标成已用：允许重试一次。"""
+    attempts: list[int] = []
+
+    async def _no_sleep(_delay=0):
+        return None
+
+    async def _flaky_request(**kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError("read timeout")
+        return _OK_RESPONSE
+
+    monkeypatch.setattr(BapiUtils, "retry_sleep", _no_sleep)
+    monkeypatch.setattr(
+        gg.request_with_proxy_internal, "request_with_proxy", _flaky_request
+    )
+
+    # 首次超时后 request_wrapper 会用同一 voucher 重试，第二次成功
+    reg_info = await gg.get_geetest_reg_info("voucher_retry", _H5_UA, identity=_IDENTITY)
+    assert reg_info is not False
+    assert len(attempts) == 2
+
+    # 收到响应即视为消费：之后直接跳过
+    third = await gg.get_geetest_reg_info("voucher_retry", _H5_UA, identity=_IDENTITY)
+    assert third is False
+    assert len(attempts) == 2
+
+
+async def test_voucher_attempts_are_bounded(monkeypatch, freeze):
+    """网络层一直失败时最多发送 ``voucher_max_attempts`` 次（默认 2），不会无限重放。"""
+    attempts: list[int] = []
+
+    async def _no_sleep(_delay=0):
+        return None
+
+    async def _always_timeout(**kwargs):
+        attempts.append(1)
+        raise TimeoutError("read timeout")
+
+    monkeypatch.setattr(BapiUtils, "retry_sleep", _no_sleep)
+    monkeypatch.setattr(
+        gg.request_with_proxy_internal, "request_with_proxy", _always_timeout
+    )
+    monkeypatch.setattr(CONFIG.gaia_register, "voucher_max_attempts", 2)
+
+    result = await gg.get_geetest_reg_info("voucher_bounded", _H5_UA, identity=_IDENTITY)
+
+    assert result is False
+    assert len(attempts) == 2
+
+
+async def test_no_geetest_is_hard_reject_and_cools_exit(monkeypatch, freeze):
+    """``code=0`` 但没有 geetest：硬拒绝 → 回调隔离出口并抛 CaptchaUnresolvableError。"""
+    captured = _patch_request(monkeypatch, {"code": 0, "message": "OK", "data": {}})
+    seen: list[str] = []
+
+    async def _hook(exit_key: str) -> None:
+        seen.append(exit_key)
+
+    request_conf = RequestConf(
+        is_use_custom_proxy=True, pinned_proxy=_EXIT, session_key="sess-abc"
+    )
+    with pytest.raises(gg.CaptchaUnresolvableError) as exc_info:
+        await gg.get_geetest_reg_info(
+            "voucher_no_geetest",
+            _H5_UA,
+            request_conf=request_conf,
+            identity=_IDENTITY,
+            on_exit_unavailable=_hook,
+        )
+    assert seen == [_EXIT]
+    assert exc_info.value.exit_key == _EXIT
+    assert exc_info.value.buvid == "BUVID123"
+    assert exc_info.value.unresolvable is True
+    assert len(captured) == 1
+
+    # 硬拒绝不允许重试同一 voucher：再次调用直接跳过（已按响应消费）
+    again = await gg.get_geetest_reg_info(
+        "voucher_no_geetest", _H5_UA, request_conf=request_conf, identity=_IDENTITY
+    )
+    assert again is False
+    assert len(captured) == 1
+
+
+async def test_breaker_can_swallow_or_raise_unresolvable(monkeypatch):
+    """gRPC 链路要求抛出（立即快速失败），MQ / 探针默认吞掉并返回空串。"""
+    from Utils.GrpcUtils.极验.极验点击验证码 import GeetestV3Breaker
+
+    async def _raise_reg_info(*args, **kwargs):
+        raise gg.CaptchaUnresolvableError("hard reject", exit_key=_EXIT)
+
+    breaker = GeetestV3Breaker()
+    monkeypatch.setattr(
+        "Utils.GrpcUtils.极验.极验点击验证码.get_geetest_reg_info", _raise_reg_info
+    )
+
+    with pytest.raises(gg.CaptchaUnresolvableError):
+        await breaker.a_validate_form_voucher_ua(
+            "voucher_x", identity=_IDENTITY, proxy=_EXIT, raise_unresolvable=True
+        )
+    assert await breaker.a_validate_form_voucher_ua(
+        "voucher_x", identity=_IDENTITY, proxy=_EXIT
+    ) == ""
+
+
+async def test_code_100000_does_not_cool_exit(monkeypatch, freeze):
+    """``code!=0``（验证码获取失败）不是「服务端明确不下发挑战」，不冷却出口。"""
+    _patch_request(monkeypatch, {"code": 100000, "message": "验证码获取失败"})
+    seen: list[str] = []
+
+    async def _hook(exit_key: str) -> None:
+        seen.append(exit_key)
+
+    reg_info = await gg.get_geetest_reg_info(
+        "voucher_100000", _H5_UA, identity=_IDENTITY, on_exit_unavailable=_hook
+    )
+    assert reg_info is False
+    assert seen == []
 
 
 def test_validate_snapshot(freeze):

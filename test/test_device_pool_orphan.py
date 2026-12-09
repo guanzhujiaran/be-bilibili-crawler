@@ -44,7 +44,9 @@ class FakeRedis:
     def __init__(self) -> None:
         self.strings: dict[str, str] = {}
         self.zsets: dict[str, dict[str, float]] = {}
+        self.sets: dict[str, set[str]] = {}
         self.zrandmember_calls = 0
+        self.expires: dict[str, int] = {}
 
     async def get(self, key: str):
         return self.strings.get(key)
@@ -55,7 +57,21 @@ class FakeRedis:
 
     async def delete(self, key: str):
         self.strings.pop(key, None)
+        self.sets.pop(key, None)
         return 1
+
+    async def sadd(self, key: str, *members: str) -> int:
+        bucket = self.sets.setdefault(key, set())
+        before = len(bucket)
+        bucket.update(members)
+        return len(bucket) - before
+
+    async def scard(self, key: str) -> int:
+        return len(self.sets.get(key, set()))
+
+    async def expire(self, key: str, ttl: int) -> bool:
+        self.expires[key] = ttl
+        return True
 
     async def zadd(self, key: str, mapping: dict):
         self.zsets.setdefault(key, {}).update(mapping)
@@ -199,3 +215,53 @@ async def test_save_roundtrip_keeps_buvid(backend: FakeRedis) -> None:
     assert restored is not None
     assert restored.buvid == device.buvid
     assert restored.fp_local == device.fp_local
+
+
+async def test_captcha_unresolvable_needs_two_different_prefixes(
+    backend: FakeRedis,
+) -> None:
+    """captcha 硬拒绝按「不同出口前缀」判定设备是否被咬死，且与 -352 口径隔离。"""
+    pool = _make_pool(backend)
+    device = new_device_env()
+    buvid = device.buvid
+    await pool.save(device)
+
+    # 同一前缀重复命中只算一次：设备保留
+    assert (
+        await pool.note_prefix_risk(
+            buvid, "v4:1.1.1.0/24", max_prefixes=2, kind="captcha_unresolvable"
+        )
+        is False
+    )
+    assert (
+        await pool.note_prefix_risk(
+            buvid, "v4:1.1.1.0/24", max_prefixes=2, kind="captcha_unresolvable"
+        )
+        is False
+    )
+    assert await pool.size() == 1
+    # 不同前缀第 2 个命中 → 判定设备被咬死并剔除
+    assert (
+        await pool.note_prefix_risk(
+            buvid, "v4:2.2.2.0/24", max_prefixes=2, kind="captcha_unresolvable"
+        )
+        is True
+    )
+    assert await pool.size() == 0
+
+    # 与 -352 使用独立的 prefix 集合：不会把不同信号混在一起
+    other = new_device_env()
+    await pool.save(other)
+    assert (
+        await pool.note_prefix_risk(
+            other.buvid, "v4:9.9.9.0/24", max_prefixes=2, kind="352"
+        )
+        is False
+    )
+    assert (
+        await pool.note_prefix_risk(
+            other.buvid, "v4:8.8.8.0/24", max_prefixes=2, kind="captcha_unresolvable"
+        )
+        is False
+    )
+    assert await pool.size() == 1

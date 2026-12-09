@@ -16,6 +16,7 @@
     uv run python -m pytest test/test_dyn_detail_empty_db.py -v
 """
 
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -59,6 +60,12 @@ def _make_scrapy(
     scrapy.run = mock.AsyncMock(return_value=None)
     scrapy.log = mock.Mock()
     scrapy.succ_counter = mock.Mock()
+    # main() → load_retry_params() 的「轮次入口」状态（真实实例由 __init__ 建好）
+    scrapy._round_task = None
+    scrapy._worker_tasks = set()
+    scrapy._pending_requeues = set()
+    scrapy._pending_requeue_models = {}
+    scrapy.task_queue = asyncio.Queue()
     return scrapy
 
 

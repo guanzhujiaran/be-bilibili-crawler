@@ -257,6 +257,10 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
 
         # 本轮在跑的 worker task 集合：用于「杀旧开新」时回收残留 worker
         self._worker_tasks: set[asyncio.Task] = set()
+        # 当前「轮次」所属 task（load_retry_params / run 的调用者）。
+        # 用途：定时补跑 sweep 在另一轮仍在跑时必须跳过，否则回收/建队列会抢任务；
+        # 用 task 存活（``done()``）做轮次存活判据，被取消的轮次天然不再占用。
+        self._round_task: asyncio.Task | None = None
         # 延迟重入队的挂起任务：run() 收尾时要等它们把任务放回队列，否则会漏任务
         self._pending_requeues: set[asyncio.Task] = set()
         # 挂起任务 → 它携带的 WorkerModel：「杀旧开新」取消它们时要写回重试队列，
@@ -630,6 +634,13 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         """
         return None
 
+    def _retry_error_text(self, worker_model: WorkerModel) -> str:
+        """写进 ``crawl_failed_task.last_error`` 的失败摘要（不带任何业务判断）。"""
+        return (
+            f"{self.crawler_name} 失败：status={worker_model.fetchStatus.name} "
+            f"retry_count={worker_model.retry_count}"
+        )
+
     async def _upsert_retry_task(self, worker_model: WorkerModel) -> bool:
         """把任务写回重试队列（status=pending，立即到期）。返回是否真的写入了。"""
         if not self.retry_task_type:
@@ -640,10 +651,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         await self._retry_dao.mark_pending(
             self.retry_task_type,
             business_id,
-            last_error=(
-                f"{self.crawler_name} 失败：status={worker_model.fetchStatus.name} "
-                f"retry_count={worker_model.retry_count}"
-            ),
+            last_error=self._retry_error_text(worker_model),
         )
         return True
 
@@ -659,6 +667,11 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
           本轮由 ``_handle_requeue`` 立刻延迟重入队继续试，
           直到重入队上限（``max_requeue_per_task``）或累计时长上限才真正留给下一轮。
         - 达上限后库里保持 pending，下一轮 ``load_retry_params`` 接着跑（永不丢弃）。
+
+        补跑任务（``worker_model.from_retry``，来自 ``crawl_failed_task`` 的 pending）
+        再次失败时走 ``record_retry_failure``：``attempts+1`` 且 ``next_run_at`` 按
+        ``min(300 × 2^attempts, 3600)`` 推后；普通新任务首次失败仍用 ``mark_pending``
+        （立刻到期，不改 attempts）。
 
         先落库再重入队：即使进程在重入队前被杀，库里也有记录。
         任何 DB 异常只记日志，不影响 worker 本轮重试。
@@ -678,8 +691,17 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                     )
                 return
             if status in (WorkerStatus.fail, WorkerStatus.timeoutError):
-                # 失败即落库：本轮会继续重试，库里的记录保证「杀旧开新 / 重启」不丢
-                await self._upsert_retry_task(worker_model)
+                # 失败即落库：本轮会继续重试，库里的记录保证「杀旧开新 / 重启」不丢。
+                # 补跑任务不是「首次失败」：必须递增 attempts 并退避，否则
+                # crawl_failed_task.attempts 永远是 0、退避永远不生效。
+                if worker_model.from_retry:
+                    await self._retry_dao.record_retry_failure(
+                        self.retry_task_type,
+                        business_id,
+                        last_error=self._retry_error_text(worker_model),
+                    )
+                else:
+                    await self._upsert_retry_task(worker_model)
                 if not should_requeue:
                     if (
                         getattr(self, "requeue_strategy", "immediate_front")
@@ -714,9 +736,30 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         入队执行。语义说明：**本轮内的重试不靠它**（失败后 ``_settle_retry_task``
         先落库、``_handle_requeue`` 立刻重入队）；这里只负责接上
         「上一轮用尽 / 进程重启 / 杀旧开新」遗留的 pending。
+
+        **轮次入口**：本方法会先把上一轮的残留（worker / 队列 / 延迟重入队任务）
+        写回 ``crawl_failed_task.pending``，**再**读取 pending。顺序很关键——
+        2026-12-09 02:00 的「杀旧开新」里，``load_retry_params`` 先跑、残留任务
+        后写回，写回的 31 条 pending 要等到次日 02:00 才被取到（时效性延迟约 24h）。
+        ``run()`` 里的同名调用保持幂等：这里已经回收/清空过，那边就是空操作。
         """
         if not self.retry_task_type:
             return []
+        current = asyncio.current_task()
+        owner = self._round_task
+        if owner is not None and owner is not current and not owner.done():
+            # 另一轮（如定时补跑 sweep）仍在跑：不能回收它的 worker / 抢它的队列，
+            # 否则会把对方正在执行的任务取消掉。
+            self.log.warning(
+                self.format_log(
+                    "检测到另一轮次仍在运行，本次跳过轮次入口的残留回收"
+                    f"（运行中的轮次：{owner.get_name()}）"
+                )
+            )
+        else:
+            self._round_task = current
+            await self._reap_leftover_workers()
+            await self._persist_leftover_queue_tasks()
         try:
             tasks = await self._retry_dao.fetch_pending(self.retry_task_type, limit=limit)
             stats = await self._retry_dao.get_stats(self.retry_task_type)
@@ -745,6 +788,40 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                     )
                 )
         return params
+
+    async def run_pending_retry_batch(self, limit: int = RETRY_BATCH_LIMIT) -> int:
+        """**定时补跑轮**：只跑到期的 pending 任务，不发散新一轮抓取。
+
+        调用方是每 10~30 分钟一次的 sweep 调度器（见 ``CrawlerScheduler``）。
+        解决的问题：任务在本轮用尽 ``max_requeue_per_task`` / ``requeue_max_task_seconds``
+        后，库里虽然留着 pending，但要等下一次日级 cron 才被取到（时效性最坏 ~24h）。
+
+        保护（不能和主轮并发跑同一 ``business_id``）：
+        - ``self._round_task`` 仍存活（主轮 / 另一次 sweep 在跑）时直接跳过；
+        - ``run()`` 里也会再校验一次轮次归属，避免回收对方正在执行的 worker。
+
+        Returns:
+            本次实际补跑的任务条数（0 = 没有到期任务或被并发轮次挡住）。
+        """
+        if not self.retry_task_type:
+            return 0
+        owner = self._round_task
+        current = asyncio.current_task()
+        if owner is not None and owner is not current and not owner.done():
+            self.log.info(
+                self.format_log(f"定时补跑跳过：另一轮次仍在运行（{owner.get_name()}）")
+            )
+            return 0
+        params = await self.load_retry_params(limit=limit)
+        if not params:
+            return 0
+        self.log.warning(
+            self.format_log(
+                f"重试队列[{self.retry_task_type}]：定时补跑 {len(params)} 条"
+            )
+        )
+        await self.run(init_params=None, pre_params=params, only_pre_params=True)
+        return len(params)
 
     async def pending_min_business_id(self) -> int | None:
         """该爬虫最小的待重试业务 id；``None`` = 没有 pending（或未参与 / 读库失败）。
@@ -1397,6 +1474,18 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 延迟重试同样优先于「还没执行的新任务」
         self._put_front(queue, worker_model)
 
+    def _other_round_alive(self) -> asyncio.Task | None:
+        """是否有「另一个仍在运行」的轮次；有则返回它的 task，本轮必须让路。
+
+        回收残留 worker / 清空队列都只对「已经结束（或被取消）的上一轮」成立；
+        如果还有另一轮活着（例如定时补跑 sweep 与主轮撞上），抢先回收会把对方正在
+        执行的任务打回 pending，造成同一 ``business_id`` 重复执行。此时一律跳过。
+        """
+        owner = self._round_task
+        if owner is None or owner.done() or owner is asyncio.current_task():
+            return None
+        return owner
+
     async def _reap_leftover_workers(self):
         """回收上一轮残留的 worker 协程与「延迟重入队」任务。
 
@@ -1404,6 +1493,14 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         不会随之结束：它们会阻塞在旧队列的 get() 上，并继续占用并发额度。
         新一轮 run() 开始时统一 cancel 掉，避免协程与额度泄漏。
         """
+        other = self._other_round_alive()
+        if other is not None:
+            self.log.warning(
+                self.format_log(
+                    f"另一轮次仍在运行（{other.get_name()}），跳过残留 worker 回收"
+                )
+            )
+            return
         leftover = [t for t in self._worker_tasks if not t.done()]
         pending = [t for t in self._pending_requeues if not t.done()]
         if not leftover and not pending:
@@ -1446,6 +1543,14 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         upsert 成 pending，下一轮 ``load_retry_params`` 会重新取到并重跑。
         未声明 ``retry_task_type`` 的爬虫保持老行为（丢弃 + WARNING）。
         """
+        other = self._other_round_alive()
+        if other is not None:
+            self.log.warning(
+                self.format_log(
+                    f"另一轮次仍在运行（{other.get_name()}），跳过残留队列任务写回"
+                )
+            )
+            return 0
         old_queue = self.task_queue
         models: list[WorkerModel] = []
         while not old_queue.empty():
@@ -1480,6 +1585,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         self,
         init_params: ParamsType | None = None,
         pre_params: List[ParamsType] | None = None,
+        only_pre_params: bool = False,
     ):
         """
         爬虫的主运行方法，负责任务的生成和调度
@@ -1499,6 +1605,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             pre_params: 本轮要**优先补跑**的任务参数（来自 ``crawl_failed_task`` 的
                 pending 任务，见 ``load_retry_params``）。它们在任务生成器之前入队，
                 失败会继续留在重试队列里，不依赖游标。
+            only_pre_params: 只跑 ``pre_params``、不启动 ``key_params_gen`` 任务生成器。
+                定时补跑 sweep 用它跑「一批到期 pending」而不发散全量轮次；
+                同一 ``business_id`` 不会既在 pre_params 又被生成器重复产出（见下）。
 
         关键机制：
         - 任务队列：异步队列，用于在任务生成器和 worker 之间传递任务
@@ -1512,6 +1621,10 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         - 支持暂停：通过 self._is_pause 标志控制，暂停时每 10 秒检查一次
         """
         self.log.info(self.format_log(f"starting with init_params: {init_params}"))
+        # 轮次归属：没有别的轮次占位时，本 run 就是当前轮（供定时补跑 sweep 让路）
+        current_task = asyncio.current_task()
+        if self._round_task is None or self._round_task.done():
+            self._round_task = current_task
 
         # 本轮统计复位：最终失败计数 / 告警聚合窗口。
         # 熔断状态**不**复位 —— 「杀旧开新」几秒一次，复位会让熔断形同虚设。
@@ -1571,48 +1684,92 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 取免费池回退到「随机一条 status 可用」的老语义后，hot/warm 不再代表
         # 「可用量」，按它收缩并发只会误伤正常抓取（老版本也没有这个机制）。
 
+        # 本轮已经入队过的业务 id（种子任务 + 补跑批次）。
+        # 任务生成器若稍后产出同一个 id（pending 落在游标前方、或生成器把种子再产出
+        # 一次时很常见），必须跳过，否则同一 business_id 会被执行两次。
+        # 只累积种子 + 补跑批次（数量级 = 1 + RETRY_BATCH_LIMIT），不随整轮增长。
+        pre_ids = {
+            business_id
+            for business_id in (
+                self.retry_business_id(param) for param in pre_params or []
+            )
+            if business_id is not None
+        }
+        enqueued_ids: set[int] = set()
+
         # 处理初始参数（仅当 init_params 不为 None 时才入队执行）
         if init_params is not None:
-            seqId += 1
-            await queue.put(worker_model)
+            seed_id = self.retry_business_id(init_params)
+            if seed_id is not None and seed_id in pre_ids:
+                self.log.info(
+                    self.format_log(
+                        f"种子任务的业务 id 已在补跑批次中，跳过重复任务：{seed_id}"
+                    )
+                )
+            else:
+                seqId += 1
+                await queue.put(worker_model)
+                if seed_id is not None:
+                    enqueued_ids.add(seed_id)
 
         # 先跑「上一轮没写成功」的补跑任务：它们不依赖游标，必须优先执行，
         # 否则游标会一直停在最小 pending 之前（见各爬虫 retry_task_type 声明）。
         for param in pre_params or []:
+            business_id = self.retry_business_id(param)
+            if business_id is not None:
+                if business_id in enqueued_ids:
+                    self.log.warning(
+                        self.format_log(f"补跑批次内重复的业务 id，已跳过：{business_id}")
+                    )
+                    continue
+                enqueued_ids.add(business_id)
             self.log.info(self.format_log(f"补跑重试任务: {param}"))
-            await queue.put(WorkerModel(params=param, seqId=seqId))
+            await queue.put(WorkerModel(params=param, seqId=seqId, from_retry=True))
             seqId += 1
 
-        # 开始循环生成任务
+        # 开始循环生成任务（只跑补跑批次时直接跳过生成器：不发散新一轮抓取）
         try:
-            async for param in self.key_params_gen(init_params):
-                worker_model = WorkerModel(params=param, seqId=seqId)
-                seqId += 1
-                self.log.debug(self.format_log(f"生成任务: {param}"))
-                if await self.is_stop():
-                    self.log.info(self.format_log("触发终止条件，停止生成新任务。"))
-                    break
-
-                # 修复：正确处理协程列表
-                should_stop_results = await asyncio_gather(
-                    *[x.should_stop_check() for x in self._plugins], log=self.log
+            if only_pre_params:
+                self.log.info(
+                    self.format_log("only_pre_params=True：只执行补跑批次，不生成新任务")
                 )
-                if True in should_stop_results:
-                    self.log.info(self.format_log("触发终止条件，停止生成新任务。"))
-                    break
+            else:
+                async for param in self.key_params_gen(init_params):
+                    business_id = self.retry_business_id(param)
+                    if business_id is not None and business_id in enqueued_ids:
+                        self.log.debug(
+                            self.format_log(
+                                f"该业务 id 已在本轮队列中，跳过重复任务：{business_id}"
+                            )
+                        )
+                        continue
+                    worker_model = WorkerModel(params=param, seqId=seqId)
+                    seqId += 1
+                    self.log.debug(self.format_log(f"生成任务: {param}"))
+                    if await self.is_stop():
+                        self.log.info(self.format_log("触发终止条件，停止生成新任务。"))
+                        break
 
-                if self._is_pause:
-                    while self._is_pause:
-                        await asyncio.sleep(10)
+                    # 修复：正确处理协程列表
+                    should_stop_results = await asyncio_gather(
+                        *[x.should_stop_check() for x in self._plugins], log=self.log
+                    )
+                    if True in should_stop_results:
+                        self.log.info(self.format_log("触发终止条件，停止生成新任务。"))
+                        break
 
-                # 智能背压控制：根据队列大小动态调整生成速度
-                queue_size = queue.qsize()
-                if queue_size >= worker_count:
-                    # 队列达到max_sem限制，暂停生成直到有空间
-                    while queue.qsize() >= worker_count:
-                        await asyncio.sleep(0.1)
+                    if self._is_pause:
+                        while self._is_pause:
+                            await asyncio.sleep(10)
 
-                await queue.put(worker_model)
+                    # 智能背压控制：根据队列大小动态调整生成速度
+                    queue_size = queue.qsize()
+                    if queue_size >= worker_count:
+                        # 队列达到max_sem限制，暂停生成直到有空间
+                        while queue.qsize() >= worker_count:
+                            await asyncio.sleep(0.1)
+
+                    await queue.put(worker_model)
 
         except Exception as e:
             self.log.exception(self.format_log(f"任务生成器异常: {e}"))

@@ -25,6 +25,11 @@ class WorkerModel(CustomGenericModel, Generic[ParamsType]):
     created_at: datetime = Field(default_factory=datetime.now, description="创建时间")
     updated_at: datetime = Field(default_factory=datetime.now, description="更新时间")
     retry_count: int = Field(0, description="重试次数")
+    # 是否来自 crawl_failed_task 的 pending 补跑批次（run() 入队 pre_params 时置 True）：
+    # 决定失败时走 record_retry_failure（attempts+1 + 退避）还是首次失败 mark_pending。
+    from_retry: bool = Field(
+        default=False, description="该任务是否来自重试队列的补跑批次"
+    )
     # 最近一次取数失败是否属于「代理池整体不可用」（判定见 resilience.is_pool_level_error）：
     # 池级失败要按「至少一次」重入队等待代理恢复，不能被当成业务失败丢弃。
     pool_level_fail: bool = Field(

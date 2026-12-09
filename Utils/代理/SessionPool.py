@@ -15,6 +15,12 @@
   请求结束立即关闭，不进入池。
 
 Redis / 事件循环失败都不能影响业务：本模块内部吞掉关闭异常，只记 debug 日志。
+
+**循环归属**：启用 ``WEB_SESSION__NETWORK_LOOP_ENABLED``（默认）时，会话的创建 /
+使用 / 关闭都发生在 ``Utils.代理.network_loop`` 的独立事件循环线程里 ——
+``curl_cffi.AsyncSession`` 的 ``AsyncCurl`` 与 ``asyncio`` 队列都绑定该循环，
+跨循环调用会直接抛错。因此 ``aclose()`` 会把关闭动作提交回网络循环执行；
+单独使用本池（单测 / 脚本）时行为与改造前一致。
 """
 
 from __future__ import annotations
@@ -78,6 +84,9 @@ class WebSessionPool:
         self._entries: dict[str, _Entry] = {}
         self._lock = asyncio.Lock()
         self._closed = False
+        #: 会话所属的事件循环（首次 ``_acquire`` 时记录）：关闭动作必须回到这条循环，
+        #: 否则 ``AsyncCurl.close()`` 里的 ``loop.remove_reader`` 会在错误的循环上报错。
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._created_total = 0
         self._reused_total = 0
 
@@ -148,6 +157,9 @@ class WebSessionPool:
         return pending
 
     async def _acquire(self, profile: WebProfile, ephemeral: bool) -> tuple[Any, _Entry | None]:
+        # 会话（AsyncCurl / asyncio 队列）绑定在**当前运行循环**上：记录下来供 aclose 归位
+        if self._owner_loop is None:
+            self._owner_loop = asyncio.get_running_loop()
         if ephemeral or not self.enabled or self._closed:
             self._created_total += 1
             return self._factory(profile, self.max_clients), None
@@ -208,7 +220,24 @@ class WebSessionPool:
         return _Lease(self, profile, ephemeral)
 
     async def aclose(self) -> None:
-        """进程退出：关闭全部会话。"""
+        """进程退出：关闭全部会话。
+
+        会话的 ``AsyncCurl``（含 reader / timer）绑定在创建它的事件循环上，
+        只能在同一条循环里关闭：启用线程隔离后会话都建在网络 I/O 循环里，
+        因此这里把关闭动作提交回网络循环执行（``_owner_loop`` 判定是否需要归位）。
+        未启用隔离 / 循环已停时原地关闭（与改造前一致）。
+        """
+        owner = self._owner_loop
+        if owner is not None and owner is not asyncio.get_running_loop():
+            # 延迟导入：SessionPool 被大量业务模块在导入期引用，避免模块级循环依赖
+            from Utils.代理.network_loop import network_loop
+
+            await network_loop.execute(self._aclose_local())
+            return
+        await self._aclose_local()
+
+    async def _aclose_local(self) -> None:
+        """在当前事件循环里关闭全部会话（内部使用；必须是会话所属的循环）。"""
         self._closed = True
         async with self._lock:
             entries = list(self._entries.values())

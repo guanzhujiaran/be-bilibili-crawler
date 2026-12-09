@@ -62,7 +62,10 @@ class ConcurrencyConfig(BaseModel):
     judge_dyn: int = 40
 
     # ---- 代理抓取：同时流式读取的源数量 / 入库并发 / 补充源内部并发 ----
-    proxy_source_fetch: int = 32
+    # 16 而不是 32：代理源是「边下边解析」的大文件（单源可达 50 万行 / 5MB），
+    # 32 路同时流式读取会持续占满网络 I/O 循环的 socket 回调，和业务抓取抢同一条
+    # 网络线程。抓取是 45 分钟一轮的后台任务，串行度提高只让单轮变长，不影响业务吞吐。
+    proxy_source_fetch: int = 16
     proxy_source_ingest: int = 10
     proxy_source_supplement: int = 12
 
@@ -875,6 +878,12 @@ class WebSessionConfig(BaseModel):
         default=None,
         description="单个 AsyncSession 的 curl 句柄并发上限；None = 按爬虫并发自动计算",
     )
+    network_loop_enabled: bool = Field(
+        default=True,
+        description="把 curl_cffi 的请求执行（multi socket 回调 / 超时检查）隔离到"
+        "独立的事件循环线程，主循环只 await future（见 Utils/代理/network_loop.py）。"
+        "关闭 = 回滚到在 uvicorn 事件循环里直接执行，仅用于线上异常时紧急回滚",
+    )
 
 
 class CrawlerThrottleConfig(BaseModel):
@@ -959,6 +968,20 @@ class GrpcDeviceConfig(BaseModel):
         "（0 = 直接快速失败）。只换出口、不换设备：-352 是出口风控信号，"
         "换设备会把设备池逐台清空（见 _note_device_prefix_risk）",
     )
+    captcha_unresolvable_cooldown_ladder: list[int] = Field(
+        default=[30 * 60, 60 * 60, 120 * 60],
+        description="captcha 硬拒绝（``code=0`` 但服务端不下发 geetest，"
+        "``captcha_unresolvable``）对「出口前缀 + 当前 gRPC 风控域」施加的冷却阶梯（秒，"
+        "按该前缀累计命中次数递增，超出末级按上限）：建议 30~120 分钟。"
+        "这种出口无法通过 captcha 解除风控，继续重用只会增加「恶意重试」特征"
+        "（2026-12-09：单一出口 61.52.131.172 占 4110/4471 次 no_geetest）",
+    )
+    captcha_unresolvable_device_prefix_limit: int = Field(
+        default=2,
+        description="同一设备在多少个**不同出口前缀**上收到 captcha 硬拒绝（no_geetest）"
+        "才判定设备身份被咬死并从设备池剔除（重建）；单个前缀命中只冷却出口、不剔除设备，"
+        "避免一个坏前缀把设备池清空",
+    )
     prefer_local_352_window_seconds: float = Field(
         default=30 * 60.0,
         description="-352 之后「专线优先」的时间窗（秒，原硬编码 30 分钟）："
@@ -1025,6 +1048,17 @@ class GaiaRegisterConfig(BaseModel):
         description="同一 v_voucher 只允许请求一次（官方文档：同一有效 v_voucher 只能请求一次）："
         "重复发送必然 100000，属于把「验证码获取失败」刷成日志噪音；"
         "打开后重复的 voucher 直接跳过、不再发请求",
+    )
+    voucher_max_attempts: int = Field(
+        default=2,
+        description="同一 v_voucher 允许发送的最大次数（默认 2 = 首次 + 网络层失败后重试一次）："
+        "只有**没收到响应**的网络层失败才允许重试；一旦收到响应就按一次性消费标记，"
+        "不再重发（避免「首次超时 → 重试被 skip → 必然拿不到 token」）",
+    )
+    captcha_stats_log_interval_seconds: float = Field(
+        default=300.0,
+        description="按出口的 captcha 统计（no_geetest / register / token 成功失败）"
+        "输出 WARNING 汇总的最小间隔（秒，0 = 每个事件都输出）",
     )
     voucher_log_prefix_len: int = Field(
         default=12, description="日志里 voucher 保留的前缀长度（完整值不落盘）"
@@ -1376,8 +1410,14 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
         所以汇总只能放在 ``Settings`` 上（不要读全局单例，避免导入期循环依赖）。
 
         汇总口径：同一进程内所有爬虫的 worker 并发之和（``space_dyn`` / ``judge_dyn``
-        按阶段切换，取较大者而不是相加），再按 1.2 倍留余量并夹在 [32, 256]。
-        默认值下为 128：20+40+1+1+1+1+1+1+1+max(40,40)=106，×1.2≈128。
+        按阶段切换，取较大者而不是相加），再按 1.2 倍留余量并夹在 **[8, 32]**。
+
+        上限 32 而不是 128 的原因（2026-12 线上 ``event_loop_stall`` 治理）：单 session
+        的句柄并发只是「同一会话键的在途上限」，它不决定总吞吐（总在途由 worker 并发
+        决定），却决定峰值 curl 句柄数与 socket 回调密度 —— 代理大面积超时时，
+        一个 session 同时挂 128 个失败连接会把 multi 回调压成风暴。cookie 池有
+        100 条量级、每个 worker 取到的 buvid 基本不同，实测单会话很少超过个位数并发，
+        32 已有足够余量。
         """
         explicit = self.web_session.pool_max_clients
         if explicit is not None:
@@ -1396,7 +1436,7 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
             + max(c.space_dyn, c.judge_dyn)
         )
         total = max(total, c.crawler_workers)
-        return min(256, max(32, math.ceil(total * 1.2)))
+        return min(32, max(8, math.ceil(total * 1.2)))
 
     # ===== 业务请求随机节流 / 浏览路径模拟 =====
     crawler_throttle: CrawlerThrottleConfig = CrawlerThrottleConfig()

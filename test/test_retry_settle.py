@@ -44,6 +44,9 @@ class _Host:
     def retry_business_id(self, params) -> int | None:
         return params.topic_id if params is not None else None
 
+    def _retry_error_text(self, worker_model) -> str:
+        return UnlimitedCrawler._retry_error_text(self, worker_model)
+
     async def _upsert_retry_task(self, worker_model) -> bool:
         # 复用基类实现（用本宿主的 _retry_dao / retry_business_id）
         return await UnlimitedCrawler._upsert_retry_task(self, worker_model)
@@ -57,8 +60,17 @@ class _Host:
     async def on_task_final_fail(self, worker_model) -> None:
         self._final_fail_calls.append(worker_model.params.topic_id)
 
-    def _worker(self, status: WorkerStatus, topic_id: int = 42) -> WorkerModel:
-        model = WorkerModel(params=TopicParams(topic_id=topic_id), seqId=0)
+    def _worker(
+        self,
+        status: WorkerStatus,
+        topic_id: int = 42,
+        from_retry: bool = False,
+    ) -> WorkerModel:
+        model = WorkerModel(
+            params=TopicParams(topic_id=topic_id),
+            seqId=0,
+            from_retry=from_retry,
+        )
         model.fetchStatus = status
         return model
 
@@ -67,9 +79,13 @@ class _Dao:
     def __init__(self):
         self.pending: list[tuple[int, str]] = []
         self.done: list[int] = []
+        self.retried: list[tuple[int, str]] = []
 
     async def mark_pending(self, task_type, business_id, last_error="", next_run_at=None):
         self.pending.append((business_id, last_error))
+
+    async def record_retry_failure(self, task_type, business_id, last_error=""):
+        self.retried.append((business_id, last_error))
 
     async def mark_done(self, task_type, business_id):
         self.done.append(business_id)
@@ -117,8 +133,52 @@ async def test_failure_is_persisted_even_when_requeued_this_round(host):
 
     assert [bid for bid, _ in dao.pending] == [42]
     assert dao.done == []
+    # 首次失败（新任务）不改 attempts，走 mark_pending
+    assert dao.retried == []
     # 本轮还会重试，不算「最终失败」钩子
     assert final_fail_calls == []
+
+
+async def test_retry_task_failure_increments_attempts_and_backs_off(host):
+    """补跑任务再次失败：必须 attempts+1 + 退避，否则 DB 里 attempts 永远 0。"""
+    h, dao, _ = host
+
+    await UnlimitedCrawler._settle_retry_task(
+        h, h._worker(WorkerStatus.fail, from_retry=True), should_requeue=True
+    )
+
+    # 走 record_retry_failure（attempts+1 / next_run_at 退避），不再用 mark_pending
+    assert [bid for bid, _ in dao.retried] == [42]
+    assert dao.pending == []
+    assert dao.done == []
+
+
+async def test_retry_task_terminal_failure_also_increments_attempts(host):
+    """补跑任务本轮重试用尽（不再重入队）：同样先递增 attempts 再留给下一轮。"""
+    h, dao, final_fail_calls = host
+
+    await UnlimitedCrawler._settle_retry_task(
+        h,
+        h._worker(WorkerStatus.timeoutError, from_retry=True),
+        should_requeue=False,
+    )
+
+    assert [bid for bid, _ in dao.retried] == [42]
+    assert dao.pending == []
+    assert final_fail_calls == [42]
+
+
+async def test_retry_task_success_marks_done_without_attempt_change(host):
+    """补跑任务成功：只置 done，既不递增 attempts 也不写 pending。"""
+    h, dao, _ = host
+
+    await UnlimitedCrawler._settle_retry_task(
+        h, h._worker(WorkerStatus.complete, from_retry=True), should_requeue=False
+    )
+
+    assert dao.done == [42]
+    assert dao.pending == []
+    assert dao.retried == []
 
 
 async def test_failure_after_round_budget_calls_final_fail_hook(host):

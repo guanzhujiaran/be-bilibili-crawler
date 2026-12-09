@@ -34,6 +34,27 @@ async def get_others_lot_dyn_incremental() -> None:
     await get_others_lot_dyn_robot.main(incremental=True)
 
 
+async def get_dyn_retry_sweep() -> None:
+    """GET_DYN 重试补跑 sweep：只把 ``crawl_failed_task`` 里到期的 pending 重跑一遍。
+
+    背景：任务在本轮用尽 ``max_requeue_per_task`` / ``requeue_max_task_seconds`` 后
+    库里保持 pending，但旧逻辑只能等次日 02:00 的日级 cron，时效性最坏延迟 ~24h。
+    这里每 15 分钟补一次（只跑到期 pending，不发散新一轮抓取）。
+
+    并发保护：主轮可能连续跑几个小时，期间 sweep 必须让路——同一 ``business_id``
+    不能被两个轮次同时执行（``run_pending_retry_batch`` 内部还会按轮次归属再校验）。
+    """
+    main_job = background_service.GET_DYN
+    if main_job is not None:
+        task = main_job.crawler_asyncio_task
+        if task is not None and not task.done():
+            dyn_detail_scrapy.log.info(
+                dyn_detail_scrapy.format_log("GET_DYN 主轮仍在运行，本次重试补跑跳过")
+            )
+            return
+    await dyn_detail_scrapy.run_pending_retry_batch()
+
+
 class BackgroundService:
     STUCK_CHECK_SCHEDULER: BaseScheduler | None = None
     DYN_DETAIL_DATABASE_CLEANER: BaseScheduler | None = None
@@ -44,6 +65,8 @@ class BackgroundService:
     SAMSCCLUB_SPU_DETAIL_SCHEDULER: GenericCrawlerScheduler | None = None
     GET_RESERVE_INFO: GenericCrawlerScheduler | None = None
     GET_DYN: GenericCrawlerScheduler | None = None
+    # GET_DYN 到期 pending 的定时补跑（非爬虫轮次：只入队 crawl_failed_task 的任务）
+    GET_DYN_RETRY_SWEEP: BaseScheduler | None = None
     GET_TOPIC: GenericCrawlerScheduler | None = None
     GET_OTHERS_LOT_DYN: GenericCrawlerScheduler | None = None
     GET_OTHERS_LOT_DYN_INCREMENTAL: BaseScheduler | None = None
@@ -141,6 +164,19 @@ class BackgroundService:
             default_interval_seconds=15 * 3600,
             crawler_name=BackgroundServiceName.GET_DYN.value,
             run_on_startup=True,
+        )
+        # 重试补跑 sweep：每 15 分钟一次，只跑到期 pending（不发散全量轮次）。
+        # - 分钟错开主轮（0 2 * * *）：不挑整点/半点，避免与 02:00 主轮同时起跑；
+        # - run_on_startup=False：启动时的残留任务由 GET_DYN 主轮在
+        #   load_retry_params() 里写回并当轮补跑，sweep 只在主轮空闲时接续；
+        # - 沿用 GLOBAL_SCHEDULER 的 max_instances=1 / 杀旧开新；
+        # - 与主轮的互斥由 run_pending_retry_batch 的轮次归属校验保证。
+        self.GET_DYN_RETRY_SWEEP = BaseScheduler(
+            func=get_dyn_retry_sweep,
+            cron_expr="7,22,37,52 * * * *",
+            default_interval_seconds=15 * 60,
+            crawler_name=BackgroundServiceName.GET_DYN_RETRY_SWEEP.value,
+            run_on_startup=False,
         )
         self.GET_TOPIC = GenericCrawlerScheduler(
             crawler=topic_robot,

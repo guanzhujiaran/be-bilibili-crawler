@@ -662,6 +662,9 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
         try:
             # 先取「上一轮没写成功」的 rid：它们在任务生成器之前入队，
             # 不依赖游标位置，代理恢复后一定会被重跑（至少一次）。
+            # 注意顺序：load_retry_params() 内部会**先**把上一轮残留（worker /
+            # 队列 / 延迟重入队任务）写回 crawl_failed_task，再读取 pending，
+            # 因此「杀旧开新」刚写回的残留任务能进本轮的补跑批次，不会等到次日。
             retry_params = await self.load_retry_params()
             latest_rid = await self._resolve_latest_rid()
             if latest_rid is None:

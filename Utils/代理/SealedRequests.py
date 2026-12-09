@@ -20,6 +20,7 @@ from CONFIG import CONFIG
 
 from Utils.代理.数据库操作.comm import get_scheme_ip_port_form_proxy_dict
 from Utils.代理.SessionPool import TRUST_ENV, web_session_pool
+from Utils.代理.network_loop import run_on_network_loop
 from Utils.代理.session_profile import (
     ANONYMOUS_SESSION_KEY,
     WebProfile,
@@ -246,6 +247,36 @@ class MYASYNCHTTPX:
         :param ephemeral: True = 一次性短连接，不进会话池
         :return:
         """
+        return await run_on_network_loop(
+            self._get(
+                url=url,
+                headers=headers,
+                verify=verify,
+                proxies=proxies,
+                timeout=timeout,
+                params=params,
+                impersonate=impersonate,
+                session_key=session_key,
+                ephemeral=ephemeral,
+                **kwargs,
+            )
+        )
+
+    async def _get(
+        self,
+        url,
+        headers=None,
+        verify=False,
+        proxies: Union[dict, None] = None,
+        timeout=10,
+        params=None,
+        impersonate: str | None = None,
+        session_key: str | None = None,
+        ephemeral: bool = False,
+        *args,
+        **kwargs,
+    ) -> Response:
+        """实际执行体：由 ``run_on_network_loop`` 调度到网络 I/O 循环里运行。"""
         format_proxy_str = format_httpx_proxy(proxies)
         if type(headers) is tuple:
             headers = list(headers)
@@ -277,6 +308,38 @@ class MYASYNCHTTPX:
         *args,
         **kwargs,
     ) -> Response:
+        return await run_on_network_loop(
+            self._post(
+                url=url,
+                data=data,
+                headers=headers,
+                verify=verify,
+                proxies=proxies,
+                timeout=timeout,
+                json=json,
+                impersonate=impersonate,
+                session_key=session_key,
+                ephemeral=ephemeral,
+                **kwargs,
+            )
+        )
+
+    async def _post(
+        self,
+        url,
+        data=None,
+        headers=None,
+        verify=False,
+        proxies: dict = None,
+        timeout=10,
+        json: dict | list | None = None,
+        impersonate: str | None = None,
+        session_key: str | None = None,
+        ephemeral: bool = False,
+        *args,
+        **kwargs,
+    ) -> Response:
+        """实际执行体：由 ``run_on_network_loop`` 调度到网络 I/O 循环里运行。"""
         format_proxy_str = format_httpx_proxy(proxies)
         if type(headers) is tuple:
             headers = list(headers)
@@ -328,6 +391,51 @@ class MYASYNCHTTPX:
         # 签发的，领挑战的请求必须与触发 -352 的请求同出口、同会话，
         # 否则服务端直接回 100000 验证码获取失败（2026-12-06 生产事故）。
         # 出口由调用方通过 proxies / RequestConf.pinned_proxy 决定，这里是纯通道层。
+        return await run_on_network_loop(
+            self._request(
+                url=url,
+                data=data,
+                method=method,
+                headers=headers,
+                verify=verify,
+                proxies=proxies,
+                timeout=timeout,
+                content=content,
+                files=files,
+                json=json,
+                params=params,
+                cookies=cookies,
+                impersonate=impersonate,
+                session_key=session_key,
+                ephemeral=ephemeral,
+                **kwargs,
+            )
+        )
+
+    async def _request(
+        self,
+        url,
+        data: typing.Optional[RequestData] = None,
+        method: typing.Literal[
+            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "TRACE", "PATCH", "QUERY"
+        ] = "GET",
+        headers: typing.Optional[HeaderTypes] = None,
+        verify=False,
+        proxies=None,
+        timeout=10,
+        content: typing.Optional[RequestContent] = None,
+        files: typing.Optional[RequestFiles] = None,
+        json: typing.Optional[typing.Any] = None,
+        params: typing.Optional[QueryParamTypes] = None,
+        cookies: typing.Optional[CookieTypes] = None,
+        extensions: typing.Optional[dict] = None,
+        impersonate: str | None = None,
+        session_key: str | None = None,
+        ephemeral: bool = False,
+        *args,
+        **kwargs,
+    ) -> Response:
+        """实际执行体：由 ``run_on_network_loop`` 调度到网络 I/O 循环里运行。"""
         format_proxy_str = format_httpx_proxy(proxies)
         if type(headers) is tuple:
             headers = list(headers)
