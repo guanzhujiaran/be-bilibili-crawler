@@ -322,6 +322,42 @@ async def test_pick_pool_proxy_skips_failed_key_and_cooling_prefix(
     assert picked is healthy
 
 
+async def test_pick_pool_proxy_switches_to_warm_when_hot_prefix_cooling(
+    monkeypatch, local_exit
+):
+    """唯一 hot 代理的前缀在 grpc 风控域冷却时必须真的换候选（落到 warm）。
+
+    状态优先序是 hot → warm → suspect，而分档取样把 hot 排在首位：不把已丢弃的
+    候选并进 ``exclude``，池子每次都会把同一条 hot 取回来，5 次尝试全是它，
+    warm 永远轮不到 → 误判「无可用出口」（2026-12-10 GET_DYN 批量 no_exit）。
+    """
+    hot_key = "http://175.215.148.39:65003"
+    warm_key = "http://8.8.4.4:8080"
+    hot = _pool_proxy({"http": hot_key, "https": hot_key}, proxy_id=11)
+    warm = _pool_proxy({"http": warm_key, "https": warm_key}, proxy_id=12)
+    cooling_prefix = proxy_prefix_of(hot_key)
+    excludes: list[set[str]] = []
+
+    class _Store:
+        async def is_prefix_cooling(self, prefix: str, scope: str | None = None) -> bool:
+            return prefix == cooling_prefix
+
+    async def _fake_get_available_proxy(*args, exclude=None, **kwargs):
+        # 模拟真实池子：hot 在分档集合里永远排第一，只有被 exclude 掉才轮到 warm
+        excluded = set(exclude or ())
+        excludes.append(excluded)
+        return (warm if hot_key in excluded else hot), False
+
+    monkeypatch.setattr(grpc_api, "get_available_proxy", _fake_get_available_proxy)
+    monkeypatch.setattr(grpc_api, "proxy_health_store", _Store())
+
+    picked = await _make_grpc()._pick_pool_proxy_for_grpc("grpc:dynamic")
+
+    assert picked is warm
+    assert len(excludes) == 2, "被隔离的 hot 不能原地重取，必须带着排除项再取一次"
+    assert hot_key in excludes[1]
+
+
 async def test_get_random_channel_refuses_excluded_local_exit(monkeypatch, local_exit):
     """池空 + 专线本任务已失败：不能回退同一个坏出口（返回 None 由调用方快速失败）。"""
 

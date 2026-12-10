@@ -546,6 +546,34 @@ async def test_slow_prefers_verified_pool(monkeypatch):
     assert session.statements == []
 
 
+async def test_slow_tier_falls_to_warm_when_only_hot_is_excluded(monkeypatch):
+    """hot 唯一成员被排除后必须落到 warm（而不是判「无代理」）。
+
+    2026-12-10 现场：hot 只剩 1 条，前缀在 ``grpc:dynamic`` 冷却，gRPC 取代理把它
+    排除后，池子必须换 warm 候选；否则同一 key 被取 5 次，GET_DYN 批量 no_exit。
+    """
+    hot = "http://175.215.148.39:65003"
+    warm = "http://8.8.4.4:8080"
+    hot_row = _FakeProxyRow(key=hot, success_times=10, score=100)
+    warm_row = _FakeProxyRow(key=warm, success_times=9, score=80)
+    _stub_health(
+        monkeypatch,
+        mapping={
+            hot: ProxyHealthRecord(state=ProxyHealthState.HOT, ewma_success=1.0),
+            warm: ProxyHealthRecord(state=ProxyHealthState.WARM, ewma_success=0.9),
+        },
+        verified=[hot, warm],
+    )
+    _stub_db_rows(monkeypatch, {hot: hot_row, warm: warm_row})
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(SQLHelper, "async_session", lambda: _FakeSession([]))
+
+    assert await SQLHelper.select_random_proxy(tier=ProxyTier.SLOW) is hot_row
+
+    proxy = await SQLHelper.select_random_proxy(tier=ProxyTier.SLOW, exclude={hot})
+    assert proxy is warm_row
+
+
 async def test_verified_pool_stale_member_is_forgotten(monkeypatch):
     """分档集合里有、明细已过期 → 清掉该成员，并回退到随机采样。"""
     forgotten: list[str] = []

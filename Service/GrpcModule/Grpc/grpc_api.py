@@ -418,9 +418,13 @@ class BiliGrpc:
         """
         skipped: list[str] = []
         seen: set[str] = set()
-        excluded = excluded_proxy_keys()
+        # 本任务失败的出口 + 本轮已丢弃的候选：每丢一条就并进排除集，下一次取代理
+        # 才会真正换候选。否则状态优先序「hot 先行」会把同一条 hot 代理反复取回来
+        # （唯一 hot 前缀被隔离时 5 次尝试全是它，warm 永远轮不到），最终误判
+        # 「无可用出口」——2026-12-10 GET_DYN 批量 no_exit 的根因。
+        excluded = set(excluded_proxy_keys())
         for _ in range(max(1, _GRPC_PROXY_PICK_TRIES)):
-            proxy_tab, _ = await get_available_proxy()
+            proxy_tab, _ = await get_available_proxy(exclude=excluded)
             if proxy_tab is None:
                 break
             key = to_proxy_key(proxy_tab.proxy) or str(proxy_tab.proxy)
@@ -429,6 +433,7 @@ class BiliGrpc:
             seen.add(key)
             if not self._grpc_proxy_allows(proxy_tab):
                 skipped.append(key)
+                excluded.add(key)
                 self.grpc_api_any_log.debug(
                     f"池代理 {mask_text(key)} 协议不被 gRPC 支持"
                     f"（允许 {CONFIG.grpc_device.grpc_proxy_schemes}），丢弃重取"
@@ -451,6 +456,7 @@ class BiliGrpc:
                     cooling = False
                 if cooling:
                     skipped.append(key)
+                    excluded.add(key)
                     self.grpc_api_any_log.debug(
                         f"池代理 {mask_text(key)} 所在前缀 {prefix} 在风控域 "
                         f"{scope_label(scope)} 处于隔离，丢弃重取"
