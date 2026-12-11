@@ -10,7 +10,10 @@
    反查 rid，把整个保留窗口重新回补，而不是只补最近几天；
 2. 连锚点都拿不到：打 ERROR + 推送「运行异常」并跳过，明确提示先同步数据；
 3. 断点还在窗口内：直接沿用，保证增量不断档；
-4. 断点过小（< settings.DYN_DETAIL_START_RID）：用配置的起始 rid 兜底并补缺动态。
+4. 断点过小（< settings.DYN_DETAIL_START_RID）：用配置的起始 rid 兜底并补缺动态；
+5. 重试队列里有 pending（甚至比断点更小）：**游标不回退**，仍从断点起跑；
+   失败的 rid 只通过 `load_retry_params()` → `run(pre_params=...)` 的批次补跑
+   （2026-12-11 生产事故：按最小 pending 回退游标导致每天重扫同一段）。
 
 运行:
     uv run python -m pytest test/test_dyn_detail_empty_db.py -v
@@ -221,3 +224,50 @@ async def test_small_breakpoint_falls_back_to_configured_start_rid(
     started_params = scrapy.run.call_args.args[0]
     assert started_params.rid == settings.DYN_DETAIL_START_RID
     assert settings.DYN_DETAIL_START_RID > 1
+
+
+@pytest.mark.asyncio
+async def test_pending_backlog_does_not_rewind_cursor(monkeypatch) -> None:
+    """重试队列有更小的 pending 时，游标仍按断点前进，不能回退重扫同一段。"""
+    push_error = mock.AsyncMock()
+    monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
+    breakpoint = DynDetailBreakpoint(
+        rid=_ANCHOR_RID + 1, latest_dynamic_ts=int(time.time()) - 3600
+    )
+    scrapy = _make_scrapy(breakpoint)
+    # 旧逻辑会返回 pending_min - 1（这里远小于断点），把游标拉回去重扫
+    scrapy.pending_min_business_id = mock.AsyncMock(return_value=_ANCHOR_RID - 1000)
+
+    await scrapy.main()
+
+    push_error.assert_not_awaited()
+    scrapy.run.assert_awaited_once()
+    assert scrapy.run.call_args.args[0].rid == breakpoint.rid
+    # 不能再出现「从 rid=... 起重扫」这类回退日志
+    assert not any(
+        "重扫" in str(call.args[0]) for call in scrapy.log.warning.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_rids_are_retried_via_pre_params(monkeypatch) -> None:
+    """pending 的 rid 通过 `run(pre_params=...)` 补跑，不影响本轮起始 rid。"""
+    push_error = mock.AsyncMock()
+    monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
+    breakpoint = DynDetailBreakpoint(
+        rid=_ANCHOR_RID + 1, latest_dynamic_ts=int(time.time()) - 3600
+    )
+    scrapy = _make_scrapy(breakpoint)
+    pending = dyn_detail_module.DynDetailParams(rid=_ANCHOR_RID - 500)
+    scrapy.load_retry_params = mock.AsyncMock(return_value=[pending])
+    scrapy.pending_min_business_id = mock.AsyncMock(return_value=pending.rid)
+
+    await scrapy.main()
+
+    push_error.assert_not_awaited()
+    scrapy.run.assert_awaited_once()
+    call = scrapy.run.call_args
+    # 起始 rid 只由库内断点决定
+    assert call.args[0].rid == breakpoint.rid
+    # 失败 rid 仍进 pre_params 批次（保证「至少一次」）
+    assert call.kwargs["pre_params"] == [pending]

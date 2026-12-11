@@ -439,6 +439,9 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         # 旧算法（末尾 sid - rollback - none_num）等价于「按最后成功的 id 起跳」，
         # 中间任何一条失败都会被越过；现在失败的 sid 一定在重试队列里，
         # 用它的最小值当闸门即可，无需再靠回滚数量蒙。
+        # 注意：GET_DYN 已不再用「最小 pending 回退游标」这种做法（改成游标只跟随
+        # 库内最大 rid 前进，失败 rid 由 crawl_failed_task 的 pending 批次独立补跑），
+        # 原因见 getDynDetail._resolve_latest_rid 的 docstring。这里是同模式，待统一。
         pending_min = await self.pending_min_business_id()
         if pending_min is not None:
             finnal_rid = str(pending_min - 1)

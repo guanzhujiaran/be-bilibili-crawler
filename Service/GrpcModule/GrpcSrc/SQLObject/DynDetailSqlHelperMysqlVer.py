@@ -54,7 +54,7 @@ class DynDetailBreakpoint:
     """动态详情表的增量断点。
 
     Attributes:
-        rid: 下一轮应当从这里开始爬（最新连续 rid 段的最大值 + 1）。
+        rid: 下一轮应当从这里开始爬（库内最大有效 rid + 1）。
         latest_dynamic_ts: 库里最近一条真实动态的发布时间（秒级），
             用于判断断点是否已经落后太多（落后太多时补中间历史不现实）。
     """
@@ -309,34 +309,29 @@ class SQLHelper(SqlHelperBase):
 
     @log_sql_retry_wrapper()
     async def get_latest_rid_breakpoint(self) -> DynDetailBreakpoint | None:
-        """取增量断点 + 最近一条真实动态的发布时间；空库返回 None。"""
-        batch_size = 1000
+        """取增量断点 + 最近一条真实动态的发布时间；空库返回 None。
+
+        断点 = 「库内最大有效 rid + 1」，只按真实入库情况前进：
+        失败 rid 不会写进 bilidyndetail，因此**不能**再往后退去找「最大连续段」——
+        那样会把上一轮失败 rid 之前的一整段重新扫一遍，游标几乎不前进
+        （2026-12-11 生产事故：10 小时只推进 1.84 万 rid）。
+        失败 rid 的补跑由 ``crawl_failed_task`` 的 pending 批次
+        （``load_retry_params`` → ``run(pre_params=...)``）与 sweep 负责，
+        与游标位置解耦。
+
+        ``latest_dynamic_ts`` 仍按 ``dynamic_id_int`` 倒序取真实动态的发布时间，
+        供调用方判断断点是否已超出保留窗口。
+        """
         async with self.async_session() as session:
-            # 查询指定数量的rid，按降序排列
-            result = await session.execute(
-                select(Bilidyndetail.rid)
-                .where(func.length(Bilidyndetail.rid_int) < 18)
-                .order_by(Bilidyndetail.rid_int.desc())
-                .limit(batch_size)
+            # 有效 rid：长度 < 18 的（异常长 id 来自历史脏数据 / 非动态 rid）
+            max_rid_res = await session.execute(
+                select(func.max(Bilidyndetail.rid_int)).where(
+                    func.length(Bilidyndetail.rid_int) < 18
+                )
             )
-
-            rids = np.array(
-                [int(row[0]) for row in result], dtype=np.int64
-            )  # 将rid转换为NumPy数组
-
-            if len(rids) == 0:
+            max_rid = max_rid_res.scalar()
+            if max_rid is None:
                 return None
-
-            # 计算相邻rid之间的差异
-            differences = rids[:-1] - rids[1:]
-
-            # 找到第一个不连续的位置
-            first_non_consecutive_idx = np.where(differences != 1)[0]
-
-            if len(first_non_consecutive_idx) > 0:
-                max_consecutive_id = rids[first_non_consecutive_idx[0]]
-            else:
-                max_consecutive_id = rids[-1]
 
             # 动态 id 随发布时间单调递增，用 dynamic_id_int 倒序取到的就是「最近一条真实
             # 动态」；dynamic_id = -1 的记录表示动态已被删除，不能作为时间参考。
@@ -367,9 +362,8 @@ class SQLHelper(SqlHelperBase):
                         f"bilidyndetail.dynamic_created_time 格式异常：{raw_latest_time!r}"
                     )
 
-            # +1 是最大的一个，不加一是第二大的
             return DynDetailBreakpoint(
-                rid=int(max_consecutive_id) + 1,
+                rid=int(max_rid) + 1,
                 latest_dynamic_ts=latest_dynamic_ts,
             )
 

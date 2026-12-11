@@ -613,18 +613,16 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
           从回补窗口起点那条抽奖动态反查 rid，把整窗口重新灌一遍；
         - 连锚点动态也拿不到（lotdata 也空 / 窗口内没有官方充电动态）：发告警并跳过
           本轮，提示先去同步数据，而不是静默什么都不做。
+
+        **游标只跟随库内真实入库的最大 rid（+1）前进，绝不因为重试队列有 pending 就回退。**
+        失败 rid 不会写进 `dyndetail.bilidyndetail`，它们由 `crawl_failed_task` 的 pending
+        批次单独补跑：`main()` 里的 `load_retry_params()` → `run(pre_params=...)`
+        以及 `GET_DYN_RETRY_SWEEP` 的定时补跑。「至少一次」语义由这条链路保证，
+        不需要（也不允许）把游标拉回最小 pending 处重扫区间——那样会每天重复抓同一段，
+        游标几乎不前进（2026-12-11 生产事故：10 小时只推进 1.84 万 rid）。
         """
         now = int(time.time())
         keep_days = self._backfill_days
-        # 连续水位优先：只要重试队列里还有没写成功的 rid，本轮就必须从「最小 pending - 1」
-        # 开始扫，而不是从「最后成功的 id」开始 —— 后者会直接越过失败 rid（丢数据）。
-        pending_min = await self.pending_min_business_id()
-        if pending_min is not None:
-            self.log.warning(
-                f"重试队列还有未写入成功的 rid，本轮从 rid={pending_min - 1} 起重扫"
-                f"（最小 pending={pending_min}），不再从「最后成功 id」起跳"
-            )
-            return pending_min - 1
         breakpoint = await self.Sqlhelper.get_latest_rid_breakpoint()
         if breakpoint is not None and breakpoint.latest_dynamic_ts is not None:
             lag = now - breakpoint.latest_dynamic_ts
