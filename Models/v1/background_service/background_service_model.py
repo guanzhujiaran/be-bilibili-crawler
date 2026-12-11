@@ -30,6 +30,9 @@ class BackgroundServiceName(StrEnumAutoDoc):
     # 增量轮（16:00-24:00 每 2h）：只跑阶段一最新页，与全量轮共用同一个机器人单例
     GET_OTHERS_LOT_DYN_INCREMENTAL = "GET_OTHERS_LOT_DYN_INCREMENTAL"
     STUCK_CHECK_SCHEDULER = "STUCK_CHECK_SCHEDULER"
+    # 数据报告（周报 / 月报）：按抽奖数据自动生成，无个人作者（2.73.0）
+    DATA_REPORT_WEEKLY = "DATA_REPORT_WEEKLY"
+    DATA_REPORT_MONTHLY = "DATA_REPORT_MONTHLY"
 
 
 class ScrapyTypeEnum(StrEnumAutoDoc):

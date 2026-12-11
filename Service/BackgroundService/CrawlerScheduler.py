@@ -34,6 +34,28 @@ async def get_others_lot_dyn_incremental() -> None:
     await get_others_lot_dyn_robot.main(incremental=True)
 
 
+async def run_weekly_data_report() -> None:
+    """数据周报：聚合上一自然周的抽奖 / 中奖 / 第三方动态数据并落库。
+
+    延迟导入：`Service.DataReport.generator` 会拉起抽奖库与第三方动态库的会话工厂，
+    放在函数内避免 crawler 启动阶段就把两套连接池建起来。
+    """
+    from Service.DataReport.generator import generate_weekly_report
+
+    report_id = await generate_weekly_report()
+    myfastapi_logger.info(f"event=data_report_generated type=week report_id={report_id}")
+
+
+async def run_monthly_data_report() -> None:
+    """数据月报：聚合上一自然月的数据并落库（与周报同一张表，靠 period_type 区分）。"""
+    from Service.DataReport.generator import generate_monthly_report
+
+    report_id = await generate_monthly_report()
+    myfastapi_logger.info(
+        f"event=data_report_generated type=month report_id={report_id}"
+    )
+
+
 async def get_dyn_retry_sweep() -> None:
     """GET_DYN 重试补跑 sweep：只把 ``crawl_failed_task`` 里到期的 pending 重跑一遍。
 
@@ -70,6 +92,9 @@ class BackgroundService:
     GET_TOPIC: GenericCrawlerScheduler | None = None
     GET_OTHERS_LOT_DYN: GenericCrawlerScheduler | None = None
     GET_OTHERS_LOT_DYN_INCREMENTAL: BaseScheduler | None = None
+    # 数据报告（周报 / 月报）：按数据自动生成，无个人作者（2.73.0）
+    DATA_REPORT_WEEKLY: BaseScheduler | None = None
+    DATA_REPORT_MONTHLY: BaseScheduler | None = None
     REFRESH_BILI_LOTDATA_DATABASE: GenericCrawlerScheduler | None = None
     LOTTERY_API_ROBOT_DYN_SCHEDULER: GenericCrawlerScheduler | None = None
     LOTTERY_API_ROBOT_RESERVE_SCHEDULER: GenericCrawlerScheduler | None = None
@@ -232,6 +257,25 @@ class BackgroundService:
             default_interval_seconds=1,
             crawler_name=BackgroundServiceName.GMFLV2_SCHEDULER.value,
             run_on_startup=True,
+        )
+        # ===== 数据报告（周报 / 月报，2.73.0）=====
+        # 只跑聚合与写库（dyndetail.data_report），不抓取；同一期幂等覆盖。
+        # - 周报：每周一 09:00，统计上一个完整自然周；
+        # - 月报：每月 1 号 09:00，统计上一个完整自然月；
+        # - run_on_startup=False：报告是周期内容，重启不补跑，避免启动期与爬虫抢库。
+        self.DATA_REPORT_WEEKLY = BaseScheduler(
+            func=run_weekly_data_report,
+            cron_expr="0 9 * * 1",
+            default_interval_seconds=6 * 86400,
+            crawler_name=BackgroundServiceName.DATA_REPORT_WEEKLY.value,
+            run_on_startup=False,
+        )
+        self.DATA_REPORT_MONTHLY = BaseScheduler(
+            func=run_monthly_data_report,
+            cron_expr="0 9 1 * *",
+            default_interval_seconds=27 * 86400,
+            crawler_name=BackgroundServiceName.DATA_REPORT_MONTHLY.value,
+            run_on_startup=False,
         )
 
 

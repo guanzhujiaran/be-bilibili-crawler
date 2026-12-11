@@ -26,7 +26,7 @@ from log.base_log import myfastapi_logger
 from Utils.推送.PushMe import a_push_error
 from Utils.通用.Common import mask_settings_for_log
 from Utils.FastAPI.FastapiLifespan import life_span
-from controller.v1.lotttery_database.bili import LotteryData, ScrapyStatus
+from controller.v1.lotttery_database.bili import LotteryData, ScrapyStatus, DataReport
 from controller.v1.lotttery_database.bili.lottery_statistic import LotteryStatistic
 from controller.v1.ip_info import get_ip_info
 from controller.v1.background_service import BackgroundServiceController
@@ -71,6 +71,7 @@ fastapi_cdn_host.patch_docs(app)
 # 爬虫角色两个都挂（对外路径与拆分前一致），查询角色（query_main.py）只挂 query_router
 app.include_router(LotteryData.router)
 app.include_router(LotteryData.query_router)
+app.include_router(DataReport.query_router)
 # 爬虫实时状态（控制面）：读进程内 background_service 单例，只有爬虫角色需要
 app.include_router(ScrapyStatus.router)
 app.include_router(LotteryStatistic.router)

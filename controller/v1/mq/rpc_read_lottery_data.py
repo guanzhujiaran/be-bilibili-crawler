@@ -43,6 +43,9 @@ from bili_common.models import (
     CheckOthersLotDynExistRpcParams,
     CheckOthersLotDynExistRpcResult,
     OthersLotDynDetailItem,
+    CheckDataReportExistRpcParams,
+    CheckDataReportExistRpcResult,
+    DataReportDetailItem,
 )
 from Models.lottery_database.bili.LotteryDataBaseQueryModels import (
     BiliLotDataQueryModel,
@@ -73,6 +76,7 @@ from Service.GrpcModule.GrpcSrc.SQLObject.models import Lotdata
 from Service.GrpcModule.GrpcSrc.SQLObject.DynDetailSqlHelperMysqlVer import (
     grpc_sql_helper,
 )
+from Service.DataReport.sql_helper import report_sql_helper
 from controller.v1.mq.rpc_server import rpc_subscriber
 
 
@@ -552,3 +556,60 @@ async def _handle_check_others_lot_dyn_exist_batch(
     if items and not any(item.exists for item in items):
         await _log_others_lot_dyn_miss([item.dyn_id for item in items])
     return CommonResponseModel(data=CheckOthersLotDynExistRpcResult(items=items))
+
+
+@rpc_subscriber(
+    RpcMethodName.CHECK_DATA_REPORT_EXIST,
+    CheckDataReportExistRpcParams,
+)
+async def handle_check_data_report_exist(
+    params: CheckDataReportExistRpcParams,
+) -> CommonResponseModel[CheckDataReportExistRpcResult]:
+    """校验数据报告是否存在（供 be-message 点赞 / 收藏 / 评论前校验，2.73.0）。
+
+    报告由 crawler 定时任务生成（`data_report`，无个人作者）。
+    `params.report_ids` 非空时批量查询，否则按 `params.report_id` 单查；
+    弱依赖：查询失败按不存在处理（be-message 侧会降级或 422，见调用方）。
+    """
+    if params.report_ids:
+        ids = list(dict.fromkeys(int(i) for i in params.report_ids))
+        try:
+            rows = await report_sql_helper.get_reports_by_ids(ids)
+            found = {int(row.report_id): row for row in rows}
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[check_data_report_exist] 批量查询失败: {e}")
+            found = {}
+        items = [
+            DataReportDetailItem(
+                report_id=rid,
+                exists=rid in found,
+                title=str(found[rid].title) if rid in found else None,
+                cover=None,
+                jumpUrl=None,
+            )
+            for rid in ids
+        ]
+        return CommonResponseModel(data=CheckDataReportExistRpcResult(items=items))
+
+    exists = False
+    title = None
+    try:
+        if params.report_id is not None:
+            row = await report_sql_helper.get_report(int(params.report_id))
+            if row is not None:
+                exists = True
+                title = str(row.title)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            f"[check_data_report_exist] 单查失败 report_id={params.report_id}: {e}"
+        )
+        exists = False
+    return CommonResponseModel(
+        data=CheckDataReportExistRpcResult(
+            exists=exists,
+            report_id=params.report_id,
+            title=title,
+            cover=None,
+            jumpUrl=None,
+        )
+    )

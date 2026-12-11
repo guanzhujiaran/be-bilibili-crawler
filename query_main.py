@@ -54,6 +54,7 @@ from bili_common.models.response import StandardResponse as CommonResponseModel
 from controller.common import health
 from controller.v1.ip_info import get_ip_info
 from controller.v1.lotttery_database.bili import LotteryData
+from controller.v1.lotttery_database.bili import DataReport
 from controller.v1.lotttery_database.bili.lottery_statistic import LotteryStatistic
 
 # 导入只读 RPC handler 模块（副作用：@rpc_subscriber 把 8 个 READ 方法注册到 router 上），
@@ -96,6 +97,7 @@ fastapi_cdn_host.patch_docs(app)
 
 # 只读查询路由：抽奖库查询 + 抽奖统计 + IP 归属地
 app.include_router(LotteryData.query_router)
+app.include_router(DataReport.query_router)
 app.include_router(LotteryStatistic.router)
 app.include_router(get_ip_info.router)
 # 轻量探活（GET /health）：网关上游探活打这里，不再打根路径产生 404 噪音

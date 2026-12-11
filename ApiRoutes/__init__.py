@@ -113,6 +113,8 @@ class RouterPaths(StrEnumAutoDoc):
     GET_LOTTERY_DETAIL_LIST = (
         "/GetLotteryDetailList"  # 按 lottery_ids 批量获取抽奖卡片详情（列表页专用）
     )
+    GET_DATA_REPORT_LIST = "/GetDataReportList"  # 数据报告列表（周报 / 月报，分页）
+    GET_DATA_REPORT_DETAIL = "/GetDataReportDetail"  # 数据报告详情（按 report_id）
     GET_OTHERS_LOT_DYN_DETAIL = (
         "/GetOthersLotDynDetail"  # 按 dynId 获取单个第三方抽奖动态详情
     )
@@ -248,6 +250,8 @@ class RouterNames(StrEnumAutoDoc):
     GET_LOTTERY_DETAIL_LIST = (
         "get_lottery_detail_list"  # 按 lottery_ids 批量获取抽奖卡片详情
     )
+    GET_DATA_REPORT_LIST = "get_data_report_list"  # 数据报告列表（周报 / 月报）
+    GET_DATA_REPORT_DETAIL = "get_data_report_detail"  # 数据报告详情
     GET_OTHERS_LOT_DYN_DETAIL = (
         "get_others_lot_dyn_detail"  # 按 dynId 获取单个第三方抽奖动态详情
     )
