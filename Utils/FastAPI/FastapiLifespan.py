@@ -20,7 +20,6 @@ from Utils.FastAPI.loop_monitor import start_event_loop_stall_monitor
 from Utils.FastAPI.memory_sampler import start_memory_sampler
 from Utils.通用.Common import GLOBAL_SCHEDULER, asyncio_gather
 from Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver import SQLHelper
-from controller.v1.background_service import BackgroundServiceController
 from log.base_log import myfastapi_logger
 
 # 单库探活的总超时（秒）。必须用外层 ``asyncio.timeout``：aiomysql 的
@@ -211,15 +210,8 @@ async def life_span(app: FastAPI):
         myfastapi_logger.info("开发环境不启动定时任务喵~")
         stage.mark("dev_skip_scheduler")
     else:
-        show_log = False
         GLOBAL_SCHEDULER.start()
         stage.mark("global_scheduler_started")
-        # extend 而不是赋值：赋值会把上面已经加进去的「事件循环卡顿监控」丢掉，
-        # 导致它在 shutdown 时不会被取消。
-        back_ground_tasks.extend(
-            BackgroundServiceController.start_monitor_tasks(show_log=show_log)
-        )
-        stage.mark("monitor_tasks_started")
         back_ground_tasks.append(asyncio.create_task(_warmup_bili_cookie_pool()))
         stage.mark("cookie_warmup_task_started")
         myfastapi_logger.info("其他服务已开启！可以开启服务了喵~")

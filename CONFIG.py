@@ -1065,21 +1065,6 @@ class GaiaRegisterConfig(BaseModel):
     )
 
 
-class BiliSpaceMonitorConfig(BaseModel):
-    """up 主动态监控（见 Service/GrpcModule/GrpcSrc/监控up动态/bili_dynamic_monitor.py）。
-
-    env 覆盖（嵌套双下划线）：``SPACE_MONITOR__INTERVAL_SECONDS=300``
-    """
-
-    interval_seconds: int = Field(default=3 * 60, description="每个 uid 的轮询间隔（秒）")
-    history_keep: int = Field(
-        default=30, description="每个 uid 记住多少条动态 id 作为「已推送」基线"
-    )
-    push_content_max_length: int = Field(
-        default=400, description="推送正文最大长度（超出截断，避免一条推送几 KB）"
-    )
-
-
 class LoopMonitorConfig(BaseModel):
     """事件循环卡顿监控 / 取证（见 ``Utils/FastAPI/loop_monitor.py``）。
 
@@ -1440,8 +1425,6 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
 
     # ===== 业务请求随机节流 / 浏览路径模拟 =====
     crawler_throttle: CrawlerThrottleConfig = CrawlerThrottleConfig()
-    # ===== up 主动态监控（间隔 / 基线条数 / 推送正文截断）=====
-    space_monitor: BiliSpaceMonitorConfig = BiliSpaceMonitorConfig()
     # ===== gRPC 设备池（-352 按「出口前缀 + 设备」记账）=====
     grpc_device: GrpcDeviceConfig = GrpcDeviceConfig()
     # ===== gaia-vgate register / validate 请求构造（极验换 vtoken）=====
@@ -1844,14 +1827,13 @@ class _CONFIG:
     # 代理健康状态机 / 重试预算分级（选代理、错误分流、背压都从这里读）
     proxy_health = settings.proxy_health
     proxy_retry = settings.proxy_retry
-    # B 站 web cookie 池 / up 主动态监控 / gRPC 设备池风控参数
+    # B 站 web cookie 池 / gRPC 设备池风控参数
     bili_cookie = settings.bili_cookie
     web_session = settings.web_session
     # 会话池单 session 并发上限：pool_max_clients 为 None 时按 concurrency 汇总计算
     # （见 Settings.web_session_pool_max_clients），SessionPool 优先读这里。
     web_session_max_clients = settings.web_session_pool_max_clients
     crawler_throttle = settings.crawler_throttle
-    space_monitor = settings.space_monitor
     grpc_device = settings.grpc_device
     # gaia register / validate 的请求构造参数（极验换 vtoken 链路）
     gaia_register = settings.gaia_register

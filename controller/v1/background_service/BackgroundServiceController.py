@@ -29,22 +29,12 @@ from Service.BaseCrawler.launcher.scheduler_launcher import (
     GenericCrawlerScheduler,
 )
 from Service.BaseCrawler.plugin.statusPlugin import StatsPlugin
-from Service.GrpcModule.GrpcSrc.监控up动态.bili_dynamic_monitor import (
-    bili_space_monitor,
-)
 from Utils.通用.Common import GLOBAL_SCHEDULER
 from Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver import SQLHelper
 from ApiRoutes import RouterPaths, RouterNames
 from .base import new_router
 
 router = new_router()
-
-
-def start_monitor_tasks(show_log: bool):
-    back_ground_tasks = [
-        asyncio.create_task(bili_space_monitor.main(show_log=show_log))
-    ]
-    return back_ground_tasks
 
 
 #: 控制面强制触发的后台任务引用（避免任务被 GC；完成后自动移除）

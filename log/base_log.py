@@ -21,7 +21,6 @@ class UserMap(StrEnumAutoDoc):
 
     Voucher352_logger = "Voucher352_logger"
     get_rm_following_list_logger = "获取取关对象列表日志"
-    space_monitor_logger = "space_monitor"
     bapi_log = "BAPI日志"
     fastapi = "fastapi"
     MQ_logger = "MQ_logger"
@@ -80,7 +79,6 @@ ipv6_monitor_logger: "Logger" = create_logger(UserMap.ipv6_monitor_logger)
 live_monitor_logger: "Logger" = create_logger(UserMap.live_monitor_logger)
 bapi_log: "Logger" = create_logger(UserMap.bapi_log)
 activeExclimbWuzhi_logger: "Logger" = create_logger(UserMap.activeExclimbWuzhi_logger)
-space_monitor_logger: "Logger" = create_logger(UserMap.space_monitor_logger)
 get_rm_following_list_logger: "Logger" = create_logger(
     UserMap.get_rm_following_list_logger
 )
