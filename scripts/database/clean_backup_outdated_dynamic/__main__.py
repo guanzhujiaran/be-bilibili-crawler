@@ -13,9 +13,9 @@
     python -m scripts.database.clean_backup_outdated_dynamic \
         --jobs archive --tables bilidyndetail --keep-days 10
 
-    # 只导出不删除（先观察几个归档包再开删）
-    # 默认两个 job 都跑，走 run_monthly_backup：含逐分片回读校验 + 执行记录落库
-    python -m scripts.database.clean_backup_outdated_dynamic --no-delete
+    # 默认两个 job 都跑，走 run_monthly_backup：归档校验通过后一律删库
+    # （需要只统计不删除时用 --dry-run）
+    python -m scripts.database.clean_backup_outdated_dynamic
 
 退出码：有校验失败项（文件缺失 / 行数不符 / 未删库）时为 1，便于运维脚本判断。
 """
@@ -57,7 +57,7 @@ _JOB_LOT_DYN_INFO = "lot_dyn_info"
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="dyn_backup：抽奖信息导出 + 冷数据归档（csv.gz），可选删库"
+        description="dyn_backup：抽奖信息导出 + 冷数据归档（csv.gz），校验通过后删库"
     )
     parser.add_argument(
         "--jobs",
@@ -99,9 +99,6 @@ def _parse_args() -> argparse.Namespace:
         "--lot-dyn-days 为兼容旧命令保留的别名",
     )
     parser.add_argument(
-        "--no-delete", action="store_true", help="只导出归档，不删除数据库记录"
-    )
-    parser.add_argument(
         "--dry-run", action="store_true", help="只统计不落盘、不删除"
     )
     return parser.parse_args()
@@ -112,7 +109,6 @@ async def _main() -> None:
     archive_conf = ColdArchiveConf(
         tables=args.tables,
         keep_days_override=args.keep_days,
-        is_delete_after_archive=False if args.no_delete else None,
         is_dry_run=args.dry_run,
         max_months_per_run=args.max_months,
     )

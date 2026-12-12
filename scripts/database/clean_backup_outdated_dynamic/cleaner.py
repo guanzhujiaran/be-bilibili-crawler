@@ -51,7 +51,7 @@ from Service.DataArchive.archive_run_record import (
     ArchiveRunRecordData,
     ArchiveRunRecorder,
 )
-from Service.DataArchive.cold_data_archiver import ColdDataArchiver, resolve_is_delete
+from Service.DataArchive.cold_data_archiver import ColdDataArchiver
 from Service.DataArchive.csv_gz_io import count_csv_gz_rows_async
 from Service.DataArchive.lot_dyn_info_export import LotDynInfoExportJob
 from Utils.推送.PushMe import a_push_error
@@ -135,7 +135,7 @@ async def run_monthly_backup(
     myfastapi_logger.warning(
         f"event=monthly_backup stage=start run_id={run_id} "
         f"root_dir={root_dir} "
-        f"tables={archive_conf.tables} delete_after={archive_conf.is_delete_after_archive} "
+        f"tables={archive_conf.tables} delete={not archive_conf.is_dry_run} "
         f"dry_run={archive_conf.is_dry_run}（归档 IO 已全部下沉线程池）"
     )
 
@@ -192,7 +192,7 @@ async def run_monthly_backup(
 
     problems = await _validate_archive_results(
         archive_results,
-        is_delete=resolve_is_delete(archive_conf),
+        is_delete=not archive_conf.is_dry_run,
         is_dry_run=archive_conf.is_dry_run,
     )
     problems.extend(_validate_lot_dyn_info(lot_dyn_info_result))

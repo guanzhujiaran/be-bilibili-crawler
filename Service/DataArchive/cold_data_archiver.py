@@ -32,7 +32,6 @@ import time
 import zlib
 from collections.abc import Iterator
 
-from CONFIG import settings
 from log.base_log import myfastapi_logger
 from Models.database_archive.cold_data_archive_models import (
     ArchiveFileResult,
@@ -78,25 +77,16 @@ def resolve_month_cutoff_ts(keep_days: int, end_ts: int) -> int:
     return window_boundary_start
 
 
-def resolve_is_delete(conf: ColdArchiveConf | None = None) -> bool:
-    """解析「本轮是否真的删库」：显式参数优先，否则取 `COLD_ARCHIVE_DELETE_AFTER`。
-
-    归档器与上层校验（`cleaner._validate_archive_results`）必须用同一个口径，
-    否则「只导不删」的正常运行会被当成「该删没删」误报。
-    """
-    conf = conf or ColdArchiveConf()
-    if conf.is_delete_after_archive is not None:
-        return conf.is_delete_after_archive
-    return bool(settings.COLD_ARCHIVE_DELETE_AFTER)
-
-
 class ColdDataArchiver:
-    """冷数据导出 / 校验 / 清理的统一入口。"""
+    """冷数据导出 / 校验 / 清理的统一入口。
+
+    归档包回读校验通过后**一律删库**；只有 ``is_dry_run=True`` 时只统计、不落盘、不删除。
+    """
 
     def __init__(self, conf: ColdArchiveConf | None = None):
         self.conf = conf or ColdArchiveConf()
         self.log = myfastapi_logger
-        self.is_delete = resolve_is_delete(self.conf)
+        self.is_delete = not self.conf.is_dry_run
         self.targets = build_default_targets()
 
     # region 对外入口

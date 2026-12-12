@@ -122,7 +122,6 @@ def _build_archiver(root_dir: str, target: BigFieldTarget) -> ColdDataArchiver:
         end_ts=_APR_15,
         tables=[target.table_name],
         keep_days_override=0,
-        is_delete_after_archive=True,
         max_months_per_run=1,
     )
     archiver = ColdDataArchiver(conf)

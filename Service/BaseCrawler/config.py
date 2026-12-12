@@ -12,6 +12,7 @@ from log.base_log import (
     sams_club_logger,
     background_task_logger,
     get_others_lot_logger,
+    live_monitor_logger,
 )
 from Service.BaseCrawler.plugin.base import CrawlerPlugin
 from Service.BaseCrawler.plugin.statusPlugin import (
@@ -320,6 +321,24 @@ class GetOthersLotDynRobotConfig(CrawlerConfig):
     ]
 
 
+class LiveLotteryCrawlerConfig(CrawlerConfig):
+    """直播抽奖爬虫配置（env: LIVE_LOTTERY__*）。
+
+    房间号来自 ``CONFIG.live_lottery.room_ids``；并发从 ``CONFIG.concurrency.live_lottery`` 取。
+    复用直播监控日志通道，不新增日志文件。
+    """
+
+    concurrency_key: str = "live_lottery"
+    worker_max_timeout: int | None = 120
+    # 直播接口按房间轮询，走 slow 车道允许退避等代理池恢复
+    proxy_tier: ProxyTier = ProxyTier.SLOW
+    business_id_fields: List[str] = ["room_id"]
+    logger: Any = live_monitor_logger
+    plugins: List[PluginConfig] = [
+        PluginConfig("stats_plugin", StatsPlugin, {"push_result": True}),
+    ]
+
+
 # ===== 爬虫配置注册表（集中管理，不依赖全局 Settings） =====
 # config 类 -> 默认配置实例。新增爬虫配置时在此登记即可，无需改动 CONFIG.Settings。
 CRAWLER_CONFIG_REGISTRY: dict[type[CrawlerConfig], CrawlerConfig] = {
@@ -332,6 +351,7 @@ CRAWLER_CONFIG_REGISTRY: dict[type[CrawlerConfig], CrawlerConfig] = {
     SamsClubCrawlerConfig: SamsClubCrawlerConfig(),
     SamsClubSPUDetailCrawlerConfig: SamsClubSPUDetailCrawlerConfig(),
     GetOthersLotDynRobotConfig: GetOthersLotDynRobotConfig(),
+    LiveLotteryCrawlerConfig: LiveLotteryCrawlerConfig(),
 }
 
 

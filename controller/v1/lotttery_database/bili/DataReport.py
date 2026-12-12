@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import Query
 
 from ApiRoutes import RouterNames, RouterPaths
@@ -17,6 +19,7 @@ from Models.lottery_database.bili.DataReportModels import (
     DataReportItem,
     DataReportListResp,
 )
+from Service.DataReport.generator import enrich_winner_stats
 from Service.DataReport.sql_helper import report_sql_helper
 from Service.GrpcModule.GrpcSrc.SQLObject.report_models import DataReport
 
@@ -45,10 +48,10 @@ def _to_item(row: DataReport) -> DataReportItem:
 @query_router.get(
     RouterPaths.GET_DATA_REPORT_LIST,
     name=RouterNames.GET_DATA_REPORT_LIST,
-    summary="获取数据报告列表（周报 / 月报）",
+    summary="获取数据报告列表（周报 / 月报 / 年报）",
     response_model=CommonResponseModel[DataReportListResp],
     description="""
-按统计窗口倒序返回周报 / 月报。报告由定时任务按抽奖数据自动生成，
+按统计窗口倒序返回周报 / 月报 / 年报。报告由定时任务按抽奖数据自动生成，
 不含个人作者；详情页支持点赞 / 收藏 / 评论 / 分享。
 GET 查询，前端每次请求附带 t 时间戳防浏览器缓存。
     """,
@@ -63,8 +66,10 @@ async def api_GetDataReportList(
     ),
     t: NoCacheTs = None,
 ):
-    if period_type not in (None, "", "week", "month"):
-        return CommonResponseModel(code=400, msg="period_type 仅支持 week / month", data=None)
+    if period_type not in (None, "", "week", "month", "year"):
+        return CommonResponseModel(
+            code=400, msg="period_type 仅支持 week / month / year", data=None
+        )
     rows, total = await report_sql_helper.list_reports(
         page_num=page_num,
         page_size=page_size,
@@ -95,6 +100,13 @@ async def api_GetDataReportDetail(
     if row is None:
         return CommonResponseModel(code=404, msg="报告不存在", data=None)
     body = row.body or []
+    # 历史报告 stats 里没有 topWinners.prizes / winnerMatrix：读取时按报告窗口补查一次
+    stats = row.stats or {}
+    await enrich_winner_stats(
+        stats,
+        datetime.fromtimestamp(int(row.period_start)),
+        datetime.fromtimestamp(int(row.period_end)),
+    )
     return CommonResponseModel(
         data=DataReportDetail(
             **_to_item(row).model_dump(),
@@ -106,6 +118,6 @@ async def api_GetDataReportDetail(
                 for block in body
                 if isinstance(block, dict)
             ],
-            stats=row.stats or {},
+            stats=stats,
         )
     )

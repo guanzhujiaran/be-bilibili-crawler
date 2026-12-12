@@ -2,6 +2,7 @@ from bili_common.models import StrEnumAutoDoc
 import math
 import os
 from dataclasses import dataclass
+from typing import Literal
 from fake_useragent import UserAgent
 from pydantic import BaseModel, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -52,6 +53,7 @@ class ConcurrencyConfig(BaseModel):
     reserve: int = 1  # 预约抽奖（串行：接口要求顺序执行）
     topic: int = 1  # 话题抽奖（串行）
     lottery_api: int = 1  # 抽奖 API（LotteryApiRobot 的 DYN/RESERVE 两个实例共用）
+    live_lottery: int = 1  # 直播抽奖（按房间串行，降低风控压力）
     refresh_lot_db: int = 1  # 刷新抽奖库（串行，避免与采集抢 DB）
     sams_club: int = 1  # 山姆分类
     sams_club_spu: int = 1  # 山姆 SPU 详情
@@ -363,6 +365,28 @@ class GetOthersLotDynConfig(BaseModel):
         693445761,
         7538278,
     ]
+
+
+class LiveLotteryConfig(BaseModel):
+    """直播抽奖爬虫配置（env: LIVE_LOTTERY__ROOM_IDS 等）。
+
+    房间号为空时爬虫不产生任何任务，不会发请求。
+    """
+
+    room_ids: list[int] = Field(
+        default_factory=list,
+        description="待采集的直播间 room_id 列表，如 LIVE_LOTTERY__ROOM_IDS='[12345,67890]'",
+    )
+    need_guard: bool = Field(default=True, description="getLotteryInfo 的 need_guard 参数")
+    redis_key_prefix: str = "live_lottery:snapshot:"
+    cron: str = "*/30 * * * *"
+    interval_seconds: int = 30 * 60
+    # 抽奖没有全站 id 列表：room_source=manual 用 room_ids；area 则按分区分页自动发现房间。
+    room_source: Literal["manual", "area"] = "manual"
+    max_pages_per_area: int = 5
+    room_page_size: int = 30
+    room_sort_type: str = "online"
+    max_areas: int = 0  # 0 = 全部分区；>0 只扫前 N 个分区（灰度用）
 
 
 class CrawlerPushConfig(BaseModel):
@@ -1437,6 +1461,9 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # ===== 第三方抽奖动态获取 =====
     get_others_lot: GetOthersLotDynConfig = GetOthersLotDynConfig()
 
+    # ===== 直播抽奖（金宝箱 / 天选时刻 / 红包）=====
+    live_lottery: LiveLotteryConfig = LiveLotteryConfig()
+
     # ===== 运行期可变状态目录（不入库，落本地文件）=====
     # 目前用于：
     # - 爬虫推送开关（crawler_push_switch.json）：接口改完立即生效、重启后保留；
@@ -1502,8 +1529,11 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     COLD_ARCHIVE_KEEP_DAYS_LOTDYNINFO: int = 180
     COLD_ARCHIVE_KEEP_DAYS_LOTDYNINFO_RAW: int = 180
     COLD_ARCHIVE_KEEP_DAYS_LOTUSERSPACERESP: int = 180
-    # 归档文件校验通过后是否真的删库（0=只归档不删，1=归档后删）。先在 0 观察几轮再开。
-    COLD_ARCHIVE_DELETE_AFTER: int = 1
+    # 直播抽奖（t_live_lottery）：按 lottery_type+lottery_id 保存的抽奖快照，
+    # 与动态同一套 180 天窗口；按 first_seen_at 切月归档，归档校验通过后删库。
+    COLD_ARCHIVE_KEEP_DAYS_LIVE_LOTTERY: int = 180
+    # 归档文件校验通过后一律删库；不再提供「只归档不删」的配置开关，
+    # 需要观察时用手动入口的 --dry-run（只统计、不落盘、不删除）。
     # 归档开跑前要求 DYN_BACKUP_DIR 所在磁盘的最小剩余空间（GB）。
     # 首次月度运行会一次性补十几个月（生产约 26GB 原始数据、压缩后 2~4GB），
     # 空间不足时宁可整轮不跑（ERROR + 告警），也不要写出半截大包把盘写满：
@@ -1829,6 +1859,7 @@ class _CONFIG:
     proxy_retry = settings.proxy_retry
     # B 站 web cookie 池 / gRPC 设备池风控参数
     bili_cookie = settings.bili_cookie
+    live_lottery = settings.live_lottery
     web_session = settings.web_session
     # 会话池单 session 并发上限：pool_max_clients 为 None 时按 concurrency 汇总计算
     # （见 Settings.web_session_pool_max_clients），SessionPool 优先读这里。

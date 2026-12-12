@@ -24,6 +24,7 @@ from Service.BaseCrawler.config import (
     DynDetailScrapyConfig,
     GetOthersLotDynRobotConfig,
     GetRmFollowingListV2Config,
+    LiveLotteryCrawlerConfig,
     LotteryApiRobotConfig,
     RefreshBiliLotDatabaseConfig,
     ReserveScrapyRobotConfig,
@@ -52,6 +53,7 @@ EXPECTED_TIERS = {
     SamsClubCrawlerConfig: ProxyTier.SLOW,
     SamsClubSPUDetailCrawlerConfig: ProxyTier.SLOW,
     GetOthersLotDynRobotConfig: ProxyTier.SLOW,
+    LiveLotteryCrawlerConfig: ProxyTier.SLOW,
 }
 
 

@@ -101,6 +101,8 @@ class RouterPaths(StrEnumAutoDoc):
     GET_OFFICIAL_LOTTERY = "/GetOfficialLottery"  # 获取官方抽奖
     GET_CHARGE_LOTTERY = "/GetChargeLottery"  # 获取充电抽奖
     GET_LIVE_LOTTERY = "/GetLiveLottery"  # 获取直播抽奖
+    GET_LIVE_LOTTERY_LIST = "/GetLiveLotteryList"  # 直播抽奖落库列表（金宝箱/天选/红包/人气红包）
+    GET_LIVE_LOTTERY_STATS = "/GetLiveLotteryStats"  # 直播抽奖落库分类统计
     GET_TOPIC_LOTTERY = "/GetTopicLottery"  # 获取话题抽奖
     GET_ALL_LOTTERY = "/GetAllLottery"  # 获取所有抽奖
     GET_SINGLE_SCRAPY_STATUS = "/GetSingleScrapyStatus"  # 查询单个爬虫状态（按参数）
@@ -211,6 +213,8 @@ class RouterPaths(StrEnumAutoDoc):
     LLM_CONFIG_EXPORT = "/llm/config/export"
     # 拉取上游 `/models` 模型列表（管理端「获取模型列表」按钮，内部接口）
     LLM_MODELS = "/llm/models"
+    # 前端预渲染 API 目标（与 LLM 配置同目录持久化，管理端代理后写入）
+    PRERENDER_CONFIG = "/prerender/config"
     LLM_CONFIG_ITEM = "/llm/config/{index}"  # 云端LLM配置单条：按索引读取/更新/删除
 
 
@@ -239,6 +243,8 @@ class RouterNames(StrEnumAutoDoc):
     GET_OFFICIAL_LOTTERY = "get_official_lottery"  # 获取官方抽奖
     GET_CHARGE_LOTTERY = "get_charge_lottery"  # 获取充电抽奖
     GET_LIVE_LOTTERY = "get_live_lottery"  # 获取直播抽奖
+    GET_LIVE_LOTTERY_LIST = "get_live_lottery_list"  # 直播抽奖落库列表
+    GET_LIVE_LOTTERY_STATS = "get_live_lottery_stats"  # 直播抽奖落库分类统计
     GET_TOPIC_LOTTERY = "get_topic_lottery"  # 获取话题抽奖
     GET_ALL_LOTTERY = "get_all_lottery"  # 获取所有抽奖
     GET_ALL_LOT_SCRAPY_STATUS = "get_all_lot_scrapy_status"  # 获取所有爬虫状态
@@ -342,6 +348,8 @@ class RouterNames(StrEnumAutoDoc):
     TEST_LLM_CONFIG = "test_llm_config"  # 单实例连通性测试（最小 completion 探测）
     EXPORT_LLM_CONFIG = "export_llm_config"  # 导出完整配置（token 明文，内部接口）
     GET_LLM_MODELS = "get_llm_models"  # 拉取上游模型列表（管理端下拉候选）
+    GET_PRERENDER_CONFIG = "get_prerender_config"  # 读取前端预渲染 API 目标
+    SET_PRERENDER_CONFIG = "set_prerender_config"  # 保存前端预渲染 API 目标
 
 
 class RouterModule(StrEnumAutoDoc):

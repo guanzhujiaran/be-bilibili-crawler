@@ -47,12 +47,14 @@ class ColdArchiveTables:
     OTHER_LOT_DYN_INFO = "t_lotdyninfo"
     OTHER_LOT_DYN_INFO_RAW = "t_lotdyninfo_raw"
     LOT_USER_SPACE_RESP = "t_lotuserspaceresp"
+    LIVE_LOTTERY = "t_live_lottery"
 
     ALL: tuple[str, ...] = (
         BILI_DYN_DETAIL,
         OTHER_LOT_DYN_INFO,
         OTHER_LOT_DYN_INFO_RAW,
         LOT_USER_SPACE_RESP,
+        LIVE_LOTTERY,
     )
 
 
@@ -121,9 +123,6 @@ class ColdArchiveConf(CustomBaseModel):
     )
     keep_days_override: int | None = Field(
         default=None, description="覆盖所有表的保留天数，None 表示各表用各自配置"
-    )
-    is_delete_after_archive: bool | None = Field(
-        default=None, description="归档校验通过后是否删库，None 表示取配置默认值"
     )
     is_dry_run: bool = Field(
         default=False, description="只统计不落盘、不删除，用于上线前核对数据量"

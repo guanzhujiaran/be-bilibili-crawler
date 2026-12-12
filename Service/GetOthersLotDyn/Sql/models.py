@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     TIMESTAMP,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.mysql import TINYINT
@@ -226,3 +227,62 @@ class TLotExtraInfo(Base):
         comment="LLM判断时间",
     )
     created_at = mapped_column(TIMESTAMP, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class TLiveLottery(Base):
+    """直播抽奖表（biliopusdb） — 按「抽奖类型 + 抽奖 id」唯一保存。
+
+    抽奖 id 来源：
+    - 金宝箱：``activity_id``
+    - 天选时刻：``LiveAnchorLottery.id``
+    - 普通红包：``LiveRoomRedPacketLotteryInfo.id``
+    - 人气红包：``lot_id``
+
+    ``id`` 自增主键只服务冷归档的 keyset 分页；业务唯一性由
+    ``(lottery_type, lottery_id)`` 保证。``first_seen_at`` 是冷归档切分字段，
+    upsert 时不允许更新，否则冷热分片会随采集漂移。
+    """
+
+    __tablename__ = "t_live_lottery"
+    __table_args__ = (
+        UniqueConstraint(
+            "lottery_type", "lottery_id", name="uk_live_lottery_type_id"
+        ),
+        Index("idx_live_lottery_first_seen_at", "first_seen_at"),
+        Index("idx_live_lottery_room_id", "room_id"),
+    )
+
+    id = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    lottery_type = mapped_column(
+        String(32), nullable=False, comment="gold_box/anchor/red_pocket/popular_red_pocket"
+    )
+    lottery_id = mapped_column(BigInteger, nullable=False, comment="抽奖 id")
+    room_id = mapped_column(
+        BigInteger, nullable=False, server_default=text("0"), comment="直播间 id"
+    )
+    title = mapped_column(Text, comment="金宝箱标题 / 天选奖品名")
+    status = mapped_column(Integer, server_default=text("0"), comment="抽奖状态")
+    start_time = mapped_column(
+        BigInteger, server_default=text("0"), comment="开始时间（秒级时间戳，未知=0）"
+    )
+    end_time = mapped_column(
+        BigInteger, server_default=text("0"), comment="结束时间（秒级时间戳，未知=0）"
+    )
+    gift_id = mapped_column(BigInteger, server_default=text("0"))
+    gift_name = mapped_column(Text)
+    award_name = mapped_column(Text)
+    sender_uid = mapped_column(BigInteger, server_default=text("0"))
+    sender_name = mapped_column(Text)
+    raw_json = mapped_column(
+        JSON(none_as_null=True), comment="该抽奖条目的完整模型 JSON"
+    )
+    first_seen_at = mapped_column(
+        TIMESTAMP,
+        server_default=text("CURRENT_TIMESTAMP"),
+        comment="首次入库时间（冷归档切分字段，upsert 不更新）",
+    )
+    last_seen_at = mapped_column(
+        TIMESTAMP,
+        server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"),
+        comment="最近一次采集时间",
+    )

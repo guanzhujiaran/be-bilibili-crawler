@@ -87,6 +87,13 @@ from Utils.网关.gateway_auth import require_gateway_login, GatewayUserInfo
 from ApiRoutes import RouterPaths, RouterNames
 from fastapi import BackgroundTasks
 from sqlalchemy import select
+from Models.lottery_database.bili.LiveLotteryModels import (
+    LiveLotteryItem,
+    LiveLotteryStatsResp,
+    LiveLotteryType,
+    LiveLotteryTypeStat,
+)
+from Service.GetOthersLotDyn.Sql.live_lottery_query import live_lottery_read_helper
 from Service.GetOthersLotDyn.Sql.sql_helper import SqlHelper
 from Service.GetOthersLotDyn.Sql.models import TLotExtraInfo
 from Models.lottery_database.redisModel.biliRedisModel import (
@@ -449,6 +456,130 @@ async def api_GetLiveLottery(
     )
     return CommonResponseModel(
         data=ResponsePaginationItems[LiveLotteryResp](items=result_items, total=total)
+    )
+
+
+# ==================== 直播抽奖落库数据（t_live_lottery）====================
+
+# 分类统计的固定展示顺序：与前端筛选标签顺序一致
+_LIVE_LOTTERY_TYPE_ORDER = (
+    LiveLotteryType.GOLD_BOX.value,
+    LiveLotteryType.ANCHOR.value,
+    LiveLotteryType.RED_POCKET.value,
+    LiveLotteryType.POPULAR_RED_POCKET.value,
+)
+_LIVE_LOTTERY_SORT_KEYS = ("id", "start_time", "end_time", "first_seen_at", "last_seen_at")
+
+
+def _live_lottery_ts(value) -> int:
+    """TIMESTAMP → 秒级 int（未知为 0），与契约层统一时间形态保持一致。"""
+    return int(value.timestamp()) if value is not None else 0
+
+
+def _to_live_lottery_item(row) -> LiveLotteryItem:
+    """``t_live_lottery`` 行 → 对外条目。"""
+    return LiveLotteryItem(
+        id=int(row.id),
+        lottery_type=str(row.lottery_type),
+        lottery_id=int(row.lottery_id or 0),
+        room_id=int(row.room_id or 0),
+        title=row.title,
+        status=int(row.status or 0),
+        start_time=int(row.start_time or 0),
+        end_time=int(row.end_time or 0),
+        gift_id=int(row.gift_id or 0),
+        gift_name=row.gift_name,
+        award_name=row.award_name,
+        sender_uid=int(row.sender_uid or 0),
+        sender_name=row.sender_name,
+        first_seen_at=_live_lottery_ts(row.first_seen_at),
+        last_seen_at=_live_lottery_ts(row.last_seen_at),
+    )
+
+
+@query_router.get(
+    RouterPaths.GET_LIVE_LOTTERY_LIST,
+    name=RouterNames.GET_LIVE_LOTTERY_LIST,
+    summary="获取直播抽奖落库列表（金宝箱 / 天选时刻 / 红包 / 人气红包）",
+    response_model=CommonResponseModel[ResponsePaginationItems[LiveLotteryItem]],
+    description="""分页返回爬虫按直播间采集并写入 biliopusdb.t_live_lottery 的记录，
+按 lottery_type + lottery_id 去重，支持按类型 / 房间 / 状态 / 关键词筛选。
+GET 查询，前端每次请求附带 t 时间戳防浏览器缓存。""",
+)
+@cache(expire=180, key_builder=lottery_query_cache_key)
+async def api_GetLiveLotteryList(
+    page_num: int = Query(default=1, ge=1, description="页码，从 1 开始"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量，最大 100"),
+    lottery_type: Optional[str] = Query(
+        default=None,
+        description="抽奖类型: gold_box / anchor / red_pocket / popular_red_pocket，不传为全部",
+    ),
+    room_id: Optional[int] = Query(default=None, ge=0, description="直播间 id"),
+    status: Optional[int] = Query(default=None, description="抽奖状态（按类型语义不同）"),
+    keyword: Optional[str] = Query(
+        default=None, max_length=100, description="关键词（标题 / 礼物 / 奖品 / 发送者）"
+    ),
+    sort_by: str = Query(
+        default="last_seen_at", description="排序字段: id/start_time/end_time/first_seen_at/last_seen_at"
+    ),
+    sort_order: str = Query(default="desc", description="排序方向: asc/desc"),
+    t: NoCacheTs = None,
+):
+    if lottery_type not in (None, "", *_LIVE_LOTTERY_TYPE_ORDER):
+        return CommonResponseModel(
+            code=400,
+            msg="lottery_type 仅支持 gold_box / anchor / red_pocket / popular_red_pocket",
+            data=None,
+        )
+    if sort_by not in _LIVE_LOTTERY_SORT_KEYS or sort_order not in ("asc", "desc"):
+        return CommonResponseModel(
+            code=400,
+            msg=f"sort_by 仅支持 {'/'.join(_LIVE_LOTTERY_SORT_KEYS)}，sort_order 仅支持 asc/desc",
+            data=None,
+        )
+
+    rows, total = await live_lottery_read_helper.list_items(
+        page_num=page_num,
+        page_size=page_size,
+        lottery_type=lottery_type or None,
+        room_id=room_id,
+        status=status,
+        keyword=keyword,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
+    return CommonResponseModel(
+        data=ResponsePaginationItems[LiveLotteryItem](
+            items=[_to_live_lottery_item(row) for row in rows],
+            total=total,
+        )
+    )
+
+
+@query_router.get(
+    RouterPaths.GET_LIVE_LOTTERY_STATS,
+    name=RouterNames.GET_LIVE_LOTTERY_STATS,
+    summary="获取直播抽奖落库分类统计",
+    response_model=CommonResponseModel[LiveLotteryStatsResp],
+    description="返回 t_live_lottery 按抽奖类型聚合的记录数，供前端筛选标签展示数量。",
+)
+@cache(expire=180, key_builder=lottery_query_cache_key)
+async def api_GetLiveLotteryStats(t: NoCacheTs = None):
+    stats, total = await live_lottery_read_helper.stats_by_type()
+    stats_map = dict(stats)
+    # 固定四类顺序在前，未知类型（历史脏数据）按名称追加在后
+    ordered_types = list(_LIVE_LOTTERY_TYPE_ORDER) + sorted(
+        set(stats_map) - set(_LIVE_LOTTERY_TYPE_ORDER)
+    )
+    return CommonResponseModel(
+        data=LiveLotteryStatsResp(
+            rows=[
+                LiveLotteryTypeStat(lottery_type=key, total=stats_map.get(key, 0))
+                for key in ordered_types
+            ],
+            total=total,
+            generated_at=int(time.time()),
+        )
     )
 
 

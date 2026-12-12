@@ -19,6 +19,7 @@ from Service.GetOthersLotDyn.core.robot import get_others_lot_dyn_robot
 from Service.opus新版官方抽奖.bili_lottery_api.refresh_bili_lot_database import (
     refresh_bili_lot_database_crawler,
 )
+from Service.LiveLottery.crawler import live_lottery_crawler
 from Service.BackgroundService.DailyReportCrawler import crawler_stuck_checker
 from Models.v1.background_service.background_service_model import BackgroundServiceName
 from CONFIG import settings
@@ -53,6 +54,16 @@ async def run_monthly_data_report() -> None:
     report_id = await generate_monthly_report()
     myfastapi_logger.info(
         f"event=data_report_generated type=month report_id={report_id}"
+    )
+
+
+async def run_yearly_data_report() -> None:
+    """数据年报：聚合上一个完整自然年的数据并落库。"""
+    from Service.DataReport.generator import generate_yearly_report
+
+    report_id = await generate_yearly_report()
+    myfastapi_logger.info(
+        f"event=data_report_generated type=year report_id={report_id}"
     )
 
 
@@ -98,6 +109,7 @@ class BackgroundService:
     REFRESH_BILI_LOTDATA_DATABASE: GenericCrawlerScheduler | None = None
     LOTTERY_API_ROBOT_DYN_SCHEDULER: GenericCrawlerScheduler | None = None
     LOTTERY_API_ROBOT_RESERVE_SCHEDULER: GenericCrawlerScheduler | None = None
+    LIVE_LOTTERY_SCHEDULER: GenericCrawlerScheduler | None = None
     GMFLV2_SCHEDULER: GenericCrawlerScheduler | None = None
 
     def __init__(self):
@@ -251,6 +263,15 @@ class BackgroundService:
             crawler_name=BackgroundServiceName.LOTTERY_API_ROBOT_RESERVE_SCHEDULER.value,
             run_on_startup=True,
         )
+        # 直播抽奖（金宝箱 / 天选时刻 / 红包）：房间号来自 LIVE_LOTTERY__ROOM_IDS，
+        # 空列表时不产生任务；复用 B 站 Cookie 池与代理池。
+        self.LIVE_LOTTERY_SCHEDULER = GenericCrawlerScheduler(
+            crawler=live_lottery_crawler,
+            cron_expr=settings.live_lottery.cron,
+            default_interval_seconds=settings.live_lottery.interval_seconds,
+            crawler_name=BackgroundServiceName.LIVE_LOTTERY_SCHEDULER.value,
+            run_on_startup=True,
+        )
         self.GMFLV2_SCHEDULER = GenericCrawlerScheduler(
             crawler=gmflv2,
             cron_expr="0 7 * * *",
@@ -275,6 +296,14 @@ class BackgroundService:
             cron_expr="0 9 1 * *",
             default_interval_seconds=27 * 86400,
             crawler_name=BackgroundServiceName.DATA_REPORT_MONTHLY.value,
+            run_on_startup=False,
+        )
+        # 年报：每年 1 月 1 日 10:00，统计上一个完整自然年
+        self.DATA_REPORT_YEARLY = BaseScheduler(
+            func=run_yearly_data_report,
+            cron_expr="0 10 1 1 *",
+            default_interval_seconds=365 * 86400,
+            crawler_name=BackgroundServiceName.DATA_REPORT_YEARLY.value,
             run_on_startup=False,
         )
 

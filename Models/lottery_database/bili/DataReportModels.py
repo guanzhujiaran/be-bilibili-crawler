@@ -29,7 +29,7 @@ class DataReportItem(BaseModel):
     """报告列表项（卡片用）。"""
 
     reportId: int = Field(description="报告主键（互动资源 bizId）")
-    periodType: str = Field(description="报告粒度：week / month")
+    periodType: str = Field(description="报告粒度：week / month / year")
     periodStart: int = Field(description="统计窗口开始（Unix 秒，含）")
     periodEnd: int = Field(description="统计窗口结束（Unix 秒，不含）")
     title: str = Field(description="报告标题")

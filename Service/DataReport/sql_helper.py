@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.orm import load_only
 
 from CONFIG import CONFIG
 from Service.GrpcModule.GrpcSrc.SQLObject.report_models import DataReport
@@ -78,6 +79,19 @@ class ReportSqlHelper(SqlHelperBase):
                 (
                     await session.execute(
                         select(DataReport)
+                        # 列表只需要卡片字段：body / stats 是可到 MB 级的 JSON，
+                        # 带进 ORDER BY 的 filesort 会触发 MySQL「Out of sort memory」
+                        .options(
+                            load_only(
+                                DataReport.report_id,
+                                DataReport.period_type,
+                                DataReport.period_start,
+                                DataReport.period_end,
+                                DataReport.title,
+                                DataReport.summary,
+                                DataReport.created_at,
+                            )
+                        )
                         .where(*conditions)
                         .order_by(
                             DataReport.period_start.desc(),

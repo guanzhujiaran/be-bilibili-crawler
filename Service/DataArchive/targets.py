@@ -23,6 +23,7 @@ from sqlalchemy import JSON, Text, cast, delete, func, inspect, select
 
 from CONFIG import settings
 from Service.GetOthersLotDyn.Sql.models import (
+    TLiveLottery,
     TLotdyninfo,
     TLotdyninfoRaw,
     TLotmaininfo,
@@ -347,6 +348,28 @@ class LotUserSpaceRespArchiveTarget(BaseColdArchiveTarget):
         return min(candidates) if candidates else None
 
 
+class LiveLotteryArchiveTarget(BaseColdArchiveTarget):
+    """biliopusdb 库 · 直播抽奖表（按「抽奖类型 + 抽奖 id」唯一）。
+
+    ``first_seen_at`` 是首次入库时间，upsert 不会更新它，所以冷热分片稳定；
+    ``id`` 自增主键随插入推进，满足归档器的 keyset 翻页前提。
+    """
+
+    table_name: ClassVar[str] = "t_live_lottery"
+    db_alias: ClassVar[str] = "biliopusdb"
+    model: ClassVar[type] = TLiveLottery
+    key_column_name: ClassVar[str] = "first_seen_at"
+
+    def get_default_keep_days(self) -> int:
+        return settings.COLD_ARCHIVE_KEEP_DAYS_LIVE_LOTTERY
+
+    def ts_to_key(self, ts: int) -> datetime.datetime:
+        return datetime.datetime.fromtimestamp(ts)
+
+    def key_to_ts(self, key: datetime.datetime) -> int:
+        return int(key.timestamp())
+
+
 def build_default_targets() -> list[BaseColdArchiveTarget]:
     """构建全部可归档表（顺序即执行顺序）。
 
@@ -358,4 +381,5 @@ def build_default_targets() -> list[BaseColdArchiveTarget]:
         OtherLotDynRawArchiveTarget(OtherLotSqlHelper),
         OtherLotDynArchiveTarget(OtherLotSqlHelper),
         LotUserSpaceRespArchiveTarget(OtherLotSqlHelper),
+        LiveLotteryArchiveTarget(OtherLotSqlHelper),
     ]

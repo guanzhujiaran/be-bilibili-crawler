@@ -12,6 +12,11 @@ from controller.common.base import new_router
 from log.base_log import myfastapi_logger
 from Models.lottery_database.bili.LotteryDataModels import reserveInfo
 from Service.GetOthersLotDyn import get_others_lot_dyn
+from Service.prerender_config_store import (
+    PrerenderConfig,
+    load_persisted as load_prerender_config,
+    save_persisted as save_prerender_config,
+)
 from Service.llm_service import (
     create_llm_api,
     delete_llm_api,
@@ -194,6 +199,33 @@ async def _run_llm_config_write_op(op):
 )
 async def api_list_llm_config():
     return _run_llm_config_op(get_llm_configs)
+
+
+# ===== 前端预渲染配置（与 LLM 配置同目录持久化，内部接口，网关不转发）=====
+
+
+@router.get(
+    RouterPaths.PRERENDER_CONFIG,
+    name=RouterNames.GET_PRERENDER_CONFIG,
+    response_model=dict,
+    description="读取前端构建期 SSR 取数目标（runtime/prerender_config.json）。",
+)
+async def api_get_prerender_config():
+    return load_prerender_config().model_dump()
+
+
+@router.put(
+    RouterPaths.PRERENDER_CONFIG,
+    name=RouterNames.SET_PRERENDER_CONFIG,
+    response_model=dict,
+    description="保存前端构建期 SSR 取数目标（空串表示使用构建默认值）。",
+)
+async def api_set_prerender_config(config: PrerenderConfig = Body(...)):
+    try:
+        save_prerender_config(config)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return load_prerender_config().model_dump()
 
 
 @router.get(
