@@ -13,6 +13,7 @@ from Service.GetOthersLotDyn import (
     get_others_lot_dyn as other_lot_class,
 )
 from Service.GrpcModule.GrpcSrc.getDynDetail import dyn_detail_scrapy
+from Service.LiveLottery.crawler import live_lottery_crawler
 
 
 def _proxy_block_fields(robot) -> dict:
@@ -58,6 +59,7 @@ def get_scrapy_status(
         "other_dyn",
         "refresh_bili_official",
         "refresh_bili_reserve",
+        "live_lottery",
     ],
 ) -> TypeScrapyStatus:
     match scrapy_type:
@@ -137,3 +139,6 @@ def get_scrapy_status(
             else:
                 # 同上：进度计数器未初始化时返回默认状态，保证 data 字段存在
                 return ProgressStatusResp()
+        case "live_lottery":
+            # 直播抽奖走通用 StatsPlugin，字段结构与动态 / 话题 / 预约爬虫一致
+            return live_lottery_crawler.stats_plugin or ProgressStatusResp()

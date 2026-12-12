@@ -47,6 +47,7 @@ class ScrapyTypeEnum(StrEnumAutoDoc):
     OTHER_DYN = "other_dyn"
     REFRESH_BILI_OFFICIAL = "refresh_bili_official"
     REFRESH_BILI_RESERVE = "refresh_bili_reserve"
+    LIVE_LOTTERY = "live_lottery"
 
 
 class ProgressStatusResp(CustomBaseModel):
@@ -138,3 +139,4 @@ class AllLotScrapyStatusResp(CustomBaseModel):
     other_space_scrapy_status: TypeScrapyStatus
     dyn_scrapy_status: TypeScrapyStatus
     topic_scrapy_status: TypeScrapyStatus
+    live_lottery_scrapy_status: TypeScrapyStatus

@@ -42,7 +42,7 @@ def get_single_scrapy_status(
 
     :param scrapy_name: 爬虫类型，必须是 ScrapyTypeEnum 中的合法值
         （dyn / topic / reserve / other_space / other_dyn /
-         refresh_bili_official / refresh_bili_reserve）
+         refresh_bili_official / refresh_bili_reserve / live_lottery）
     :return: 对应爬虫的状态信息
     """
     return CommonResponseModel(data=get_scrapy_status(scrapy_name.value))
@@ -63,5 +63,6 @@ def get_all_scrapy_status():
             other_space_scrapy_status=get_scrapy_status("other_space"),
             dyn_scrapy_status=get_scrapy_status("dyn"),
             topic_scrapy_status=get_scrapy_status("topic"),
+            live_lottery_scrapy_status=get_scrapy_status("live_lottery"),
         )
     )

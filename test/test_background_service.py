@@ -44,6 +44,7 @@ class TestScrapyStatus:
             "other_dyn",
             "refresh_bili_official",
             "refresh_bili_reserve",
+            "live_lottery",
         ]
         for scrapy_name in valid_types:
             response = await client.get(
