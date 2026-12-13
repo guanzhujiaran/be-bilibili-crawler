@@ -33,23 +33,39 @@ class ProxyAttemptState:
 
     仅记录「本任务最近失败过的代理串」，供下一次选代理时排除，
     这样 fast 档「换 2 轮代理」才是真的换，而不是反复命中同一个坏代理。
+
+    另外记录「本任务是否已经直接取用过一条 cold（未验证）代理」：cold 探活
+    失败率极高，单次请求最多换一次 cold，避免重试预算被同一批坏代理连续吃光。
     """
 
-    __slots__ = ("_excluded",)
+    __slots__ = ("_excluded", "_cold_used")
 
     def __init__(self, history: int = _PROXY_EXCLUDE_HISTORY) -> None:
         self._excluded: deque[str] = deque(maxlen=max(1, history))
+        self._cold_used = False
 
     @property
     def excluded(self) -> frozenset[str]:
         return frozenset(self._excluded)
 
+    @property
+    def cold_used(self) -> bool:
+        """本任务是否已经取用过一条 cold 代理（用过后不再掺 cold）。"""
+        return self._cold_used
+
     def note_failed(self, proxy_key: str | None) -> None:
         if proxy_key:
             self._excluded.append(proxy_key)
 
+    def note_cold_used(self) -> None:
+        self._cold_used = True
+
     def begin_round(self) -> None:
-        """进入新一轮代理：清空排除名单（新一轮允许重试之前的代理）。"""
+        """进入新一轮代理：清空排除名单（新一轮允许重试之前的代理）。
+
+        **不清** ``cold_used``：cold 探活按任务计，一次任务只赌一条 cold，
+        跨轮次（含 fast→slow 降档）都不再重复取用 cold。
+        """
         self._excluded.clear()
 
 

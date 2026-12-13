@@ -12,11 +12,20 @@ from CONFIG import CONFIG, settings
 from Models.database_archive.cold_data_archive_models import ColdArchiveTables
 from Service.DataArchive.targets import LiveLotteryArchiveTarget
 from Service.GetOthersLotDyn.Sql.models import TLiveLottery
-from Service.GrpcModule.Models.CustomRequestErrorModel import Request352Error
-from Service.LiveLottery.client import BiliApiRiskError, LiveLotteryClient
+from Service.GrpcModule.Models.CustomRequestErrorModel import (
+    Request352Error,
+    RequestProxyUnavailableError,
+)
+from Service.LiveLottery.client import (
+    BiliApiError,
+    BiliApiRiskError,
+    LiveLotteryClient,
+)
 from Service.LiveLottery.crawler import LiveLotteryParams, live_lottery_crawler
 from Service.LiveLottery.models import (
+    AnchorLottery,
     BiliEnvelope,
+    LiveAreaListData,
     LiveAreaRef,
     LotteryInfoData,
     LotterySnapshot,
@@ -85,6 +94,42 @@ def test_parse_lottery_info_covers_three_kinds() -> None:
     assert snapshot.popular_red_packets[0].wait_num == 7
 
 
+def test_parse_lottery_info_allows_null_popularity() -> None:
+    """Web 端无人气红包时 popularity_red_pocket=null，不能因此解析失败。"""
+    payload = {
+        "code": 0,
+        "data": {
+            "activity_box": None,
+            "anchor": None,
+            "red_pocket": None,
+            "popularity_red_pocket": None,
+        },
+    }
+    envelope = BiliEnvelope[LotteryInfoData].model_validate(payload)
+    assert envelope.ok
+    assert envelope.data is not None
+    assert envelope.data.popular_red_packets == []
+    assert envelope.data.has_any() is False
+
+
+def test_parse_lottery_info_allows_null_nested_lists() -> None:
+    """Web 端嵌套列表字段也可能为 null（award_users / typeB）。"""
+    payload = {
+        "code": 0,
+        "data": {
+            "activity_box": {"activity_id": 1, "typeB": None},
+            "anchor": {"id": 2, "award_name": "周边", "award_users": None},
+            "popularity_red_pocket": None,
+        },
+    }
+    envelope = BiliEnvelope[LotteryInfoData].model_validate(payload)
+    assert envelope.data is not None
+    assert envelope.data.gold_box is not None
+    assert envelope.data.gold_box.rounds == []
+    assert envelope.data.anchor is not None
+    assert envelope.data.anchor.award_users == []
+
+
 @pytest.mark.asyncio
 async def test_client_uses_cookie_pool_and_proxy() -> None:
     payload = json.loads(LOTTERY_PAYLOAD)
@@ -127,12 +172,15 @@ async def test_risk_control_is_error_not_empty_data() -> None:
 
 @pytest.mark.asyncio
 async def test_crawler_generates_room_tasks_from_config() -> None:
+    original_source = CONFIG.live_lottery.room_source
     original = CONFIG.live_lottery.room_ids
+    CONFIG.live_lottery.room_source = "manual"
     CONFIG.live_lottery.room_ids = [12345, 67890]
     try:
         params = [item async for item in live_lottery_crawler.key_params_gen()]
     finally:
         CONFIG.live_lottery.room_ids = original
+        CONFIG.live_lottery.room_source = original_source
     assert [item.room_id for item in params] == [12345, 67890]
     assert isinstance(params[0], LiveLotteryParams)
 
@@ -145,7 +193,7 @@ async def test_client_discovers_areas_and_rooms() -> None:
     }
     rooms_payload = {
         "code": 0,
-        "data": {"list": [{"roomid": 12345, "uid": 999, "title": "直播间"}, {"roomid": 0}], "has_more": 0},
+        "data": [{"roomid": 12345, "uid": 999, "title": "直播间"}, {"roomid": 0}],
     }
     request = AsyncMock(side_effect=[areas_payload, rooms_payload])
     with (
@@ -173,6 +221,215 @@ async def test_client_discovers_areas_and_rooms() -> None:
         ("page", 1),
         ("page_size", 30),
     )
+
+
+@pytest.mark.asyncio
+async def test_client_area_rooms_parses_real_bare_array_response() -> None:
+    """回归（2026-12-13 生产）：``getRoomList`` 的 ``data`` 是裸数组，没有 list/has_more。
+
+    生产现场报错 ``BiliEnvelope[LiveRoomListData]`` ValidationError：模型按
+    ``{"list": [...], "has_more": 0}`` 建模，真实响应却是 ``data: [{roomid, ...}]``，
+    导致 area 模式的任务生成器直接异常。这里用真实响应字段做回归。
+    """
+    rooms_payload = {
+        "code": 0,
+        "msg": "success",
+        "data": [
+            {
+                "roomid": 1963694675,
+                "uid": 32831913,
+                "title": "硕士毕业回北大-改答辩PPT",
+                "uname": "某UP主",
+                "online": 27154,
+                "area_id": 371,
+                "parent_area_id": 9,
+                "area_name": "虚拟日常",
+                "parent_area_name": "虚拟主播",
+                "live_status": 1,
+                "link": "https://live.bilibili.com/1963694675",
+                "cover": "https://i0.hdslb.com/bfs/xxx.jpg",
+                "pendant_info": None,
+            },
+            {
+                "roomid": 1234,
+                "uid": 0,
+                "title": "无uid房间",
+                "online": 3,
+            },
+        ],
+    }
+    request = AsyncMock(return_value=rooms_payload)
+    with (
+        patch(
+            "Service.LiveLottery.client.prepare_request_data",
+            AsyncMock(return_value=(object(), {})),
+        ),
+        patch(
+            "Service.LiveLottery.client.request_with_proxy_internal.request_with_proxy",
+            request,
+        ),
+    ):
+        rooms = await LiveLotteryClient().list_area_rooms(
+            9, 371, page=1, page_size=30, sort_type="online"
+        )
+    assert rooms == (1963694675, 1234)
+    assert request.call_args.kwargs["params"] == (
+        ("parent_area_id", 9),
+        ("cate_id", 0),
+        ("area_id", 371),
+        ("sort_type", "online"),
+        ("page", 1),
+        ("page_size", 30),
+    )
+
+
+def test_list_areas_flatten_uses_sub_area_parent_and_dedupes() -> None:
+    """``getAreaList`` 的子分区自带 ``parent_id``，且会跨一级分区重复出现。
+
+    真实响应（2026-12-13）：「推荐」分区 ``id=0`` 下面挂着 ``145(颜值, parent_id=1)``、
+    ``86(英雄联盟, parent_id=2)``，「网游」分区 ``id=2`` 下又挂了一次 ``86``。
+    旧实现用一级分区 id 当 ``parent_area_id``（会对 145 拼出 0），且不做去重。
+    """
+    payload = {
+        "code": 0,
+        "data": {
+            "list": [
+                {
+                    "id": 0,
+                    "name": "推荐",
+                    "area_list": [
+                        {"id": 145, "parent_id": 1, "name": "颜值"},
+                        {"id": 86, "parent_id": 2, "name": "英雄联盟"},
+                    ],
+                },
+                {
+                    "id": 2,
+                    "name": "网游",
+                    "area_list": [
+                        {"id": 86, "parent_id": 2, "name": "英雄联盟"},
+                        {"id": 0, "parent_id": 2, "name": "全部网游"},
+                    ],
+                },
+            ]
+        },
+    }
+    envelope = BiliEnvelope[LiveAreaListData].model_validate(payload)
+    assert envelope.data is not None
+    assert envelope.data.flatten() == (
+        LiveAreaRef(id=145, parent_id=1, name="颜值"),
+        LiveAreaRef(id=86, parent_id=2, name="英雄联盟"),
+        LiveAreaRef(id=0, parent_id=2, name="全部网游"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_site_rooms_uses_full_site_query() -> None:
+    rooms_payload = {
+        "code": 0,
+        "data": [{"roomid": 12345, "uid": 999, "title": "直播间"}, {"roomid": 0}],
+    }
+    request = AsyncMock(return_value=rooms_payload)
+    with (
+        patch(
+            "Service.LiveLottery.client.prepare_request_data",
+            AsyncMock(return_value=(object(), {})),
+        ),
+        patch(
+            "Service.LiveLottery.client.request_with_proxy_internal.request_with_proxy",
+            request,
+        ),
+    ):
+        rooms = await LiveLotteryClient().list_site_rooms(page=2, page_size=99)
+    assert rooms == (12345,)
+    assert request.call_args.kwargs["params"] == (
+        ("parent_area_id", 0),
+        ("cate_id", 0),
+        ("area_id", 0),
+        ("sort_type", "online"),
+        ("page", 2),
+        ("page_size", 99),
+    )
+
+
+@pytest.mark.asyncio
+async def test_collect_snapshot_keeps_anchor_when_web_is_risk_controlled() -> None:
+    client = LiveLotteryClient()
+    anchor = AnchorLottery(id=16658957, room_id=12345, award_name="粉丝团灯牌")
+    with (
+        patch.object(
+            client, "check_anchor_lottery", AsyncMock(return_value=anchor)
+        ),
+        patch.object(
+            client,
+            "get_lottery_info_web",
+            AsyncMock(side_effect=BiliApiRiskError(-352, "-352", "/web")),
+        ),
+    ):
+        snapshot = await client.collect_snapshot(12345)
+    assert snapshot.room_id == 12345
+    assert snapshot.anchor is anchor
+    assert snapshot.gold_box is None
+    assert snapshot.red_packet is None
+
+
+@pytest.mark.asyncio
+async def test_crawler_site_room_source_respects_max_rooms() -> None:
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.max_rooms,
+        CONFIG.live_lottery.site_room_page_size,
+    )
+    CONFIG.live_lottery.room_source = "site"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.max_rooms = 2
+    CONFIG.live_lottery.site_room_page_size = 99
+    try:
+        with patch.object(live_lottery_crawler, "_client") as client:
+            client.list_site_rooms = AsyncMock(side_effect=[(12345, 67890, 111), ()])
+            params = [item async for item in live_lottery_crawler.key_params_gen()]
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.max_rooms,
+            CONFIG.live_lottery.site_room_page_size,
+        ) = original
+    assert [item.room_id for item in params] == [12345, 67890]
+
+
+@pytest.mark.asyncio
+async def test_client_auto_falls_back_to_direct_when_ipv6_unavailable() -> None:
+    client = LiveLotteryClient(egress_mode="auto")
+    direct = AsyncMock(return_value={"code": 0, "data": [{"roomid": 12345}]})
+    with (
+        patch.object(
+            client,
+            "_request_by_self_built_exit",
+            AsyncMock(side_effect=RequestProxyUnavailableError("ipv6 down")),
+        ),
+        patch.object(client, "_request_direct", direct),
+    ):
+        rooms = await client.list_site_rooms(page=1, page_size=99)
+    assert rooms == (12345,)
+    direct.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_client_ipv6_mode_does_not_fall_back_to_direct() -> None:
+    client = LiveLotteryClient(egress_mode="ipv6")
+    direct = AsyncMock()
+    with (
+        patch.object(
+            client,
+            "_request_by_self_built_exit",
+            AsyncMock(side_effect=RequestProxyUnavailableError("ipv6 down")),
+        ),
+        patch.object(client, "_request_direct", direct),
+        pytest.raises(RequestProxyUnavailableError),
+    ):
+        await client.list_site_rooms(page=1, page_size=99)
+    direct.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -222,7 +479,7 @@ async def test_crawler_saves_snapshot_to_redis() -> None:
             AsyncMock(return_value=4),
         ) as db,
     ):
-        client.get_lottery_info = AsyncMock(return_value=snapshot)
+        client.collect_snapshot = AsyncMock(return_value=snapshot)
         status = await live_lottery_crawler.handle_fetch(LiveLotteryParams(room_id=12345))
 
     assert status is not None
@@ -237,7 +494,7 @@ async def test_crawler_maps_risk_error_to_framework_error() -> None:
         patch.object(live_lottery_crawler, "_client") as client,
         pytest.raises(Request352Error),
     ):
-        client.get_lottery_info = failing
+        client.collect_snapshot = failing
         await live_lottery_crawler.handle_fetch(LiveLotteryParams(room_id=12345))
 
 
@@ -265,3 +522,158 @@ def test_live_lottery_archive_target_registered() -> None:
     key = target.ts_to_key(ts)
     assert isinstance(key, datetime.datetime)
     assert target.key_to_ts(key) == ts
+
+
+# ---------------------------------------------------------------------------
+# area 模式：在播房间快照的定期刷新（下播房间不再爬）
+# ---------------------------------------------------------------------------
+
+
+def _reset_live_room_snapshot() -> None:
+    """清掉常驻爬虫实例上的房间快照（用例之间互不影响）。"""
+    live_lottery_crawler._live_rooms = ()
+    live_lottery_crawler._live_rooms_at = 0.0
+    live_lottery_crawler._live_rooms_source = ""
+
+
+@pytest.mark.asyncio
+async def test_area_room_source_prunes_offline_rooms_on_refresh() -> None:
+    """刷新后已下播的房间要从待爬队列里剔除，新开播的房间要补进来。"""
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.max_areas,
+        CONFIG.live_lottery.max_pages_per_area,
+        CONFIG.live_lottery.room_refresh_seconds,
+    )
+    CONFIG.live_lottery.room_source = "area"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.max_areas = 1
+    CONFIG.live_lottery.max_pages_per_area = 2
+    CONFIG.live_lottery.room_refresh_seconds = 1
+    _reset_live_room_snapshot()
+    try:
+        with patch.object(live_lottery_crawler, "_client") as client:
+            client.list_areas = AsyncMock(
+                return_value=(LiveAreaRef(id=101, parent_id=1, name="LOL"),)
+            )
+            # 第 1 次枚举 1/2/3 在播；刷新时 2 已下播、4 新开播
+            client.list_area_rooms = AsyncMock(
+                side_effect=[(1, 2, 3), (), (3, 4), ()]
+            )
+            # 调用序列：1=首次枚举（空快照必须发现）、2=产出房间1前、3=房间2前（触发刷新）
+            expired_calls = {"n": 0}
+
+            def _expired() -> bool:
+                expired_calls["n"] += 1
+                return expired_calls["n"] in (1, 3)
+
+            live_lottery_crawler._snapshot_expired = _expired
+            params = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+            refreshes = client.list_area_rooms.await_count
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.max_areas,
+            CONFIG.live_lottery.max_pages_per_area,
+            CONFIG.live_lottery.room_refresh_seconds,
+        ) = original
+        del live_lottery_crawler._snapshot_expired
+        _reset_live_room_snapshot()
+
+    assert params == [1, 3, 4], "下播的 2 不应再被爬，新开播的 4 应补进来"
+    assert refreshes == 4, "两次枚举各两次分页请求（第 2 页为空，用于终止翻页）"
+
+
+@pytest.mark.asyncio
+async def test_area_discovery_skips_missing_area() -> None:
+    """单个分区 404（「这个分区不存在啦」）只跳过该分区，不能中断整轮枚举。"""
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.max_areas,
+        CONFIG.live_lottery.max_pages_per_area,
+        CONFIG.live_lottery.room_refresh_seconds,
+    )
+    CONFIG.live_lottery.room_source = "area"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.max_areas = 0
+    CONFIG.live_lottery.max_pages_per_area = 2
+    CONFIG.live_lottery.room_refresh_seconds = 0
+    _reset_live_room_snapshot()
+    try:
+        with patch.object(live_lottery_crawler, "_client") as client:
+            client.list_areas = AsyncMock(
+                return_value=(
+                    LiveAreaRef(id=301000, parent_id=301, name="已下线分区"),
+                    LiveAreaRef(id=101, parent_id=1, name="LOL"),
+                )
+            )
+
+            async def _rooms(parent_area_id, area_id, **kwargs):
+                if area_id == 301000:
+                    raise BiliApiError(404, "这个分区不存在啦", "/room/v1/Area/getRoomList")
+                return (5, 6) if kwargs["page"] == 1 else ()
+
+            client.list_area_rooms = _rooms
+            params = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.max_areas,
+            CONFIG.live_lottery.max_pages_per_area,
+            CONFIG.live_lottery.room_refresh_seconds,
+        ) = original
+        _reset_live_room_snapshot()
+
+    assert params == [5, 6], "失效分区不能把整轮枚举打断"
+
+
+@pytest.mark.asyncio
+async def test_live_room_snapshot_reused_within_ttl() -> None:
+    """TTL 内的下一轮直接复用快照，不再重复枚举（area 全量枚举约 100 秒）。"""
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.max_areas,
+        CONFIG.live_lottery.max_pages_per_area,
+        CONFIG.live_lottery.room_refresh_seconds,
+    )
+    CONFIG.live_lottery.room_source = "area"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.max_areas = 1
+    CONFIG.live_lottery.max_pages_per_area = 1
+    CONFIG.live_lottery.room_refresh_seconds = 900
+    _reset_live_room_snapshot()
+    try:
+        with patch.object(live_lottery_crawler, "_client") as client:
+            client.list_areas = AsyncMock(
+                return_value=(LiveAreaRef(id=101, parent_id=1, name="LOL"),)
+            )
+            client.list_area_rooms = AsyncMock(side_effect=[(7, 8), ()])
+            first = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+            calls_after_first = client.list_area_rooms.await_count
+            second = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+            calls_after_second = client.list_area_rooms.await_count
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.max_areas,
+            CONFIG.live_lottery.max_pages_per_area,
+            CONFIG.live_lottery.room_refresh_seconds,
+        ) = original
+        _reset_live_room_snapshot()
+
+    assert first == [7, 8] and second == [7, 8]
+    assert calls_after_second == calls_after_first, "TTL 内不应重复枚举"

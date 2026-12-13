@@ -17,7 +17,7 @@ import time
 from enum import StrEnum
 from typing import Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 T = TypeVar("T")
 
@@ -87,6 +87,12 @@ class GoldBoxStatus(BiliModel):
     current_round: int = 0
     rounds: list[GoldBoxRound] = Field(default_factory=list, alias="typeB")
 
+    @field_validator("rounds", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        """Web 端未配置轮次时可能返回 ``typeB: null``。"""
+        return value or []
+
     def current_round_info(self) -> GoldBoxRound | None:
         for item in self.rounds:
             if item.round_num == self.current_round:
@@ -133,6 +139,12 @@ class AnchorLottery(BiliModel):
     award_users: list[AnchorLotteryAwardUser] = Field(
         default_factory=list, alias="award_users"
     )
+
+    @field_validator("award_users", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        """Web 端未开奖时可能返回 ``award_users: null``。"""
+        return value or []
 
     @property
     def is_ongoing(self) -> bool:
@@ -195,6 +207,12 @@ class LotteryInfoData(BiliModel):
     popular_red_packets: list[PopularRedPacketInfo] = Field(
         default_factory=list, alias="popularity_red_pocket"
     )
+
+    @field_validator("popular_red_packets", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        """Web 端在无人气红包时返回 ``popularity_red_pocket: null``。"""
+        return value or []
 
     def has_any(self) -> bool:
         return any(
@@ -266,6 +284,11 @@ class PopularRedPacketItem(BiliModel):
     tips: str = ""
     award_info: list[PopularRedPacketAwardInfo] = Field(default_factory=list, alias="award_info")
 
+    @field_validator("award_info", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        return value or []
+
 
 class PopularRedPacketPanel(BiliModel):
     """``popularityRedPocket/RedPocketDetail`` 响应。"""
@@ -274,6 +297,11 @@ class PopularRedPacketPanel(BiliModel):
     rule_url: str = Field(default="", alias="rule_url")
     duration_options: list[int] = Field(default_factory=list, alias="duration_options")
     items: list[PopularRedPacketItem] = Field(default_factory=list, alias="item")
+
+    @field_validator("duration_options", "items", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        return value or []
 
 
 class LiveAreaRef(BiliModel):
@@ -291,33 +319,59 @@ class LiveAreaGroup(BiliModel):
     name: str = ""
     sub_areas: list[LiveAreaRef] = Field(default_factory=list, alias="area_list")
 
+    @field_validator("sub_areas", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        return value or []
+
 
 class LiveAreaListData(BiliModel):
     """``getAreaList`` 的 data 节点。"""
 
     groups: list[LiveAreaGroup] = Field(default_factory=list, alias="list")
 
+    @field_validator("groups", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value):
+        return value or []
+
     def flatten(self) -> tuple[LiveAreaRef, ...]:
-        """摊平成 (parent_id, area_id) 列表，供房间分页接口使用。"""
+        """摊平成 (parent_id, area_id) 列表，供房间分页接口使用。
+
+        ``parent_id`` 优先取**子分区自带的** ``parent_id``：实测 ``getAreaList`` v2
+        的 ``area_list`` 每项都带（145→1、86→2），而一级分区的 ``id`` 不一定是它
+        —— 「推荐」分区的 ``id=0``，用它会拼出 ``parent_area_id=0``（接口当前能容忍，
+        语义上是错的）。只有子分区缺 ``parent_id`` 时才回退到一级分区 id。
+
+        同一叶子分区会在多个一级分区下重复出现（如「英雄联盟」86 同时在
+        「推荐」与「网游」里），按 ``id`` 去重，避免同一分区重复翻页请求。
+        """
         result: list[LiveAreaRef] = []
+        seen: set[int] = set()
         for group in self.groups:
             for area in group.sub_areas:
+                if area.id in seen:
+                    continue
+                seen.add(area.id)
                 result.append(
-                    LiveAreaRef(id=area.id, parent_id=group.id, name=area.name)
+                    LiveAreaRef(
+                        id=area.id,
+                        parent_id=area.parent_id or group.id,
+                        name=area.name,
+                    )
                 )
         return tuple(result)
 
 
 class LiveRoomItem(BiliModel):
-    """房间列表条目（``BiliLiveV2.roomid``）。"""
+    """房间列表条目（``BiliLiveV2.roomid``）。
+
+    ``getRoomList`` 的 ``data`` 是**裸数组**（实测 2026-12-13：区服 / 全站查询都是
+    ``{"code":0,"msg":"success","data":[{roomid,uid,title,...}]}``），没有
+    ``list`` / ``has_more`` 包装，因此边界类型直接用 ``list[LiveRoomItem]``
+    （见 ``LiveLotteryClient.list_area_rooms`` / ``list_site_rooms``）。
+    """
 
     room_id: int = Field(alias="roomid")
     uid: int = Field(default=0, alias="uid")
     title: str = ""
-
-
-class LiveRoomListData(BiliModel):
-    """``getRoomList`` 的 data 节点。"""
-
-    rooms: list[LiveRoomItem] = Field(default_factory=list, alias="list")
-    has_more: int = Field(default=0, alias="has_more")

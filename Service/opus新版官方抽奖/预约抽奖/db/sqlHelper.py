@@ -94,13 +94,26 @@ class _SqlHelper(SqlHelperBase):
 
     async def add_reserve_info_by_resp_dict(
         self, origin_resp_dict: dict, round_id: int | None
-    ) -> TUpReserveRelationInfo:
+    ) -> TUpReserveRelationInfo | None:
+        """merge添加预约信息，如果存在就update
+
+        ``data=None``（或空 dict）的响应**直接丢弃、不 merge**：这种行除了 ``ids``
+        什么字段都没有，历史上已累计 195.8 万条 null 行 —— 既污染 ``t_up_reserve_relation_info``，
+        也让「本轮有效条数 / 连续 0 有效」的统计失真。调用方按「拿不到数据」处理即可。
+
+        merge 语义不变：同一 ``ids`` 重复补跑只更新既有行，不会重复插入。
+
+        :param origin_resp_dict: 预约 relation/info 原始响应（含 ``ids``）
+        :param round_id: 本轮 round_id；None 表示不写轮次
+        :return: 落库后的行；``data`` 为空时返回 None
         """
-        merge添加预约信息，如果存在就update
-        :param origin_resp_dict:
-        :param round_id:
-        :return:
-        """
+        data = origin_resp_dict.get("data")
+        if not isinstance(data, dict) or not data:
+            reserve_lot_logger.warning(
+                f"预约响应 data 为空，不入库：ids={origin_resp_dict.get('ids')} "
+                f"code={origin_resp_dict.get('code')} msg={origin_resp_dict.get('msg')}"
+            )
+            return None
         if not self.reserve_info_column_names:
             await self.init()
         resp_dict = _SqlHelper.solve_reserve_resp(origin_resp_dict)

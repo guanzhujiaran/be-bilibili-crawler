@@ -8,6 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 from functools import reduce
+from typing import AsyncGenerator
 import aiofiles
 import pandas
 
@@ -20,7 +21,11 @@ from Service.BaseCrawler.config import ReserveScrapyRobotConfig
 from Service.BaseCrawler.model.base import WorkerStatus, WorkerModel
 from Service.BaseCrawler.retry_queue import RetryTaskType
 
-from Service.GrpcModule.Grpc.Bapi.BiliApi import reserve_relation_info
+from Service.GrpcModule.Grpc.Bapi.BiliApi import (
+    RESERVE_RELATION_INFO_BATCH_MAX,
+    reserve_relation_info,
+    reserve_relation_info_multi,
+)
 from Utils.GrpcUtils.response.check_resp import ReserveRelationInfoResponseError
 from fastapi.background import BackgroundTasks
 from Service.opus新版官方抽奖.Model.BaseLotModel import BaseSuccCounter, ProgressCounter
@@ -30,8 +35,104 @@ from Service.opus新版官方抽奖.预约抽奖.db.models import (
 )
 from Service.opus新版官方抽奖.预约抽奖.db.sqlHelper import bili_reserve_sqlhelper
 from Utils.通用.Common import asyncio_gather
+from Utils.推送.PushMe import a_push_error
 
 BAPI = methods()
+
+#: 连续多少个 id 都没有有效预约时，允许结束本轮（「空洞窗口」，按 id 计不按任务计）。
+#: 默认 5 万：批量查询一跳 30 个 id，跑完约 12 分钟，足以跨过 B 站常见的批量跳号，
+#: 又不至于让已经追平的每日轮次白扫几个小时。
+DEFAULT_NULL_STOP_MAX = 50000
+#: 「空洞窗口」自适应上限：整轮 0 命中（全程都在空洞里）时下一轮窗口翻倍，
+#: 最多翻到这里 —— 百万级的 id 空洞靠 5 万 → 10 万 → 20 万 … 少数几轮就能跨过去。
+DEFAULT_NULL_STOP_MAX_CAP = 1000000
+#: 单轮扫描 id 上限（只结束本轮，游标停在已确认的扫描位置，下一轮续扫）。
+#: 实测批量扫描约 45~70 个 id/秒（密集区命中多时更快），50 万 ≈ 2~3 小时；
+#: 落后太多（比如几百万 id）不会一轮追平，但每一轮都能确定地前进、不丢数据。
+DEFAULT_MAX_SCAN_IDS_PER_ROUND = 500000
+#: 单轮运行时长上限（小时）
+DEFAULT_MAX_ROUND_HOURS = 6
+#: 单次批量查询的 id 数（接口硬上限 30：超过返回「查询的预约ID数量过多」）
+DEFAULT_SCAN_BATCH = RESERVE_RELATION_INFO_BATCH_MAX
+#: pending 重试次数达到该值后不再压制游标（仍留在队列里补跑）
+DEFAULT_PENDING_BLOCK_MAX_ATTEMPTS = 3
+#: 批量查询单窗口最多重试几次（之后结束本轮，游标不回退）
+SCAN_BATCH_RETRY = 3
+#: 连续多少轮「0 有效」就推送告警（env ``RESERVE_ZERO_VALID_ALERT_ROUNDS`` 可覆盖）
+DEFAULT_ZERO_VALID_ALERT_ROUNDS = 2
+#: Redis 里累计「连续 0 有效轮数」的键（跨进程重启保留；某轮出现有效数据即清零）
+ZERO_VALID_ROUNDS_REDIS_KEY = "reserve_zero_valid_rounds"
+#: Redis 里累计「连续整轮 0 命中」的轮数：驱动空洞窗口翻倍，命中一次即清零
+GAP_STREAK_REDIS_KEY = "reserve_scan_gap_streak"
+#: 空洞窗口最多翻几倍（2**6 = 64 倍，防止长期异常时窗口失控）
+GAP_STREAK_MAX = 6
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    """读正整数 env；缺失 / 非法 / <=0 时回退默认值。
+
+    只用于本爬虫的「阈值类」参数：这类值写进 ``Settings`` 会牵动全局配置，
+    而它们只在预约爬虫里有意义，所以直接读进程 env（不新增任何依赖）。
+    """
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        reserve_lot_logger.warning(
+            f"环境变量 {name}={raw!r} 不是整数，回退默认值 {default}"
+        )
+        return default
+    if value <= 0:
+        reserve_lot_logger.warning(
+            f"环境变量 {name}={value} 不是正整数，回退默认值 {default}"
+        )
+        return default
+    return value
+
+
+def single_resp_of(record: dict, sid: int) -> dict:
+    """把批量响应里的单条记录还原成「单 id 查询」的响应形状。
+
+    批量探测已经拿到完整记录，再单独请求一次同一 id 纯属浪费；缓存这个形状后
+    ``add_reserve_info_by_resp_dict`` / ``_handle_success_code`` 无需改动即可复用。
+    """
+    return {
+        "code": 0,
+        "msg": "0",
+        "message": "0",
+        "ttl": 1,
+        "data": {"list": {str(sid): record}},
+        "ids": sid,
+    }
+
+
+def resolve_next_cursor(
+    *, seed_id: int, scanned_to: int, pending_min: int | None, rollback: int
+) -> tuple[int, str]:
+    """计算下一轮游标（纯函数，便于单测）。
+
+    规则：
+    - 基准 = 本轮**已确认扫描**的位置（``scanned_to``），不是「最后完成的任务」，
+      这样整段空洞（一个任务都没产出）也能推进；
+    - 留 ``rollback`` 条重叠（merge 幂等），且不后退到种子之前；
+    - 只有当 pending 落在 ``(seed, scanned_to]`` 区间内时才用它压制游标 ——
+      pending 比扫描位还大（人工回滚游标后的旧 pending）绝不能据此把游标推到
+      ``pending-1``，那会跳过中间所有 id；pending 在种子之前则交给补跑批次。
+
+    :return: (下一轮游标, 备注)：备注 ``blocked`` = 被 pending 压制；
+        ``ahead`` = pending 在扫描位之后（已忽略）；``""`` = 正常推进。
+    """
+    seed_id = int(seed_id)
+    scanned_to = max(int(scanned_to), seed_id)
+    next_cursor = max(seed_id, scanned_to - max(0, int(rollback)))
+    if pending_min is not None:
+        if seed_id < pending_min <= scanned_to:
+            return int(pending_min) - 1, "blocked"
+        if pending_min > scanned_to:
+            return next_cursor, "ahead"
+    return next_cursor, ""
 
 
 class SuccCounter(BaseSuccCounter):
@@ -83,12 +184,39 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         # endregion
 
         self.sem_limit = 1  # 因为用的是自己的代理，所以速度可以慢点
-        self.null_time_quit = 10000  # 遇到连续n条data为None的树据 则退出
-        # SequentialNullStopPlugin 的连续 null 阈值，在 super().__init__() 之前设置，
-        # 插件初始化时会自动读取 self.null_stop_max_consecutive
-        self.null_stop_max_consecutive = self.null_time_quit
+        # 「空洞窗口」：连续多少个 id 没有任何有效预约就允许结束本轮（按 id 计，不按任务计）。
+        # 旧口径是「连续 N 条 data=None 的任务」= N 次请求；现在批量扫描一跳 30 个 id，
+        # 同样的空窗成本降到 1/30，所以窗口按 id 放大，避免 B 站跳号几万个 id 时被挡住。
+        self.null_time_quit = _env_positive_int(
+            "RESERVE_NULL_STOP_MAX", DEFAULT_NULL_STOP_MAX
+        )
+        # 整轮 0 命中（全程都在空洞里）时窗口逐轮翻倍的上限
+        self.null_stop_window_cap = _env_positive_int(
+            "RESERVE_NULL_STOP_MAX_CAP", DEFAULT_NULL_STOP_MAX_CAP
+        )
+        # 单次批量查询的 id 数：接口硬上限 30，配置超过也按上限截断
+        self.scan_batch_size = min(
+            _env_positive_int("RESERVE_SCAN_BATCH", DEFAULT_SCAN_BATCH),
+            RESERVE_RELATION_INFO_BATCH_MAX,
+        )
+        # 单轮硬预算：到点只结束本轮，游标停在已确认的扫描位置，下一轮续扫（不丢数据）
+        self.max_scan_ids_per_round = _env_positive_int(
+            "RESERVE_MAX_SCAN_IDS_PER_ROUND", DEFAULT_MAX_SCAN_IDS_PER_ROUND
+        )
+        self.max_round_seconds = (
+            _env_positive_int("RESERVE_MAX_ROUND_HOURS", DEFAULT_MAX_ROUND_HOURS) * 3600
+        )
+        # 重试次数达到该值仍 pending 的 sid 不再压制游标（否则一个坏 id 钉死游标）
+        self.pending_block_max_attempts = _env_positive_int(
+            "RESERVE_PENDING_BLOCK_MAX_ATTEMPTS", DEFAULT_PENDING_BLOCK_MAX_ATTEMPTS
+        )
+        # 连续 n 轮「0 有效」就 pushme 告警（env ``RESERVE_ZERO_VALID_ALERT_ROUNDS``，默认 2）
+        self.zero_valid_alert_rounds = _env_positive_int(
+            "RESERVE_ZERO_VALID_ALERT_ROUNDS", DEFAULT_ZERO_VALID_ALERT_ROUNDS
+        )
         # 配置（logger / 超时 / 重试 / 插件等）统一由 ReserveScrapyRobotConfig 控制；
-        # 其中的插件会按 PluginConfig.plugin_name 自动绑定到 self（stats_plugin / null_stop_plugin）
+        # 预约只挂 StatsPlugin：连续空 id 的停止由 _scan_stop_reason 判定（按 id 计，
+        # 批量探测会直接跳过空 id，插件按任务计的口径对不上）。
         super().__init__()
 
         self._use_custom_proxy = True
@@ -98,10 +226,23 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         self.now_round_id = 0
         self.reserve_ids_worker_model_list: list[WorkerModel[ReserveParams]] = []
         self.ids_change_lock = asyncio.Lock()
-        # 提前多久退出爬动态 （现在不应该按照这个作为退出的条件，因为预约现在有些是乱序排列的，所以应该以data为None作为判断标准）
-        self.EndTimeSeconds = 3 * 3600
-        self.encounter_end_time_seconds_times = 0
         self.rollback_num = 100  # 获取完之后的回滚数量
+        # region 本轮扫描状态（批量探测 + 空洞窗口）
+        # ``_scan_pos``：已经拿到批量响应的最大 id；
+        # ``_committed_pos``：已经确认过的最大 id —— 整批命中都已入队，或整批确认不存在。
+        # 游标只认 ``_committed_pos``：批量探测一个任务都没产出时游标也能前进；
+        # 任务在入队前被丢弃时游标不会越过它（下一轮重扫，idempotent）。
+        self._scan_pos = 0
+        self._committed_pos = 0
+        self._scanned_ids = 0
+        self._hit_ids = 0
+        self._ids_since_hit = 0
+        self._scan_started_ts = 0.0
+        self._stop_reason = ""
+        self._gap_streak = 0
+        # 批量探测命中的原始响应：worker 取数时直接复用，不再单独请求一次
+        self._batch_resp_cache: dict[int, dict] = {}
+        # endregion
         self.dynamic_ts_lock = asyncio.Lock()
         self.highlight_word_list = [
             "jd卡",
@@ -160,11 +301,18 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             round_id=self.now_round_id,
             is_finished=True,
             round_start_ts=self.round_start_ts,
-            round_add_num=self.totoal_count - 1 - self.none_num,
+            # 本轮有效条数 = 取到数据的任务数（stats_plugin.valid_count）。
+            # 旧写法 `totoal_count - 1 - none_num` 读的是 main() 在 run() 之后才赋的值，
+            # 在 on_run_end 里恒为 0，只能是负数或离谱值，已废弃。
+            round_add_num=max(0, int(self.stats_plugin.valid_count)),
             round_lot_num=len(latest_reserve_lots),
         )
         await self.sqlHelper.add_reserve_round_info(new_round_info)
         reserve_lot_logger.info(f"本轮统计信息获取结束")
+        # 本轮扫描结果：0 命中 → 下一轮把空洞窗口翻倍（跨百万级跳号用）
+        await self._update_gap_streak()
+        # 连续 N 轮 0 有效：预约接口整体失效 / 游标越界的早期信号，必须先告警再刷新
+        await self._track_zero_valid_rounds(int(self.stats_plugin.valid_count))
         reserve_lot_logger.info(f"开始刷新未开奖的预约抽奖")
         await self.refresh_not_drawn_lottery()
         reserve_lot_logger.info(f"刷新未开奖的预约抽奖结束")
@@ -173,30 +321,321 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         if os.path.exists(self.getfail):
             await self.file_remove_repeat_contents(self.getfail)
         reserve_lot_logger.info(
-            f"共{self.stats_plugin.processed_items_count}次获取动态"
-            f"其中{self.stats_plugin.succ_count} 个有效动态"
+            f"本轮扫描 {self._scanned_ids} 个 id（{self._hit_ids} 个命中），"
+            f"取数 {self.stats_plugin.processed_items_count} 次、"
+            f"其中 {self.stats_plugin.valid_count} 条有效；"
+            f"扫描位 {self._committed_pos}；停止原因：{self._stop_reason or '未记录'}"
         )
         await super().on_run_end(end_param)
 
+    async def _track_zero_valid_rounds(self, valid_count: int) -> None:
+        """追踪「连续 N 轮 0 有效」并在达到阈值时 pushme 告警。
+
+        为什么需要它：批量扫描是「只把存在的 id 产出任务」，一轮 0 有效可能是
+        正在跨一个很大的 id 空洞（正常），也可能是接口整体失效 / data 恒为 null /
+        游标越过最新 sid（异常）。两种情况都值得让人知道；连续 0 有效轮数落在
+        ``comm_storage_redis_obj``（跨进程重启保留），某一轮出现有效数据立即清零。
+
+        告警内容刻意**保持稳定**（只写阈值、不写具体轮数 / 游标）：message-service
+        按失败主题在冷却期内聚合 ``[f]`` 推送，内容一旦每轮不同就会退化成
+        「一长串互不相同的条目」；逐轮明细只写本地日志。
+
+        :param valid_count: 本轮有效数据数（``StatsPlugin.valid_count`` = 成功数 - null 数）
+        """
+        threshold = max(1, int(self.zero_valid_alert_rounds))
+        if self.stats_plugin.processed_items_count <= 0 and self._scanned_ids <= 0:
+            # 本轮既没有取数也没有扫描（例如只跑补跑批次的 sweep）：不算「0 有效」
+            return
+        try:
+            raw = await comm_storage_redis_obj.get_val(ZERO_VALID_ROUNDS_REDIS_KEY)
+            consecutive = int(str(raw).strip()) if raw and str(raw).strip() else 0
+        except (TypeError, ValueError) as error:
+            reserve_lot_logger.warning(f"连续 0 有效轮数解析失败，按 0 处理：{error}")
+            consecutive = 0
+        except Exception as error:  # Redis 异常不能拖垮本轮收尾
+            reserve_lot_logger.warning(f"读取连续 0 有效轮数失败，按 0 处理：{error}")
+            consecutive = 0
+        if valid_count > 0:
+            if consecutive:
+                await self._reset_zero_valid_rounds("本轮出现有效数据")
+            return
+        consecutive += 1
+        try:
+            await comm_storage_redis_obj.set_val(
+                ZERO_VALID_ROUNDS_REDIS_KEY, str(consecutive)
+            )
+        except Exception as error:  # 同上
+            reserve_lot_logger.warning(f"写入连续 0 有效轮数失败：{error}")
+        reserve_lot_logger.warning(
+            f"本轮 0 有效预约（连续 {consecutive}/{threshold} 轮，"
+            f"处理 {self.stats_plugin.processed_items_count} 条，"
+            f"游标={self.reserve_worker_model.params if self.reserve_worker_model else '-'}）"
+        )
+        # 达到阈值后每再连续 threshold 轮提醒一次（避免每轮刷屏，又不至于长期失声）
+        if consecutive < threshold or consecutive % threshold:
+            return
+        await a_push_error(
+            subject="预约抽奖连续 0 有效",
+            content=(
+                f"预约抽奖已连续 {threshold} 轮（含）以上 0 有效，"
+                "请检查 relation/info 返回码、data 是否为 null、游标是否越过最新 sid。"
+            ),
+        )
+
+    async def _reset_zero_valid_rounds(self, reason: str) -> None:
+        """清零「连续 0 有效」计数（某轮出现有效数据时调用）。"""
+        try:
+            await comm_storage_redis_obj.del_val(ZERO_VALID_ROUNDS_REDIS_KEY)
+        except Exception as error:  # 计数清零失败不影响本轮收尾
+            reserve_lot_logger.warning(f"清零连续 0 有效轮数失败：{error}")
+        else:
+            reserve_lot_logger.info(f"连续 0 有效轮数已清零（{reason}）")
+
     async def is_stop(self) -> bool:
-        async with self.dynamic_ts_lock:
-            if (
-                int(time.time()) - self.dynamic_timestamp.dynamic_timestamp
-                <= self.EndTimeSeconds
-            ):  # 如果超过了最大data
-                self.encounter_end_time_seconds_times += 1
-                if (
-                    self.encounter_end_time_seconds_times > 10
-                    and self.null_stop_plugin.sequential_null_count > 30
-                ):
-                    return True
-                else:
-                    return False
-            else:
-                reserve_lot_logger.debug(
-                    f"最近的预约时间间隔过长{self.dynamic_timestamp.get_time_str_until_now()}"
-                )
+        """本轮是否停止生成新任务：**统一由扫描器判定**，这里恒返回 False。
+
+        旧实现（已删除）是「最近预约时间在 3h 内 + 连续 30 条 null + 检查 >10 次 → 停」。
+        但预约 id 本身就是稀疏的：遇到第一条有效预约之后，接下来 30 来个 id 大概率都是
+        空的，于是每一轮都在第一条有效预约之后几十个 id 就结束；再减掉 100 条回滚，
+        游标几乎不动（线上表现为「每轮只回补 5861909-5862009」这种 100 个 id 的窗口，
+        永远追不上 B 站的进度）。现在停止条件在 ``_scan_stop_reason`` 里：
+        只有「连续空窗达到窗口」或「硬预算到点」才停，且游标停在已确认的扫描位置。
+        """
         return False
+
+    # region 批量扫描（id 空洞不再是「每轮只能跨 10000」）
+    async def key_params_gen(
+        self, params: ReserveParams | None = None
+    ) -> AsyncGenerator[ReserveParams, None]:
+        """按 id 连续扫描：批量探测 30 个 id，命中才产出任务（覆盖基类「逐个 +1」）。
+
+        为什么改：预约 id 空间里存在**几十万到上百万的空洞**（B 站批量跳号 / 预约
+        类型共用 id 空间），逐个 id 一个请求时跨不过去，叠加旧的「3h 内就停」逻辑
+        等于原地踏步。批量接口（``ids=a,b,c``，单次 ≤30）只返回存在的 id，
+        因此一次请求就能确认 30 个 id 的存亡：
+
+        - 窗口内一个都不存在 → 不产出任务，游标直接前进 30（成本 1 次请求）；
+        - 窗口内有命中的 id → 只给命中的 id 产出任务；它们的完整响应进
+          ``_batch_resp_cache``，worker 取数时不再重复请求。
+
+        停止/续扫口径见 ``_scan_stop_reason``；游标只认 ``_committed_pos``。
+        """
+        seed = self.business_id_of(params)
+        if seed is None:
+            return
+        await self._reset_scan_state(int(seed))
+        while True:
+            reason = self._scan_stop_reason()
+            if reason:
+                self._stop_reason = reason
+                reserve_lot_logger.warning(f"预约扫描停止：{reason}")
+                return
+            # 预约接口要求串行：先等 worker 把队列清空，再做下一批探测，
+            # 避免「批量探测」和「单个取数」同时打同一个接口。
+            await self._wait_lane_idle()
+            start = self._scan_pos + 1
+            window_end, hits = await self._scan_window(
+                start, max(1, int(self.scan_batch_size))
+            )
+            if hits is None:
+                return
+            scanned = window_end - start + 1
+            self._scan_pos = window_end
+            self._scanned_ids += scanned
+            if not hits:
+                self._ids_since_hit += scanned
+                self._committed_pos = window_end
+                continue
+            self._ids_since_hit = 0
+            self._hit_ids += len(hits)
+            self._note_batch_hits(hits)
+            for sid in sorted(hits):
+                self._batch_resp_cache[sid] = single_resp_of(hits[sid], sid)
+            for sid in sorted(hits):
+                yield ReserveParams(reserve_id=sid)
+                # 生成器恢复执行 = 上一个任务已入队；游标可以安全越过它
+                self._committed_pos = max(self._committed_pos, sid)
+            self._committed_pos = max(self._committed_pos, window_end)
+
+    async def _reset_scan_state(self, seed: int) -> None:
+        """重置本轮扫描状态；续扫点就是上一轮游标（seed 本身已处理过）。"""
+        self._scan_pos = seed
+        self._committed_pos = seed
+        self._scanned_ids = 0
+        self._hit_ids = 0
+        self._ids_since_hit = 0
+        self._scan_started_ts = time.time()
+        self._stop_reason = ""
+        self._batch_resp_cache.clear()
+        self._gap_streak = await self._load_gap_streak()
+
+    def _current_null_window(self) -> int:
+        """本轮的空洞窗口 = 基础窗口 × 2^gap_streak（上限 cap，且不小于基础窗口）。"""
+        base = max(1, int(self.null_time_quit))
+        cap = max(base, int(self.null_stop_window_cap))
+        window = base * (2 ** max(0, int(self._gap_streak)))
+        return min(window, cap)
+
+    def _scan_stop_reason(self) -> str:
+        """本轮是否结束：返回原因（空串 = 继续扫描）。
+
+        只有两种情况会停，且两种都**不会丢 id**（游标停在已确认的扫描位置）：
+
+        1. **硬预算**：本轮扫描 id 数 / 运行时长到点 —— 结束本轮，下一轮从游标续扫；
+        2. **空洞窗口**：连续 ``_current_null_window()`` 个 id 没有任何有效预约。
+           窗口会在「整轮 0 命中」时逐轮翻倍，专门对付几十万 / 上百万级的 id 跳号。
+        """
+        if (
+            self.max_scan_ids_per_round > 0
+            and self._scanned_ids >= self.max_scan_ids_per_round
+        ):
+            return (
+                f"本轮已扫描 {self._scanned_ids} 个 id（上限 "
+                f"{self.max_scan_ids_per_round}），游标停在 {self._committed_pos}，下轮续扫"
+            )
+        if (
+            self.max_round_seconds > 0
+            and time.time() - self._scan_started_ts >= self.max_round_seconds
+        ):
+            return (
+                f"本轮已运行 {int(time.time() - self._scan_started_ts)}s（上限 "
+                f"{self.max_round_seconds}s），游标停在 {self._committed_pos}，下轮续扫"
+            )
+        window = self._current_null_window()
+        if self._ids_since_hit >= window:
+            return (
+                f"连续 {self._ids_since_hit} 个 id 无有效预约（本轮窗口 {window}），"
+                f"游标停在 {self._committed_pos}，下轮从该处续扫"
+            )
+        return ""
+
+    async def _scan_window(
+        self, start: int, size: int
+    ) -> tuple[int, dict[int, dict] | None]:
+        """批量查询 ``[start, start+size)``；返回 (实际扫到的末 id, 命中记录)。
+
+        失败（业务错误 / 网络 / 代理）时重试 ``SCAN_BATCH_RETRY`` 次；仍失败则返回
+        ``(start-1, None)``，由生成器结束本轮 —— 游标不回退，下一轮从同一个位置
+        续扫，不会有 id 被跳过。
+        """
+        end = start + max(1, int(size)) - 1
+        window = list(range(start, end + 1))
+        last_error: Exception | None = None
+        for attempt in range(1, SCAN_BATCH_RETRY + 1):
+            try:
+                hits = await reserve_relation_info_multi(window)
+                # 只认窗口内的 id：接口若回显了窗口外的 id，绝不能让它把游标带偏
+                return end, {
+                    sid: record
+                    for sid, record in hits.items()
+                    if start <= sid <= end
+                }
+            except ReserveRelationInfoResponseError as error:
+                last_error = error
+                text = str(error)
+                if "数量过多" in text and len(window) > 1:
+                    # 接口上限判断比配置更严：把批量调小后重扫这个窗口（绝不少扫 id）
+                    new_size = max(1, len(window) // 2)
+                    if new_size < int(self.scan_batch_size):
+                        self.scan_batch_size = new_size
+                        reserve_lot_logger.warning(
+                            f"预约批量查询被判定数量过多（{len(window)} 个 id），"
+                            f"批量大小降到 {new_size}"
+                        )
+                        return await self._scan_window(start, new_size)
+            except Exception as error:  # 代理 / 网络 / 超时等：统一按可重试处理
+                last_error = error
+            reserve_lot_logger.warning(
+                f"预约批量查询失败（{start}~{end}，第 {attempt}/{SCAN_BATCH_RETRY} 次）：{last_error}"
+            )
+            await asyncio.sleep(min(5 * attempt, 15))
+        reserve_lot_logger.error(
+            f"预约批量查询连续失败，本轮结束（游标停在 {self._committed_pos}，"
+            f"下一轮从 {self._committed_pos + 1} 续扫）：{last_error}"
+        )
+        return start - 1, None
+
+    async def _wait_lane_idle(self) -> None:
+        """等本车道队列清空（预约接口要求串行，避免与 worker 的取数并发）。"""
+        queue = getattr(self, "task_queue", None)
+        if queue is None:
+            return
+        while queue.qsize() > 0:
+            await asyncio.sleep(0.05)
+
+    def _note_batch_hits(self, hits: dict[int, dict]) -> None:
+        """用批量命中更新「最新预约」水位（取最大 stime，供停止判定与日志使用）。"""
+        for sid, record in hits.items():
+            stime = record.get("stime")
+            if not isinstance(stime, int) or stime <= 0:
+                continue
+            if stime > self.dynamic_timestamp.dynamic_timestamp:
+                self.dynamic_timestamp.dynamic_timestamp = stime
+                self.dynamic_timestamp.ids = max(self.dynamic_timestamp.ids, sid)
+
+    async def _load_gap_streak(self) -> int:
+        """读「连续整轮 0 命中」的轮数（决定本轮空洞窗口翻几倍）。"""
+        try:
+            raw = await comm_storage_redis_obj.get_val(GAP_STREAK_REDIS_KEY)
+            if not raw or not str(raw).strip():
+                return 0
+            return max(0, min(int(str(raw).strip()), GAP_STREAK_MAX))
+        except (TypeError, ValueError) as error:
+            reserve_lot_logger.warning(f"空洞窗口翻倍计数解析失败，按 0 处理：{error}")
+            return 0
+        except Exception as error:
+            reserve_lot_logger.warning(f"读取空洞窗口翻倍计数失败，按 0 处理：{error}")
+            return 0
+
+    async def _update_gap_streak(self) -> None:
+        """整轮 0 命中 → 下一轮窗口翻倍；有命中 → 清零。"""
+        if self._scanned_ids <= 0:
+            # 本轮没有扫描（例如只跑补跑批次的 sweep）：不动计数
+            return
+        streak = 0 if self._hit_ids > 0 else min(self._gap_streak + 1, GAP_STREAK_MAX)
+        try:
+            await comm_storage_redis_obj.set_val(GAP_STREAK_REDIS_KEY, str(streak))
+        except Exception as error:
+            reserve_lot_logger.warning(f"写入空洞窗口翻倍计数失败：{error}")
+            return
+        if streak:
+            reserve_lot_logger.warning(
+                f"本轮扫描 {self._scanned_ids} 个 id 但 0 命中，下一轮空洞窗口翻 "
+                f"{2 ** streak} 倍（{self.null_time_quit} → "
+                f"{min(self.null_time_quit * 2 ** streak, self.null_stop_window_cap)}）"
+            )
+        elif self._gap_streak:
+            reserve_lot_logger.info("本轮有命中，空洞窗口恢复到基础值")
+
+    async def pending_min_business_id(self) -> int | None:
+        """预约的游标压制口径：只让「重试次数还不够多」的 pending 压制游标。
+
+        基类口径是「最小 pending 决定游标上限」。对预约来说，一个永远失败的 sid
+        （例如接口持续返回未知业务码）会让游标永远停在它前面 —— 之后 B 站新产生的
+        预约就再也扫不到，这是比漏掉单条更严重的**持续漏数据**。这里把「失败次数
+        已达 ``pending_block_max_attempts``」的 sid 排除在压制之外：它仍留在
+        ``crawl_failed_task`` 里由后续轮次继续补跑，只是不再挡住游标前进。
+        """
+        try:
+            blocking = await self._retry_dao.min_pending_business_id(
+                self.retry_task_type
+            )
+            if blocking is None:
+                return None
+            fresh = await self._retry_dao.min_pending_business_id(
+                self.retry_task_type, max_attempts=self.pending_block_max_attempts
+            )
+        except Exception as error:
+            reserve_lot_logger.warning(f"读取重试队列最小 pending 失败（暂不压制游标）：{error}")
+            return None
+        if fresh is None or fresh > blocking:
+            reserve_lot_logger.warning(
+                f"重试队列里的 sid={blocking} 已失败 ≥{self.pending_block_max_attempts} 次，"
+                f"不再压制游标（仍留在 pending，后续轮次继续补跑）"
+            )
+        return fresh
+
+    # endregion
 
     async def handle_fetch(self, params: ReserveParams) -> WorkerStatus:
         return await self.resolve_reserve(params.reserve_id)
@@ -268,7 +707,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
 
     async def handle_fetch_reserve_info(
         self, sid, is_api_fetch: bool
-    ) -> tuple[TUpReserveRelationInfo, dict]:
+    ) -> tuple[TUpReserveRelationInfo | None, dict]:
         if not is_api_fetch:
             _: TUpReserveRelationInfo | None = await self.sqlHelper.get_reserve_by_ids(
                 sid
@@ -278,8 +717,15 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             _ = None
             round_id = None
 
+        # 批量探测已经拿到这条 id 的完整响应：直接复用，省掉「发现」后再取一次。
+        # 必须在「库内已有 code==0 记录」判断之后取走：库内已完整时不重复 merge
+        # （merge 会重复投递 prize-extract / charge-lot 消息）。
+        cached = self._batch_resp_cache.pop(int(sid), None)
         if _ and _.code == 0 and _.sid is not None:
             resp_dict = _.raw_JSON
+        elif cached is not None:
+            resp_dict = cached
+            _ = await self.sqlHelper.add_reserve_info_by_resp_dict(resp_dict, round_id)
         else:
             resp_dict = await reserve_relation_info(sid)
             resp_dict["ids"] = sid
@@ -377,7 +823,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
                 f"{e}\n第{self.stats_plugin.processed_items_count}次获取直播预约\t"
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')}\trid:{sid}\n"
                 f"直播预约失效，被删除:{req1_dict}\n"
-                f"当前已经有{self.null_stop_plugin.sequential_null_count}条data为None的sid"
+                f"本轮已连续 {self._ids_since_hit} 个 id 没有有效预约"
             )
             return WorkerStatus.fail
 
@@ -423,54 +869,59 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         )
         async with self.dynamic_ts_lock:
             self.dynamic_timestamp = DynamicTimestampInfo()
+        seed_id = int(self.reserve_worker_model.params.reserve_id)
         await self.run(self.reserve_worker_model.params, pre_params=retry_params)
         # 加上这个才是最终的ids，否则ids并不会改变
         # 注意：stats_plugin.end_params 是接口用的可序列化摘要（params 已被投影），
         # 这里要读原始 WorkerModel 的 params，必须用 end_worker_model。
-        self.reserve_worker_model = self.stats_plugin.end_worker_model
+        if self.stats_plugin.end_worker_model is not None:
+            self.reserve_worker_model = self.stats_plugin.end_worker_model
         self.totoal_count = self.stats_plugin.succ_count
-        self.none_num = (
-            self.null_stop_plugin.sequential_null_count
-            if int(time.time()) - self.dynamic_timestamp.dynamic_timestamp
-            < self.EndTimeSeconds
-            else -self.null_time_quit
-        )
-        # 连续水位：游标只能推进到「最小 pending - 1」。
-        # 旧算法（末尾 sid - rollback - none_num）等价于「按最后成功的 id 起跳」，
-        # 中间任何一条失败都会被越过；现在失败的 sid 一定在重试队列里，
-        # 用它的最小值当闸门即可，无需再靠回滚数量蒙。
-        # 注意：GET_DYN 已不再用「最小 pending 回退游标」这种做法（改成游标只跟随
-        # 库内最大 rid 前进，失败 rid 由 crawl_failed_task 的 pending 批次独立补跑），
-        # 原因见 getDynDetail._resolve_latest_rid 的 docstring。这里是同模式，待统一。
+        # 本轮末尾的连续空 id 数（按 id 计；仅供统计 / 日志，不再作为停止闸门）
+        self.none_num = int(self._ids_since_hit)
+        # 游标 = 本轮**已确认扫描**的位置，而不是「最后完成的任务」：
+        # 批量探测可能一个任务都没产出（整段空洞），此时 end_worker_model 还停在种子 id，
+        # 用它会把这轮的扫描进度全部丢掉（旧实现每轮只推进 100 个 id 的放大器之一）。
+        scanned_to = max(int(self._committed_pos), seed_id)
+        # 连续水位：失败的 sid 一定在重试队列里，用「最小 pending」当闸门即可；
+        # 但只压制落在本轮扫描区间内的 pending（见 resolve_next_cursor 的 docstring）。
+        # 「失败次数已达上限」的 pending 由 pending_min_business_id 过滤掉（不压制游标）。
         pending_min = await self.pending_min_business_id()
-        if pending_min is not None:
-            finnal_rid = str(pending_min - 1)
+        cursor, cursor_note = resolve_next_cursor(
+            seed_id=seed_id,
+            scanned_to=scanned_to,
+            pending_min=pending_min,
+            rollback=self.rollback_num,
+        )
+        finnal_rid = str(cursor)
+        if cursor_note == "blocked":
             reserve_lot_logger.warning(
                 f"重试队列还有未写入成功的 sid（最小 pending={pending_min}），"
                 f"本轮游标回退到 {finnal_rid}，下一轮从该位置继续（不越过失败 sid）"
             )
-        else:
-            finnal_rid = str(
-                self.reserve_worker_model.params.reserve_id - self.rollback_num
+        elif cursor_note == "ahead":
+            reserve_lot_logger.warning(
+                f"重试队列最小 pending={pending_min} 在本轮扫描位 {scanned_to} 之后，"
+                f"不据此推进游标（该 sid 由下一轮补跑批次处理）"
             )
         reserve_lot_logger.info(
-            f"{self.reserve_worker_model}已经达到{self.null_stop_plugin.sequential_null_count}/{self.null_time_quit}条data为null信息或者最近预约时间只剩"
-            f"{self.dynamic_timestamp.get_time_str_until_now()}\n"
+            f"本轮扫描 {self._scanned_ids} 个 id、命中 {self._hit_ids} 个，"
+            f"扫描位 {scanned_to}，游标 {finnal_rid}；"
+            f"停止原因：{self._stop_reason or '未记录'}；"
+            f"空洞窗口 {self._current_null_window()}（翻倍档位 {self._gap_streak}）\n"
             f"最终成功的ids：http://api.bilibili.com/x/activity/up/reserve/relation/info?ids={self.stats_plugin.end_success_worker_model}\n"
-            f"最终ids: http://api.bilibili.com/x/activity/up/reserve/relation/info?ids={self.stats_plugin.end_worker_model}\n"
-        )
-        reserve_lot_logger.info(
-            f"{self.reserve_worker_model}已经达到{self.null_stop_plugin.sequential_null_count}/{self.null_time_quit}条data为null信息或者最近预约时间只剩"
-            f"{self.dynamic_timestamp.get_time_str_until_now()}秒，"
-            f"ids：{self.dynamic_timestamp.ids}，退出！"
-            f"当前rid记录回滚{self.rollback_num + self.none_num}条"
-            f"最终写入文件rid记录：{finnal_rid}"
+            f"最终ids: http://api.bilibili.com/x/activity/up/reserve/relation/info?ids={self.stats_plugin.end_worker_model}"
         )
         await comm_storage_redis_obj.set_val(
             comm_storage_redis_obj.RedisMap.reserve_scrapy_bot_rid_ls,
             finnal_rid,
         )
         reserve_lot_logger.info(f"结束rid设置完成\t{finnal_rid}")
+        # 本轮扫描计数用完即清：爬虫实例会被调度器复用，残留值会污染下一轮统计
+        self._scanned_ids = 0
+        self._hit_ids = 0
+        self._ids_since_hit = 0
+        self._stop_reason = ""
 
     async def generate_update_reserve_lotterys_by_round_id(
         self, round_id

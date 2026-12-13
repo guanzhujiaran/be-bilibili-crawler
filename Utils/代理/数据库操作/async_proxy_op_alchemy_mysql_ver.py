@@ -27,6 +27,7 @@ from Utils.通用.Common import GLOBAL_SCHEDULER, log_sql_retry_wrapper, asyncio
 from Utils.数据库.SqlalchemyTool import sqlalchemy_model_2_dict
 from Utils.redisTool.RedisManager import RedisManagerBase
 from Utils.代理.mdoel.ProxyTier import ProxyTier
+from Utils.代理.mdoel.request_context import current_attempt_state
 from Utils.代理.数据库操作.ProxyHealth import (
     ProxyFailureKind,
     ProxyHealthCounts,
@@ -291,6 +292,9 @@ class SelectionStats:
     #: 「Redis 分档集合里有、MySQL 点查不到（已删 / 已置黑）」的脏成员数。
     #: 它们会被 ``forget_state`` 摘掉并换下一条候选，**不算**「没有可用代理」。
     stale_member: int = 0
+    #: 本次取用的降级阶段：""（未降级）/ "warm" / "suspect" / "cold" / "degraded"。
+    #: 直接取用 cold（未验证）时固定为 "cold"，日志里按 ``fallback_stage=`` 输出。
+    fallback_stage: str = ""
 
     @property
     def blocked_ratio(self) -> float:
@@ -304,6 +308,8 @@ class SelectionStats:
         self.task_excluded += result.task_excluded
         self.prefix_blocked += result.blocked_by_prefix
         self.gate_blocked += result.gate_blocked
+        if result.fallback_stage:
+            self.fallback_stage = result.fallback_stage
 
     def merge(self, other: "SelectionStats") -> None:
         """合并另一份诊断（已验证取样 / DB 采样两条路径共用一份统计）。"""
@@ -315,6 +321,8 @@ class SelectionStats:
         self.db_scanned += other.db_scanned
         self.stale_member += other.stale_member
         self.expanded = self.expanded or other.expanded
+        if other.fallback_stage:
+            self.fallback_stage = other.fallback_stage
 
     def to_log_str(self) -> str:
         return (
@@ -324,7 +332,49 @@ class SelectionStats:
             f"MySQL已不可用={self.stale_member} "
             f"扩大采样={'是' if self.expanded else '否'} "
             f"已验证取样={self.verified_samples} 扫描行={self.db_scanned}"
+            f" fallback_stage={self.fallback_stage or '-'}"
         )
+
+
+class _ColdPickQuota:
+    """进程内「每分钟最多直接取用多少条 cold 代理」的滑动计数。
+
+    为什么要限流：冷池（``status=0`` 且 ``success_times`` 为 NULL/0）在线上有
+    58 万条，按 ``cold_probe_ratio`` 直接掺入业务请求后，不设上限等于用业务 QPS
+    全速消耗同一批坏代理 —— 失败一次很快就换下一条，重试预算全花在冷代理上。
+    每个进程（crawler / query 容器各一份）独立计数，分钟对齐即可，无需 Redis。
+    """
+
+    __slots__ = ("_minute", "_count")
+
+    def __init__(self) -> None:
+        self._minute = -1
+        self._count = 0
+
+    def allows(self, limit: int) -> bool:
+        """``limit<=0`` 表示不限制；否则本分钟计数未达上限才允许再取。"""
+        if limit <= 0:
+            return True
+        minute = int(time.time() // 60)
+        if minute != self._minute:
+            self._minute = minute
+            self._count = 0
+        return self._count < limit
+
+    def note(self) -> None:
+        self._count += 1
+
+    @property
+    def count(self) -> int:
+        """本分钟已直接取用的 cold 条数（日志 / 观测用）。"""
+        return self._count
+
+    def reset(self) -> None:
+        self._minute = -1
+        self._count = 0
+
+
+_cold_pick_quota = _ColdPickQuota()
 
 
 class SQLHelperClass(SqlHelperBase):
@@ -639,6 +689,113 @@ class SQLHelperClass(SqlHelperBase):
         """取代理串（优先用生成列，避免再解析一次 JSON）。"""
         return proxy_tab.computed_proxy_str or to_proxy_key(proxy_tab.proxy) or ""
 
+    async def _select_cold_candidate_rows(
+        self, start_id: int, limit: int
+    ) -> list[ProxyTab]:
+        """从随机主键起点取一批 **cold（未验证）** 行：``status=0`` 且 ``success_times`` 为 NULL/0。
+
+        与 ``_select_candidate_rows`` 的区别只在成功次数口径：这里只要「从未成功过」的行
+        （线上冷池 ≈ 58 万条），供业务请求按 ``cold_probe_ratio`` 直接取用验证。
+        取数方式一致：随机主键起点 + ``ORDER BY proxy_id LIMIT N`` 的索引范围扫描，
+        不用 ``ORDER BY RAND()``（详见 ``_select_candidate_rows`` 的成本说明）。
+        """
+        sql = (
+            select(ProxyTab)
+            .where(
+                ProxyTab.proxy_id >= start_id,
+                ProxyTab.status == 0,
+                or_(
+                    ProxyTab.success_times.is_(None),
+                    ProxyTab.success_times == ZOMBIE_SUCCESS_TIMES_MAX,
+                ),
+            )
+            .order_by(ProxyTab.proxy_id)
+            .limit(limit)
+        )
+        async with self.async_session() as session:
+            res = await session.execute(sql)
+        return [row for row in res.scalars().all() if row is not None]
+
+    async def _pick_cold_proxy_direct(
+        self,
+        tier: ProxyTier,
+        min_id: int,
+        max_id: int,
+        *,
+        allow_cold_probe: bool,
+        exclude_keys: frozenset[str] | set[str],
+        exclude_prefixes: frozenset[str],
+    ) -> ProxyTab | None:
+        """业务请求按 ``cold_probe_ratio`` 直接取一条 cold 代理（成功即升 hot）。
+
+        这是「非独立探活」路径：cold 不再只能由专门的探活任务带进请求，业务请求本身
+        按比例直接从 MySQL 冷池随机取一条未验证代理 —— 成功后走 ``record_success``
+        （一次成功即 hot），失败走现有的 ``_failure_transition`` 降档 / 淘汰，
+        与池内其它代理的记账口径完全一致。
+
+        闸门（顺序即短路顺序）：
+
+        1. 只在 ``allow_cold_probe=True`` 时生效（``RequestConf.allow_cold_probe`` 或
+           ``PROXY_HEALTH__COLD_PROBE_ENABLED``），默认关闭；
+        2. **不影响 fast 档**：fast 保持严格准入（EWMA + 冷却 + 在途），不从这里取；
+        3. ``cold_probe_ratio`` 抽签不过就回已验证池；
+        4. 单任务最多一条（``ProxyAttemptState.cold_used``），避免重试预算连续被 cold 吃掉；
+        5. 每进程每分钟最多 ``cold_pick_per_minute`` 条，避免同一批坏代理被全速消耗。
+        """
+        if not allow_cold_probe or tier is ProxyTier.FAST:
+            return None
+        cfg = CONFIG.proxy_health
+        ratio = max(0.0, min(1.0, float(cfg.cold_probe_ratio)))
+        if ratio <= 0 or random.random() >= ratio:
+            return None
+        attempt = current_attempt_state()
+        if attempt is not None and attempt.cold_used:
+            # 单任务最多换一次 cold：已经赌过一条，本次回到已验证池 / 正常车道
+            return None
+        if not _cold_pick_quota.allows(int(cfg.cold_pick_per_minute)):
+            sql_log.debug(
+                f"cold 直接取用已达每分钟上限（{cfg.cold_pick_per_minute} 条，"
+                f"tier={tier.value}），本次改用已验证池"
+            )
+            return None
+        batch = max(1, cfg.candidate_batch)
+        rows: list[ProxyTab] = []
+        for _ in range(max(1, cfg.pick_attempts)):
+            rows = await self._select_cold_candidate_rows(
+                random.randint(min_id, max_id), batch
+            )
+            if rows:
+                break
+        if not rows:
+            return None
+        keys = [self._proxy_key_of(row) for row in rows]
+        prefixes = [proxy_prefix_of(key) for key in keys]
+        snapshot = await proxy_health_store.read_selection_state(
+            keys, prefixes, excluded_prefixes=exclude_prefixes
+        )
+        now = int(time.time())
+        candidates: list[ProxyTab] = []
+        for row, key, prefix in zip(rows, keys, prefixes):
+            if not key or key in exclude_keys:
+                continue
+            # cold 行同样不得落在「在途打满 / 风控冷却中」的网段上
+            if not snapshot.prefix_allows(prefix, now, enforce_health=True):
+                continue
+            candidates.append(row)
+        if not candidates:
+            return None
+        proxy = random.choice(candidates)
+        _cold_pick_quota.note()
+        if attempt is not None:
+            attempt.note_cold_used()
+        sql_log.info(
+            f"event=proxy_pick fallback_stage=cold tier={tier.value} "
+            f"proxy={self._proxy_key_of(proxy)} "
+            f"ratio={ratio:g} 本分钟已取={_cold_pick_quota.count}"
+            f"/{cfg.cold_pick_per_minute or '不限'} 扫描行={len(rows)}"
+        )
+        return proxy
+
     async def _pick_proxy_by_tier(
         self,
         rows: list[ProxyTab],
@@ -915,7 +1072,10 @@ class SQLHelperClass(SqlHelperBase):
             同 /64、/24 内换地址不重试（风控按段聚合）。两个档位都会排除它。
         :param allow_cold_probe: 显式探活：允许把 cold（无健康记录 = 未验证）代理
             放进本次请求。默认 False —— 池内 99.6% 的行都是 cold，
-            业务流量不该替代理池做验证（2026-12-02 事故）。
+            业务流量不该替代理池做验证（2026-12-02 事故）。置 True 后按
+            ``cold_probe_ratio`` 直接从 MySQL 冷池取（``_pick_cold_proxy_direct``）：
+            成功一次即升 hot，失败按现有降档淘汰；受
+            ``cold_pick_per_minute`` 与「单任务一条」约束，且 fast 档不参与。
 
         ``SelectionStats`` 里分别记录「本任务排除 / 段冷却 / fast 闸门」挡掉的条数：
         任务级排除**不再在查询前提前过滤**，否则会从 ``candidates`` 与扩样比例里消失。
@@ -932,6 +1092,22 @@ class SQLHelperClass(SqlHelperBase):
         )
         batch = max(1, cfg.candidate_batch)
         attempts = max(1, cfg.pick_attempts)
+
+        # 第零步（只在不 fast、且开了 cold 探活时）：按 ``cold_probe_ratio`` 直接从
+        # MySQL 冷池取一条未验证代理。必须在「已验证分档取样」之前 —— 那一步一旦命中
+        # 就 return（``select_random_proxy_detailed`` 的历史早退），后面的 cold 掺入分支
+        # 永远不可达，冷池 58 万条就一条也用不上（2026-12-13 生产现场）。
+        cold = await self._pick_cold_proxy_direct(
+            tier,
+            min_id,
+            max_id,
+            allow_cold_probe=allow_cold_probe,
+            exclude_keys=excluded,
+            exclude_prefixes=excluded_prefixes,
+        )
+        if cold is not None:
+            stats.fallback_stage = "cold"
+            return cold, stats
 
         # 第一步：从「已验证分档集合」（hot → warm → suspect）直接取样。
         # 代理池 68 万行里已验证的只有几千条，随机主键起点几乎抽不到（实测 80 次中 1 次），

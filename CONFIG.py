@@ -370,23 +370,52 @@ class GetOthersLotDynConfig(BaseModel):
 class LiveLotteryConfig(BaseModel):
     """直播抽奖爬虫配置（env: LIVE_LOTTERY__ROOM_IDS 等）。
 
-    房间号为空时爬虫不产生任何任务，不会发请求。
+    实测（2026-12-13）：
+    - 全站房间可用 ``parent_area_id=0&area_id=0`` 分页枚举，``page_size<=99``；
+    - ``Anchor/Check`` 无需登录即可稳定返回天选时刻；
+    - Web 端 ``getLotteryInfoWeb`` 是金宝箱/红包的唯一来源，但会间歇 -352；
+    - 默认出口策略 ``auto``：自建 IPv6 优先，失败降级直连，不碰公共代理池。
     """
 
     room_ids: list[int] = Field(
         default_factory=list,
-        description="待采集的直播间 room_id 列表，如 LIVE_LOTTERY__ROOM_IDS='[12345,67890]'",
+        description="手工指定的直播间 room_id 列表，如 LIVE_LOTTERY__ROOM_IDS='[12345,67890]'",
     )
     need_guard: bool = Field(default=True, description="getLotteryInfo 的 need_guard 参数")
     redis_key_prefix: str = "live_lottery:snapshot:"
     cron: str = "*/30 * * * *"
     interval_seconds: int = 30 * 60
-    # 抽奖没有全站 id 列表：room_source=manual 用 room_ids；area 则按分区分页自动发现房间。
-    room_source: Literal["manual", "area"] = "manual"
+    # 房间来源：manual=仅手工 room_ids；site=全站房间分页（推荐）；area=按分区枚举
+    room_source: Literal["manual", "site", "area"] = "site"
+    max_rooms: int = Field(
+        default=500,
+        description="site 模式单轮最多扫描的房间数（按 online 排序取热门），0=不限制",
+    )
+    site_room_page_size: int = Field(
+        default=99,
+        ge=1,
+        le=99,
+        description="全站房间分页大小；实测 >99 会被服务端降级为 20",
+    )
+    egress_mode: Literal["auto", "ipv6", "direct", "pool"] = Field(
+        default="auto",
+        description=(
+            "出口策略：auto=自建 IPv6 优先、失败降级直连（不碰公共代理池）；"
+            "ipv6=仅自建 IPv6；direct=仅直连；pool=公共代理池（应急）"
+        ),
+    )
     max_pages_per_area: int = 5
     room_page_size: int = 30
     room_sort_type: str = "online"
     max_areas: int = 0  # 0 = 全部分区；>0 只扫前 N 个分区（灰度用）
+    room_refresh_seconds: int = Field(
+        default=900,
+        ge=0,
+        description="「当前在播房间」快照的刷新间隔（秒）。area/site 模式每爬到一个间隔"
+        "就重新枚举一次房间列表：把已下播的房间从待爬队列里剔掉（不再为它们花请求），"
+        "并把新开播的房间补进来。0 = 一轮只枚举一次（旧行为）。"
+        "实测全量 area 枚举约 100 秒 / 9500 个在播房间，别设得太小。",
+    )
 
 
 class CrawlerPushConfig(BaseModel):
@@ -494,6 +523,13 @@ class ProxyHealthConfig(BaseModel):
         description="是否允许业务请求随机掺入 cold（未验证）代理。"
         "False（默认）= cold 只能由显式探活（RequestConf.allow_cold_probe）进入；"
         "置 True 仅用于「池子刚建立、还没验证过任何代理」的过渡期",
+    )
+    cold_pick_per_minute: int = Field(
+        default=60,
+        description="每进程每分钟最多直接取用多少条 cold 代理（按 cold_probe_ratio 命中后计数）。"
+        "它的作用是防止同一批坏代理把重试预算反复吃掉：冷池 58 万条时，"
+        "不设上限等于按业务 QPS 全速消耗。<=0 表示不限制（开关仍由 cold_probe_enabled / "
+        "cold_probe_ratio 控制）",
     )
     # ---- slow 档（免费池默认车道）取用闸门：整体对齐老版本 select_proxy("rand") ----
     # 老版本口径是「随机取一条 status 可用的就用」。健康状态机现在只做**记账与排序偏好**

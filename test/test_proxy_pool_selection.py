@@ -977,3 +977,151 @@ async def test_zombie_probe_only_for_slow_tier(monkeypatch):
     seen.clear()
     await SQLHelper.select_random_proxy_detailed(tier=ProxyTier.FAST)
     assert seen and not any(seen), f"fast 档不应取僵尸：{seen}"
+
+
+# ---------------------------------------------------------------------------
+# cold 直接取用（业务请求按 cold_probe_ratio 从 MySQL 冷池取，非独立探活）
+# ---------------------------------------------------------------------------
+
+
+async def test_slow_directly_picks_cold_when_probe_enabled(monkeypatch):
+    """cold_probe_enabled / allow_cold_probe 打开后，业务请求按比例直接取 cold。
+
+    2026-12-13 生产现场：cold 池 579,934 条（status=0 且 success_times NULL/0）
+    一条都没被用过 —— ``select_random_proxy_detailed`` 在「已验证分档取样」命中后
+    立即 return，后面按比例掺 cold 的分支永远不可达。这里验证顺序被修正：
+    抽签命中时直接从 MySQL 冷池取一条，**优先于**已验证池。
+    """
+    import Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver as sql_mod
+
+    cold = _FakeProxyRow(key="http://188.95.10.7:8000", success_times=None, score=10)
+    warm = _FakeProxyRow(key="http://warm:1", success_times=9, score=80)
+    _stub_health(
+        monkeypatch,
+        mapping={
+            "http://warm:1": ProxyHealthRecord(
+                state=ProxyHealthState.WARM, ewma_success=0.9
+            )
+        },
+        verified=["http://warm:1"],
+    )
+    _stub_db_rows(monkeypatch, {"http://warm:1": warm})
+
+    async def _cold_rows(self, start_id: int, limit: int):
+        return [cold]
+
+    monkeypatch.setattr(type(SQLHelper), "_select_cold_candidate_rows", _cold_rows)
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(sql_mod.random, "random", lambda: 0.0)  # 抽签必中
+    sql_mod._cold_pick_quota.reset()
+
+    proxy, stats = await SQLHelper.select_random_proxy_detailed(
+        tier=ProxyTier.SLOW, allow_cold_probe=True
+    )
+
+    assert proxy is cold, "开 cold 探活时应直接从冷池取，而不是先回已验证池"
+    assert stats.fallback_stage == "cold"
+
+
+async def test_fast_tier_never_directly_picks_cold(monkeypatch):
+    """fast 档严格准入不变：即使 allow_cold_probe=True 也不从冷池直接取。"""
+    import Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver as sql_mod
+
+    scanned: list[bool] = []
+
+    async def _cold_rows(self, start_id: int, limit: int):
+        scanned.append(True)
+        return []
+
+    row = _FakeProxyRow(key="http://good:1", success_times=10, score=100)
+    _stub_health(
+        monkeypatch,
+        mapping={
+            "http://good:1": ProxyHealthRecord(
+                state=ProxyHealthState.HOT, ewma_success=0.99
+            )
+        },
+        verified=["http://good:1"],
+    )
+    _stub_db_rows(monkeypatch, {"http://good:1": row})
+    monkeypatch.setattr(type(SQLHelper), "_select_cold_candidate_rows", _cold_rows)
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(sql_mod.random, "random", lambda: 0.0)
+    sql_mod._cold_pick_quota.reset()
+
+    proxy, _ = await SQLHelper.select_random_proxy_detailed(
+        tier=ProxyTier.FAST, allow_cold_probe=True
+    )
+
+    assert proxy is row
+    assert scanned == [], "fast 档不得扫描冷池"
+
+
+async def test_cold_direct_pick_respects_per_minute_limit(monkeypatch):
+    """每分钟 cold 取用上限：打满后本次回到已验证池，避免同一批坏代理反复消耗预算。"""
+    import Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver as sql_mod
+
+    cold = _FakeProxyRow(key="http://188.95.10.8:8000", success_times=0, score=10)
+    warm = _FakeProxyRow(key="http://warm:2", success_times=9, score=80)
+    _stub_health(
+        monkeypatch,
+        mapping={
+            "http://warm:2": ProxyHealthRecord(
+                state=ProxyHealthState.WARM, ewma_success=0.9
+            )
+        },
+        verified=["http://warm:2"],
+    )
+    _stub_db_rows(monkeypatch, {"http://warm:2": warm})
+
+    async def _cold_rows(self, start_id: int, limit: int):
+        return [cold]
+
+    monkeypatch.setattr(type(SQLHelper), "_select_cold_candidate_rows", _cold_rows)
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(sql_mod.random, "random", lambda: 0.0)
+    monkeypatch.setattr(CONFIG.proxy_health, "cold_pick_per_minute", 1)
+    sql_mod._cold_pick_quota.reset()
+
+    first = await SQLHelper.select_random_proxy(
+        tier=ProxyTier.SLOW, allow_cold_probe=True
+    )
+    second = await SQLHelper.select_random_proxy(
+        tier=ProxyTier.SLOW, allow_cold_probe=True
+    )
+
+    assert first is cold
+    assert second is warm, "分钟配额打满后应回到已验证池"
+
+
+async def test_cold_direct_pick_skips_cooling_prefix(monkeypatch):
+    """冷池行同样要过前缀闸门：网段在风控冷却中时不取，避免刚被风控的段再赌一次。"""
+    import Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver as sql_mod
+
+    cold = _FakeProxyRow(key="http://45.74.31.50:8080", success_times=None, score=10)
+    cooling_prefix = proxy_prefix_of("http://45.74.31.50:8080")
+    _stub_health(
+        monkeypatch,
+        mapping={},
+        verified=[],
+        prefix_records={cooling_prefix: ProxyPrefixRecord(cooldown_until=10**12)},
+    )
+
+    async def _cold_rows(self, start_id: int, limit: int):
+        return [cold]
+
+    async def _no_rows(self, start_id: int, limit: int, probe_zombie: bool = False):
+        return []
+
+    monkeypatch.setattr(type(SQLHelper), "_select_cold_candidate_rows", _cold_rows)
+    monkeypatch.setattr(type(SQLHelper), "_select_candidate_rows", _no_rows)
+    monkeypatch.setattr(SQLHelper, "_get_proxy_id_range", _fake_id_range(2, 100))
+    monkeypatch.setattr(sql_mod.random, "random", lambda: 0.0)
+    sql_mod._cold_pick_quota.reset()
+
+    assert (
+        await SQLHelper.select_random_proxy(
+            tier=ProxyTier.SLOW, allow_cold_probe=True
+        )
+        is None
+    )

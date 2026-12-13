@@ -38,7 +38,10 @@ from Utils.加密.wbi加密 import (
     gen_dm_args,
     get_wbi_params,
 )
-from Utils.GrpcUtils.response.check_resp import check_reserve_relation_info
+from Utils.GrpcUtils.response.check_resp import (
+    ReserveRelationInfoResponseError,
+    check_reserve_relation_info,
+)
 
 # ===== get_lot_notice 的响应码约定 =====
 # -9999：代理服务器自己的响应（不是 B 站响应），保持原样直接返回，不当作业务错误
@@ -285,6 +288,76 @@ async def reserve_relation_info(
     )
     check_reserve_relation_info(req_dict, ids=ids, params=params)
     return req_dict
+
+
+#: 预约关系批量查询的单次 id 上限（接口硬限制）。
+#: 实测 2026-12-13：30 个正常，40 个返回 ``{"code":0,"data":"查询的预约ID数量过多"}``。
+RESERVE_RELATION_INFO_BATCH_MAX = 30
+
+
+@request_wrapper
+async def reserve_relation_info_multi(
+    ids: list[int],
+    request_conf: RequestConf = RequestConf(
+        is_use_custom_proxy=True, is_use_available_proxy=False
+    ),
+) -> dict[int, dict]:
+    """批量查询预约关系信息：一次最多 ``RESERVE_RELATION_INFO_BATCH_MAX`` 个 id。
+
+    接口本身支持 ``ids=a,b,c``，返回的 ``data.list`` **只包含存在的 id**（不存在的
+    直接不出现），全部不存在时 ``data=null``（实测 2026-12-13）。id 空洞扫描靠它
+    把「跨几万个空 id」的成本从 N 次请求降到 N/30 次。
+
+    单 id 的 ``reserve_relation_info`` 保持不变（它的 ``check_reserve_relation_info``
+    要求响应里出现 ``str(ids)``，批量时是逗号串，不能复用同一个校验）。
+
+    :return: ``{sid: 单条原始记录}``；全部不存在时返回空 dict。
+    """
+    id_list = [int(i) for i in ids]
+    if not id_list:
+        return {}
+    if len(id_list) > RESERVE_RELATION_INFO_BATCH_MAX:
+        raise ReserveRelationInfoResponseError(
+            message=(
+                f"批量查询 id 数超过接口上限（{len(id_list)} > "
+                f"{RESERVE_RELATION_INFO_BATCH_MAX}）"
+            ),
+            code=-1,
+        )
+    params = {"ids": ",".join(str(i) for i in id_list)}
+    req_dict = await _bili_get(
+        URL_RESERVE_RELATION_INFO, request_conf, params=params
+    )
+    code = req_dict.get("code")
+    data = req_dict.get("data")
+    # 9999 是历史口径里的「无数据」，与 0 一样按空处理
+    if code not in (0, 9999):
+        raise ReserveRelationInfoResponseError(
+            message=f"批量查询响应代码错误！count={len(id_list)} code={code}",
+            code=code,
+        )
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        # 最典型的是 id 超限：{"code":0,"data":"查询的预约ID数量过多"}
+        raise ReserveRelationInfoResponseError(
+            message=(
+                f"批量查询响应非预期（count={len(id_list)}）：{str(data)[:120]}"
+            ),
+            code=code,
+        )
+    raw_list = data.get("list")
+    if not isinstance(raw_list, dict):
+        return {}
+    result: dict[int, dict] = {}
+    for key, value in raw_list.items():
+        try:
+            sid = int(key)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, dict):
+            result[sid] = value
+    return result
 
 
 __BILI_DYN_SPM_IDS = ["333.1368", "333.1387"]

@@ -223,9 +223,13 @@ class ReserveScrapyRobotConfig(CrawlerConfig):
     requeue_on_fetch_fail: bool = True
     max_requeue_per_task: int | None = 20
     logger: Any = reserve_lot_logger
+    # 不再挂 SequentialNullStopPlugin：
+    # 1. 预约的「连续 null」现在是**按 id 计**的（批量探测跳过空 id，不再一个 id 一个任务），
+    #    插件按任务计的口径对不上，真正的停止在 scrapyReserveJsonData._scan_stop_reason；
+    # 2. 插件每个任务都做一次 O(n) 的 numpy 重算（np.append + where/diff），
+    #    大轮次（数十万命中）会在事件循环里累计几十秒到几十分钟的纯 CPU 开销。
     plugins: List[PluginConfig] = [
         PluginConfig("stats_plugin", StatsPlugin, {"push_result": True}),
-        PluginConfig("null_stop_plugin", SequentialNullStopPlugin),
     ]
 
 

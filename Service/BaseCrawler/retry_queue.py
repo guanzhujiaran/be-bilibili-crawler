@@ -234,18 +234,26 @@ class CrawlFailedTaskDao(SqlHelperBase):
         ]
 
     @log_sql_retry_wrapper()
-    async def min_pending_business_id(self, task_type: str) -> int | None:
+    async def min_pending_business_id(
+        self, task_type: str, max_attempts: int | None = None
+    ) -> int | None:
         """该爬虫**最小**的待重试业务 id；没有 pending 返回 ``None``。
 
         游标推进的唯一判据：只有「最小 pending」都比当前 id 大，才允许把游标推过去，
         否则失败 id 会被后续成功越过（2026-11-16 丢 8 条 rid 的直接原因）。
+
+        :param max_attempts: 只统计 ``attempts < max_attempts`` 的 pending。
+            用于「一个永远失败的 id 不能把游标钉死」的场景 —— 该 id 仍然留在
+            ``pending`` 队列里由后续轮次补跑，只是不再压制游标前进。
+            ``None`` = 不设阈值（历史行为，任何 pending 都压制）。
         """
-        stmt = select(func.min(CrawlFailedTask.business_id)).where(
-            and_(
-                CrawlFailedTask.task_type == task_type,
-                CrawlFailedTask.status == RetryTaskStatus.PENDING.value,
-            )
-        )
+        conditions = [
+            CrawlFailedTask.task_type == task_type,
+            CrawlFailedTask.status == RetryTaskStatus.PENDING.value,
+        ]
+        if max_attempts is not None:
+            conditions.append(CrawlFailedTask.attempts < max(1, int(max_attempts)))
+        stmt = select(func.min(CrawlFailedTask.business_id)).where(and_(*conditions))
         async with self.async_session() as session:
             res = await session.execute(stmt)
             value = res.scalar()
