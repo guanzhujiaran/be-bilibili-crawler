@@ -68,6 +68,8 @@ class LiveLotteryItem(BaseModel):
     # 以下字段从 raw_json 透出，供前端渲染 B 站福袋样式（奖品图 / 数量 / 参与条件）
     award_num: int = 0
     award_image: str | None = None
+    # 人均金额（元）：raw_json.award_per_capita 单位为分，仅天选时刻 / 普通红包有值
+    award_amount: float | None = None
     require_type: int = 0
     require_value: int = 0
     require_text: str | None = None

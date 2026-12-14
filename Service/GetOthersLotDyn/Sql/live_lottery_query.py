@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 from sqlalchemy import Integer, and_, case, func, or_, select
 
@@ -181,6 +182,99 @@ class LiveLotteryReadHelper:
             ).all()
         stats = [(str(row[0]), int(row[1])) for row in rows]
         return stats, sum(total for _, total in stats)
+
+    @log_sql_retry_wrapper()
+    async def summary_stats(
+        self,
+        *,
+        yesterday_start: datetime,
+        prev_day_start: datetime,
+        today_start: datetime,
+        week_start: datetime,
+        month_start: datetime,
+        now_ts: int | None = None,
+    ) -> dict[str, int]:
+        """数据汇总（GetLotteryDataSummary）用的直播抽奖统计。
+
+        背景：汇总行原先读 Redis ``all_live_lot``，但直播抽奖已改为落库
+        ``t_live_lottery``，Redis 键不再更新，导致汇总恒为 0。这里统一以数据库为准：
+        - ``not_drawn``：按跨类型「进行中」条件统计，与直播抽奖列表的 status=-1 同口径；
+        - ``drawing_soon_24h``：进行中且 ``end_time`` 落在未来 24 小时内
+          （``end_time=0`` 的记录结束时间未知，不计入）；
+        - 新增类指标按 ``first_seen_at``（首次收录时间）分窗口统计。
+        """
+        if now_ts is None:
+            now_ts = int(time.time())
+        ongoing_cond = live_lottery_ongoing_condition(now_ts)
+        # 天选时刻 / 普通红包落库时 end_time=0，真实结束时间要从 raw_json 剩余秒推导，
+        # 否则「24h 内开奖」永远统计不到这两类（与直播列表的过期判定保持同一口径）。
+        effective_end = case(
+            (
+                and_(
+                    TLiveLottery.lottery_type == "anchor",
+                    TLiveLottery.end_time == 0,
+                ),
+                _raw_expire_ts("$.time"),
+            ),
+            (
+                and_(
+                    TLiveLottery.lottery_type == "red_pocket",
+                    TLiveLottery.end_time == 0,
+                ),
+                _raw_expire_ts("$.remain_time"),
+            ),
+            else_=TLiveLottery.end_time,
+        )
+        soon_cond = and_(
+            ongoing_cond,
+            effective_end > now_ts,
+            effective_end <= now_ts + 86400,
+        )
+        first_seen = TLiveLottery.first_seen_at
+
+        async with SqlHelper.async_session() as session:
+            row = (
+                await session.execute(
+                    select(
+                        func.count().label("total"),
+                        func.sum(case((ongoing_cond, 1), else_=0)).label("not_drawn"),
+                        func.sum(case((soon_cond, 1), else_=0)).label(
+                            "drawing_soon_24h"
+                        ),
+                        func.sum(
+                            case(
+                                (
+                                    and_(
+                                        first_seen >= yesterday_start,
+                                        first_seen < today_start,
+                                    ),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ).label("new_yesterday"),
+                        func.sum(
+                            case(
+                                (
+                                    and_(
+                                        first_seen >= prev_day_start,
+                                        first_seen < yesterday_start,
+                                    ),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ).label("new_prev_day"),
+                        func.sum(
+                            case((first_seen >= week_start, 1), else_=0)
+                        ).label("new_this_week"),
+                        func.sum(
+                            case((first_seen >= month_start, 1), else_=0)
+                        ).label("new_this_month"),
+                    )
+                )
+            ).one()
+        return {key: int(value or 0) for key, value in row._mapping.items()}
 
 
 live_lottery_read_helper = LiveLotteryReadHelper()

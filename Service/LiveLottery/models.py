@@ -15,11 +15,25 @@ from __future__ import annotations
 
 import time
 from enum import StrEnum
-from typing import Generic, TypeVar
+from typing import Annotated, Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 T = TypeVar("T")
+
+
+def _cents_or_zero(value: object) -> int:
+    """金额字段容错：单位是分，服务端可能给 int / 字符串 / 小数。"""
+    if value is None or value == "":
+        return 0
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+#: 以「分」为单位的金额字段；对外换算成元时 ÷100
+AwardCents = Annotated[int, BeforeValidator(_cents_or_zero)]
 
 
 class LiveLotteryType(StrEnum):
@@ -126,6 +140,8 @@ class AnchorLottery(BiliModel):
     gift_num: int = Field(default=0, alias="gift_num")
     cur_gift_num: int = Field(default=0, alias="cur_gift_num")
     award_num: int = Field(default=0, alias="award_num")
+    # 人均奖品金额，单位为分（÷100 = 元）；未配置时为 0
+    award_per_capita: AwardCents = Field(default=0, alias="award_per_capita")
     award_name: str = ""
     award_image: str = ""
     asset_icon: str = ""
@@ -166,6 +182,8 @@ class RedPacketLottery(BiliModel):
 
     id: int = 0
     num: int = 0
+    # 人均红包金额，单位为分（÷100 = 元）；未配置时为 0
+    award_per_capita: AwardCents = Field(default=0, alias="award_per_capita")
     server_hash: int = Field(default=1, alias="server_hash")
     sender_uid: int = Field(default=0, alias="sender_uid")
     sender_name: str = ""

@@ -98,10 +98,6 @@ from Models.lottery_database.bili.LiveLotteryModels import (
 from Service.GetOthersLotDyn.Sql.live_lottery_query import live_lottery_read_helper
 from Service.GetOthersLotDyn.Sql.sql_helper import SqlHelper
 from Service.GetOthersLotDyn.Sql.models import TLotExtraInfo
-from Models.lottery_database.redisModel.biliRedisModel import (
-    bili_live_lottery_redis,
-    BiliLiveLotteryRedis,
-)
 from Service.opus新版官方抽奖.活动抽奖.话题抽奖.SqlHelper import topic_sqlhelper
 
 from .base import NoCacheTs, lottery_query_cache_key, new_router
@@ -131,7 +127,9 @@ _LOTDATA_TYPE_KEYS: List[tuple[int, str, str]] = [
 ]
 _BUSINESS_TYPE_NAME = {bt: name for bt, _, name in _LOTDATA_TYPE_KEYS}
 _BUSINESS_TYPE_KEY = {bt: key for bt, key, _ in _LOTDATA_TYPE_KEYS}
-# 趋势图展示的数据源（话题/直播没有收录时间，无法按天统计新增）
+# 趋势图展示的数据源：话题抽奖没有收录时间，无法按天统计新增；
+# 直播抽奖虽已落库（first_seen_at），但属于独立数据源，本轮只在其汇总行统计新增，
+# 暂不并入趋势图。
 _SUMMARY_TREND_KEYS = ("official", "reserve", "charge", "others_dyn")
 # 开奖趋势只统计 lotdata 三类：它们有权威的开奖时间（lottery_time），
 # 第三方动态的开奖时间只是 LLM 从文本提取的字符串，口径不可靠，故不纳入。
@@ -492,8 +490,22 @@ def _live_lottery_raw(row) -> dict:
     return {}
 
 
+def _live_lottery_award_amount(lottery_type: str, raw: dict) -> float | None:
+    """人均金额（元）：``award_per_capita`` 单位为分，仅天选时刻 / 普通红包有值。"""
+    if lottery_type not in (
+        LiveLotteryType.ANCHOR.value,
+        LiveLotteryType.RED_POCKET.value,
+    ):
+        return None
+    try:
+        cents = int(round(float(raw.get("award_per_capita") or 0)))
+    except (TypeError, ValueError):
+        return None
+    return round(cents / 100, 2) if cents > 0 else None
+
+
 def _to_live_lottery_item(row) -> LiveLotteryItem:
-    """``t_live_lottery`` 行 → 对外条目（奖品图 / 数量 / 参与条件从 raw_json 透出）。"""
+    """``t_live_lottery`` 行 → 对外条目（奖品图 / 数量 / 金额 / 参与条件从 raw_json 透出）。"""
     raw = _live_lottery_raw(row)
     last_seen_ts = _live_lottery_ts(row.last_seen_at)
     end_time = int(row.end_time or 0)
@@ -533,6 +545,7 @@ def _to_live_lottery_item(row) -> LiveLotteryItem:
         last_seen_at=last_seen_ts,
         award_num=int(raw.get("award_num") or raw.get("num") or 0),
         award_image=raw.get("award_image") or raw.get("asset_icon") or None,
+        award_amount=_live_lottery_award_amount(str(row.lottery_type), raw),
         require_type=int(raw.get("require_type") or 0),
         require_value=int(raw.get("require_value") or 0),
         require_text=raw.get("require_text") or raw.get("require_message") or None,
@@ -699,7 +712,7 @@ async def api_GetLotteryDataSummary(t: NoCacheTs = None):
         others_summary,
         others_trend,
         topic_stats,
-        live_raw,
+        live_summary,
     ) = await asyncio_gather(
         grpc_sql_helper.get_lottery_base_stats(
             yesterday_start=yesterday_start,
@@ -727,8 +740,13 @@ async def api_GetLotteryDataSummary(t: NoCacheTs = None):
         ),
         SqlHelper.get_others_lot_daily_new_trend(trend_start),
         topic_sqlhelper.get_traffic_card_summary(),
-        bili_live_lottery_redis._get(
-            BiliLiveLotteryRedis.RedisMap.all_live_lot.value
+        live_lottery_read_helper.summary_stats(
+            yesterday_start=yesterday_start,
+            prev_day_start=prev_day_start,
+            today_start=today_start,
+            week_start=week_start,
+            month_start=month_start,
+            now_ts=now_ts,
         ),
     )
 
@@ -811,18 +829,18 @@ async def api_GetLotteryDataSummary(t: NoCacheTs = None):
         topic_row.not_drawn = _safe_int(topic_stats.get("not_drawn"))
     rows.append(topic_row)
 
-    # ---- 直播抽奖（Redis all_live_lot）：仅统计总量与未结束数 ----
+    # ---- 直播抽奖（t_live_lottery）：总量 / 进行中 / 24h 内开奖 / 各时间窗口新增 ----
     live_row = LotterySummaryRow(
-        key="live", type_name="直播抽奖", source="Redis all_live_lot"
+        key="live", type_name="直播抽奖", source="t_live_lottery"
     )
-    if live_raw is not None:
-        live_items = json.loads(live_raw) if live_raw else []
-        live_row.total = len(live_items)
-        end_times = [int(x.get("end_time") or 0) for x in live_items]
-        live_row.not_drawn = sum(1 for ts in end_times if ts > now_ts)
-        live_row.drawing_soon_24h = sum(
-            1 for ts in end_times if now_ts < ts <= now_ts + 86400
-        )
+    if live_summary:
+        live_row.total = live_summary.get("total", 0)
+        live_row.not_drawn = live_summary.get("not_drawn")
+        live_row.drawing_soon_24h = live_summary.get("drawing_soon_24h")
+        live_row.new_yesterday = live_summary.get("new_yesterday")
+        live_row.new_prev_day = live_summary.get("new_prev_day")
+        live_row.new_this_week = live_summary.get("new_this_week")
+        live_row.new_this_month = live_summary.get("new_this_month")
     rows.append(live_row)
 
     # ---- 近 N 天新增趋势（缺失的天 / 数据源补 0，保证折线连续） ----
