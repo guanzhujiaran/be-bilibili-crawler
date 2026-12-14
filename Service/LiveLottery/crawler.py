@@ -12,6 +12,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import suppress
 
 from CONFIG import CONFIG
 from dao.commStorageRedisObj import comm_storage_redis_obj
@@ -58,6 +59,10 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
         self._live_rooms_at: float = 0.0
         # 快照对应的房间来源：运行时改 room_source（manual/site/area）必须让旧快照失效
         self._live_rooms_source: str = ""
+        # 跨轮续爬游标（Redis SET，按 room_id 去重；进程重启后从 Redis 恢复）
+        self._cursor_rooms: set[int] = set()
+        self._cursor_source: str = ""
+        self._cursor_loaded: bool = False
 
     async def is_stop(self) -> bool:
         return False
@@ -91,6 +96,9 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
             self._live_rooms = ()
             self._live_rooms_at = 0.0
             self._live_rooms_source = cfg.room_source
+            # room_source 变化后旧游标不再适用（不同 key / 不同房间集合）
+            self._cursor_loaded = False
+            self._cursor_rooms = set()
         if not force and not self._snapshot_expired():
             return self._live_rooms
         try:
@@ -126,6 +134,70 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
 
     # endregion
 
+    # region 跨轮续爬游标（cron 杀旧开新后从上次中断处继续）
+    def _cursor_key(self) -> str:
+        cfg = CONFIG.live_lottery
+        return f"{cfg.cursor_key_prefix}{cfg.room_source}"
+
+    async def _load_cursor(self) -> set[int]:
+        """读取游标；失败 / 关闭时降级为空集合（本轮从头爬，不阻断采集）。"""
+        cfg = CONFIG.live_lottery
+        if not cfg.cursor_enabled:
+            return set()
+        if self._cursor_loaded and self._cursor_source == cfg.room_source:
+            return self._cursor_rooms
+        try:
+            members = await comm_storage_redis_obj.smembers(self._cursor_key())
+            self._cursor_rooms = {
+                int(value) for value in members if str(value).lstrip("-").isdigit()
+            }
+        except Exception as error:
+            self.log.warning(
+                self.format_log(
+                    f"event=live_cursor_load_failed source={cfg.room_source} "
+                    f"error={error}（降级为本轮从头爬）"
+                )
+            )
+            self._cursor_rooms = set()
+        self._cursor_source = cfg.room_source
+        self._cursor_loaded = True
+        return self._cursor_rooms
+
+    async def _mark_cursor(self, room_id: int) -> None:
+        """把已采集房间写入游标；失败只告警，不影响采集。"""
+        cfg = CONFIG.live_lottery
+        if not cfg.cursor_enabled or room_id <= 0:
+            return
+        self._cursor_rooms.add(room_id)
+        try:
+            await comm_storage_redis_obj.sadd(self._cursor_key(), room_id)
+            await comm_storage_redis_obj.expire(self._cursor_key(), cfg.cursor_ttl_seconds)
+        except Exception as error:
+            self.log.warning(
+                self.format_log(
+                    f"event=live_cursor_write_failed room={room_id} error={error}"
+                )
+            )
+
+    async def _reset_cursor(self, reason: str) -> None:
+        """重置游标（覆盖率达到阈值 / 一轮跑完 / room_source 变化）。"""
+        cfg = CONFIG.live_lottery
+        if not cfg.cursor_enabled:
+            return
+        try:
+            await comm_storage_redis_obj.del_val(self._cursor_key())
+        except Exception as error:
+            self.log.warning(
+                self.format_log(f"event=live_cursor_reset_failed reason={reason} error={error}")
+            )
+        self._cursor_rooms = set()
+
+    def _cursor_coverage(self, snapshot: Sequence[int]) -> float:
+        if not snapshot:
+            return 0.0
+        return len(self._cursor_rooms & set(snapshot)) / len(snapshot)
+    # endregion
+
     async def key_params_gen(
         self, params: LiveLotteryParams | None = None
     ) -> AsyncGenerator[LiveLotteryParams, None]:
@@ -145,13 +217,30 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
         if cfg.room_source == "manual":
             return
 
+        # 跨轮续爬：先恢复上一轮游标；被 cron 杀掉后下一轮从这里继续
+        await self._load_cursor()
+
         # 每轮开始时：``room_refresh_seconds<=0`` 视为「一轮只枚举一次」，强制枚举；
         # 否则按快照 TTL 决定（上一轮刚枚举过就复用，省掉 ~100 秒的发现开销）。
         force_round_refresh = int(cfg.room_refresh_seconds) <= 0
+        snapshot = await self._live_room_snapshot(force=force_round_refresh)
+
+        # 游标已覆盖当前快照的绝大部分 → 开启新一轮，从头部重新枚举采集
+        if cfg.cursor_enabled and snapshot:
+            coverage = self._cursor_coverage(snapshot)
+            if coverage >= cfg.cursor_reset_ratio:
+                await self._reset_cursor("coverage")
+                self.log.info(
+                    self.format_log(
+                        f"event=live_cursor_round_reset coverage={coverage:.3f} "
+                        f"rooms={len(snapshot)}"
+                    )
+                )
+
         pending: deque[int] = deque(
             room_id
-            for room_id in await self._live_room_snapshot(force=force_round_refresh)
-            if room_id not in seen
+            for room_id in snapshot
+            if room_id not in seen and room_id not in self._cursor_rooms
         )
         while pending:
             if self._snapshot_expired():
@@ -160,7 +249,9 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
                     before = len(pending)
                     # 以新快照为准：下播的直接丢弃（不再浪费两次请求），新开播的补进来
                     pending = deque(
-                        room_id for room_id in fresh if room_id not in seen
+                        room_id
+                        for room_id in fresh
+                        if room_id not in seen and room_id not in self._cursor_rooms
                     )
                     dropped = before - len(pending)
                     if dropped > 0:
@@ -171,12 +262,27 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
                             )
                         )
             if not pending:
+                # 一轮真正跑完：清空游标，下一轮从最新快照头部开始
+                await self._reset_cursor("round_complete")
+                self.log.info(
+                    self.format_log(
+                        f"event=live_cursor_round_complete source={cfg.room_source}"
+                    )
+                )
                 return
             room_id = pending.popleft()
             if room_id in seen:
                 continue
             seen.add(room_id)
+            # 先落游标再交给 worker：即使本轮被取消，下一轮也不会重复这个房间
+            await self._mark_cursor(room_id)
             yield LiveLotteryParams(room_id=room_id)
+
+        # 队列自然耗尽 = 一轮真正跑完：清空游标，下一轮从最新快照头部开始
+        await self._reset_cursor("round_complete")
+        self.log.info(
+            self.format_log(f"event=live_cursor_round_complete source={cfg.room_source}")
+        )
 
     async def _discover_site_room_ids(self) -> AsyncGenerator[int, None]:
         """全站房间分页发现（``parent_area_id=0&area_id=0``，按 online 排序）。
@@ -270,6 +376,8 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
             # 让框架归类为 risk_control，参与退避 / 重入队
             raise Request352Error(str(error)) from error
         await self._save_snapshot(snapshot)
+        # 采集成功后再落一次游标，避免「采到了但游标没落」导致下一轮重复
+        await self._mark_cursor(params.room_id)
         return WorkerStatus.complete
 
     async def _save_snapshot(self, snapshot: LotterySnapshot) -> None:
@@ -284,8 +392,126 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
             )
         )
 
+    async def _enrich_award_levels(self, users: list[dict]) -> None:
+        """给中奖用户补 B 站等级（LV），Redis 缓存 7 天；失败保持 0。"""
+        for user in users:
+            uid = int(user.get("uid") or 0)
+            if uid <= 0:
+                continue
+            cache_key = f"live_user_level:{uid}"
+            try:
+                cached = await comm_storage_redis_obj.get_val(cache_key)
+                if cached and int(cached) > 0:
+                    user["level"] = int(cached)
+                    continue
+            except Exception:
+                pass
+            try:
+                level = await self._client.get_user_level(uid)
+            except Exception:
+                level = 0
+            if level > 0:
+                user["level"] = level
+                try:
+                    await comm_storage_redis_obj.set_val_with_ttl(
+                        cache_key, str(level), 7 * 86400
+                    )
+                except Exception:
+                    pass
+            else:
+                # 查询失败不写 level，保留待补状态，下轮继续重试
+                user.pop("level", None)
+
+    async def _refresh_finished_awards(self) -> None:
+        """到点回查 Anchor/Check，把中奖用户（award_users）写回 raw_json。"""
+        cfg = CONFIG.live_lottery
+        pending = await live_lottery_sql_helper.list_pending_award_checks(
+            int(time.time()), cfg.award_check_batch_size
+        )
+        if not pending:
+            await self._backfill_award_levels()
+            return
+        for item in pending:
+            throttle_key = f"live_award_check:{item.lottery_id}"
+            try:
+                if await comm_storage_redis_obj.get_val(throttle_key):
+                    continue
+                await comm_storage_redis_obj.set_val_with_ttl(
+                    throttle_key, "1", cfg.award_check_ttl_seconds
+                )
+            except Exception as error:
+                # 节流失败不影响回查，只是可能重复请求
+                self.log.warning(
+                    self.format_log(
+                        f"event=live_award_throttle_failed lottery={item.lottery_id} "
+                        f"error={error}"
+                    )
+                )
+            try:
+                anchor = await self._client.check_anchor_lottery(item.room_id)
+            except (BiliApiError, BiliApiRiskError, Request352Error) as error:
+                self.log.debug(
+                    self.format_log(
+                        f"event=live_award_check_failed lottery={item.lottery_id} "
+                        f"room={item.room_id} error={error}"
+                    )
+                )
+                continue
+            if anchor is None or anchor.id != item.lottery_id:
+                continue
+            payload = anchor.model_dump(mode="json")
+            award_users = payload.get("award_users") or []
+            if award_users:
+                await self._enrich_award_levels(award_users)
+            has_winners = bool(award_users)
+            if anchor.lot_status == 2 or has_winners:
+                payload["awarded_at"] = int(time.time())
+                await live_lottery_sql_helper.update_anchor_award(
+                    item.lottery_id, 2, payload
+                )
+                self.log.info(
+                    self.format_log(
+                        f"event=live_award_recorded lottery={item.lottery_id} "
+                        f"room={item.room_id} winners={len(payload.get('award_users') or [])}"
+                    )
+                )
+        await self._backfill_award_levels()
+
+    async def _backfill_award_levels(self) -> None:
+        """给历史已开奖记录补用户等级（这些记录不会再走 Check 复查）。"""
+        pending = await live_lottery_sql_helper.list_awarded_without_levels(5)
+        for item in pending:
+            users = item.payload.get("award_users") or []
+            if not users:
+                continue
+            await self._enrich_award_levels(users)
+            if any(int(user.get("level") or 0) > 0 for user in users):
+                await live_lottery_sql_helper.update_anchor_award(
+                    item.lottery_id, item.status, item.payload
+                )
+
+    async def _award_check_loop(self) -> None:
+        """爬虫运行期间持续回查到点未开奖的天选时刻。"""
+        cfg = CONFIG.live_lottery
+        while True:
+            try:
+                await self._refresh_finished_awards()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.log.warning(
+                    self.format_log(f"event=live_award_check_loop_failed error={error}")
+                )
+            await asyncio.sleep(max(10, int(cfg.award_check_interval_seconds)))
+
     async def main(self, *args, **kwargs) -> None:
-        await self.run()
+        award_task = asyncio.create_task(self._award_check_loop())
+        try:
+            await self.run()
+        finally:
+            award_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await award_task
 
 
 live_lottery_crawler = LiveLotteryCrawler()

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from CONFIG import CONFIG, settings
+from dao.commStorageRedisObj import comm_storage_redis_obj
 from Models.database_archive.cold_data_archive_models import ColdArchiveTables
 from Service.DataArchive.targets import LiveLotteryArchiveTarget
 from Service.GetOthersLotDyn.Sql.models import TLiveLottery
@@ -24,6 +25,7 @@ from Service.LiveLottery.client import (
 from Service.LiveLottery.crawler import LiveLotteryParams, live_lottery_crawler
 from Service.LiveLottery.models import (
     AnchorLottery,
+    AnchorLotteryAwardUser,
     BiliEnvelope,
     LiveAreaListData,
     LiveAreaRef,
@@ -530,10 +532,174 @@ def test_live_lottery_archive_target_registered() -> None:
 
 
 def _reset_live_room_snapshot() -> None:
-    """清掉常驻爬虫实例上的房间快照（用例之间互不影响）。"""
+    """清掉常驻爬虫实例上的房间快照与内存游标（用例之间互不影响）。"""
     live_lottery_crawler._live_rooms = ()
     live_lottery_crawler._live_rooms_at = 0.0
     live_lottery_crawler._live_rooms_source = ""
+    live_lottery_crawler._cursor_rooms = set()
+    live_lottery_crawler._cursor_loaded = False
+    live_lottery_crawler._cursor_source = ""
+
+
+@pytest.fixture(autouse=True)
+def _fake_live_cursor_redis(monkeypatch):
+    """把游标用到的 Redis 集合方法替换为内存实现，测试不访问真实 Redis。"""
+    from Service.LiveLottery import crawler as crawler_module
+
+    store: dict[str, set[str]] = {}
+
+    async def _smembers(key):
+        return set(store.get(key, set()))
+
+    async def _sadd(key, *values):
+        bucket = store.setdefault(key, set())
+        added = 0
+        for value in values:
+            text = str(value)
+            if text not in bucket:
+                bucket.add(text)
+                added += 1
+        return added
+
+    async def _expire(key, seconds):
+        return True
+
+    async def _del(key):
+        store.pop(key, None)
+
+    async def _get(key):
+        return store.get(f"str:{key}")
+
+    async def _set_ttl(key, value, ttl_seconds):
+        store[f"str:{key}"] = value
+        return True
+
+    monkeypatch.setattr(crawler_module.comm_storage_redis_obj, "smembers", _smembers)
+    monkeypatch.setattr(crawler_module.comm_storage_redis_obj, "sadd", _sadd)
+    monkeypatch.setattr(crawler_module.comm_storage_redis_obj, "expire", _expire)
+    monkeypatch.setattr(crawler_module.comm_storage_redis_obj, "del_val", _del)
+    monkeypatch.setattr(crawler_module.comm_storage_redis_obj, "get_val", _get)
+    monkeypatch.setattr(
+        crawler_module.comm_storage_redis_obj, "set_val_with_ttl", _set_ttl
+    )
+    _reset_live_room_snapshot()
+    yield store
+
+
+@pytest.mark.asyncio
+async def test_cursor_resumes_after_round_cancelled(_fake_live_cursor_redis):
+    """cron 杀旧开新后，下一轮从游标位置继续，而不是从快照头部重来。"""
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.cursor_enabled,
+    )
+    CONFIG.live_lottery.room_source = "site"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.cursor_enabled = True
+    try:
+        with (
+            patch.object(
+                live_lottery_crawler,
+                "_live_room_snapshot",
+                AsyncMock(return_value=(1, 2, 3, 4)),
+            ),
+            patch.object(live_lottery_crawler, "_snapshot_expired", return_value=False),
+        ):
+            first: list[int] = []
+            generator = live_lottery_crawler.key_params_gen()
+            async for item in generator:
+                first.append(item.room_id)
+                if len(first) == 2:
+                    await generator.aclose()
+                    break
+            second = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.cursor_enabled,
+        ) = original
+        _reset_live_room_snapshot()
+
+    assert first == [1, 2]
+    assert second == [3, 4], "被取消后下一轮应从游标位置继续"
+
+
+@pytest.mark.asyncio
+async def test_cursor_resets_when_coverage_reaches_threshold(_fake_live_cursor_redis):
+    """游标覆盖当前快照 >= 阈值时重置，开启新一轮。"""
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.cursor_enabled,
+        CONFIG.live_lottery.cursor_reset_ratio,
+    )
+    CONFIG.live_lottery.room_source = "site"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.cursor_enabled = True
+    CONFIG.live_lottery.cursor_reset_ratio = 0.95
+    try:
+        with (
+            patch.object(
+                live_lottery_crawler,
+                "_live_room_snapshot",
+                AsyncMock(return_value=(1, 2, 3, 4)),
+            ),
+            patch.object(live_lottery_crawler, "_snapshot_expired", return_value=False),
+        ):
+            await comm_storage_redis_obj.sadd(live_lottery_crawler._cursor_key(), 1, 2, 3, 4)
+            rooms = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.cursor_enabled,
+            CONFIG.live_lottery.cursor_reset_ratio,
+        ) = original
+        _reset_live_room_snapshot()
+
+    assert rooms == [1, 2, 3, 4], "覆盖率达阈值后应重置并重新开始一轮"
+
+
+@pytest.mark.asyncio
+async def test_cursor_cleared_after_round_complete(_fake_live_cursor_redis):
+    """一轮 pending 耗尽后游标清空，下一轮从最新快照头部开始。"""
+    original = (
+        CONFIG.live_lottery.room_source,
+        CONFIG.live_lottery.room_ids,
+        CONFIG.live_lottery.cursor_enabled,
+    )
+    CONFIG.live_lottery.room_source = "site"
+    CONFIG.live_lottery.room_ids = []
+    CONFIG.live_lottery.cursor_enabled = True
+    try:
+        with (
+            patch.object(
+                live_lottery_crawler,
+                "_live_room_snapshot",
+                AsyncMock(return_value=(1, 2)),
+            ),
+            patch.object(live_lottery_crawler, "_snapshot_expired", return_value=False),
+        ):
+            rooms = [
+                item.room_id async for item in live_lottery_crawler.key_params_gen()
+            ]
+            remaining = _fake_live_cursor_redis.get(live_lottery_crawler._cursor_key(), set())
+    finally:
+        (
+            CONFIG.live_lottery.room_source,
+            CONFIG.live_lottery.room_ids,
+            CONFIG.live_lottery.cursor_enabled,
+        ) = original
+        _reset_live_room_snapshot()
+
+    assert rooms == [1, 2]
+    assert remaining == set(), "一轮跑完后应清空游标"
 
 
 @pytest.mark.asyncio
@@ -677,3 +843,67 @@ async def test_live_room_snapshot_reused_within_ttl() -> None:
 
     assert first == [7, 8] and second == [7, 8]
     assert calls_after_second == calls_after_first, "TTL 内不应重复枚举"
+
+
+@pytest.mark.asyncio
+async def test_award_check_records_winners_and_throttles(_fake_live_cursor_redis):
+    """到点复查 Anchor/Check，中奖时回写 award_users；同一 lottery 在 TTL 内不重复请求。"""
+    from Service.LiveLottery.repository import PendingAwardCheck
+
+    pending = PendingAwardCheck(lottery_id=11, room_id=22, status=0)
+    anchor = AnchorLottery(
+        id=11,
+        lot_status=2,
+        award_users=[AnchorLotteryAwardUser(uid=3, uname="winner", face="")],
+    )
+    with (
+        patch(
+            "Service.LiveLottery.crawler.live_lottery_sql_helper.list_pending_award_checks",
+            AsyncMock(return_value=[pending]),
+        ),
+        patch(
+            "Service.LiveLottery.crawler.live_lottery_sql_helper.update_anchor_award",
+            AsyncMock(return_value=1),
+        ) as update_award,
+        patch(
+            "Service.LiveLottery.crawler.live_lottery_sql_helper.list_awarded_without_levels",
+            AsyncMock(return_value=[]),
+        ),
+        patch.object(live_lottery_crawler, "_client") as client,
+    ):
+        client.check_anchor_lottery = AsyncMock(return_value=anchor)
+        client.get_user_level = AsyncMock(return_value=6)
+        await live_lottery_crawler._refresh_finished_awards()
+        await live_lottery_crawler._refresh_finished_awards()
+
+    assert update_award.await_count == 1, "同一 lottery 在节流 TTL 内不应重复回写"
+    assert client.check_anchor_lottery.await_count == 1, "节流后不应重复请求 Check"
+
+
+@pytest.mark.asyncio
+async def test_award_check_skips_not_awarded(_fake_live_cursor_redis):
+    """Check 仍未开奖（status=0 且无 award_users）时不回写、保留待复查。"""
+    from Service.LiveLottery.repository import PendingAwardCheck
+
+    pending = PendingAwardCheck(lottery_id=12, room_id=23, status=0)
+    anchor = AnchorLottery(id=12, lot_status=0, award_users=[])
+    with (
+        patch(
+            "Service.LiveLottery.crawler.live_lottery_sql_helper.list_pending_award_checks",
+            AsyncMock(return_value=[pending]),
+        ),
+        patch(
+            "Service.LiveLottery.crawler.live_lottery_sql_helper.update_anchor_award",
+            AsyncMock(return_value=1),
+        ) as update_award,
+        patch(
+            "Service.LiveLottery.crawler.live_lottery_sql_helper.list_awarded_without_levels",
+            AsyncMock(return_value=[]),
+        ),
+        patch.object(live_lottery_crawler, "_client") as client,
+    ):
+        client.check_anchor_lottery = AsyncMock(return_value=anchor)
+        client.get_user_level = AsyncMock(return_value=6)
+        await live_lottery_crawler._refresh_finished_awards()
+
+    assert update_award.await_count == 0

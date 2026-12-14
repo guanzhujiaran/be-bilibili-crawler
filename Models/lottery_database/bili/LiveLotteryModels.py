@@ -23,6 +23,15 @@ class LiveLotteryType(StrEnum):
     POPULAR_RED_POCKET = "popular_red_pocket"
 
 
+class LiveLotteryAwardUser(BaseModel):
+    """天选时刻中奖用户（raw_json.award_users 内的一项）。"""
+
+    uid: int = 0
+    uname: str = ""
+    face: str = ""
+    level: int = 0
+
+
 class LiveLotteryItem(BaseModel):
     """单条直播抽奖记录（金宝箱 / 天选时刻 / 红包 / 人气红包）。"""
 
@@ -56,6 +65,17 @@ class LiveLotteryItem(BaseModel):
     sender_name: str | None = None
     first_seen_at: int = 0
     last_seen_at: int = 0
+    # 以下字段从 raw_json 透出，供前端渲染 B 站福袋样式（奖品图 / 数量 / 参与条件）
+    award_num: int = 0
+    award_image: str | None = None
+    require_type: int = 0
+    require_value: int = 0
+    require_text: str | None = None
+    join_type: int = 0
+    gift_num: int = 0
+    danmu: str | None = None
+    ruid: int = 0
+    award_users: list[LiveLotteryAwardUser] = []
 
 
 class LiveLotteryTypeStat(BaseModel):
@@ -75,6 +95,7 @@ class LiveLotteryStatsResp(BaseModel):
 
 __all__ = [
     "LiveLotteryType",
+    "LiveLotteryAwardUser",
     "LiveLotteryItem",
     "LiveLotteryTypeStat",
     "LiveLotteryStatsResp",

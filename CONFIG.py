@@ -416,6 +416,46 @@ class LiveLotteryConfig(BaseModel):
         "并把新开播的房间补进来。0 = 一轮只枚举一次（旧行为）。"
         "实测全量 area 枚举约 100 秒 / 9500 个在播房间，别设得太小。",
     )
+    cursor_enabled: bool = Field(
+        default=True,
+        description="是否启用跨轮续爬游标：cron 杀旧开新后，下一轮从上次中断处继续，"
+        "而不是从在播房间列表头部重来。",
+    )
+    cursor_key_prefix: str = Field(
+        default="live_lottery:cursor:",
+        description="跨轮续爬游标 Redis key 前缀，实际 key 为 {prefix}{room_source}",
+    )
+    cursor_ttl_seconds: int = Field(
+        default=6 * 3600,
+        ge=60,
+        description="续爬游标 TTL（秒）；过期后视为新一轮，从快照头部重新开始。",
+    )
+    cursor_reset_ratio: float = Field(
+        default=0.95,
+        ge=0.0,
+        le=1.0,
+        description="游标对当前在播快照的覆盖率达到该比例时重置游标，开始新一轮。",
+    )
+    award_check_interval_seconds: int = Field(
+        default=60,
+        ge=10,
+        description="天选时刻到点后回查 Anchor/Check 中奖用户的间隔（秒）。",
+    )
+    award_check_ttl_seconds: int = Field(
+        default=600,
+        ge=60,
+        description="单个未开奖记录的回查节流 TTL（秒），避免每轮重复请求。",
+    )
+    award_check_batch_size: int = Field(
+        default=30,
+        ge=1,
+        description="每次回查最多处理多少条待开奖记录。",
+    )
+    award_result_visible_seconds: int = Field(
+        default=120,
+        ge=30,
+        description="开奖后记录在「进行中」视图保留的秒数，供前端展示结果（前端 30 秒后移除卡片）。",
+    )
 
 
 class CrawlerPushConfig(BaseModel):

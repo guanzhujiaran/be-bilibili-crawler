@@ -110,6 +110,7 @@ class AnchorLotteryAwardUser(BiliModel):
     uid: int = Field(default=0, alias="uid")
     uname: str = ""
     face: str = ""
+    level: int = 0
 
 
 class AnchorLottery(BiliModel):
@@ -131,6 +132,7 @@ class AnchorLottery(BiliModel):
     require_type: int = Field(default=0, alias="require_type")
     require_value: int = Field(default=0, alias="require_value")
     require_text: str = ""
+    ruid: int = Field(default=0, alias="ruid")
     time: int = 0
     max_time: int = Field(default=0, alias="max_time")
     goaway_time: int = Field(default=0, alias="goaway_time")

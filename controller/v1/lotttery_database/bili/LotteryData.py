@@ -44,6 +44,7 @@ from bili_common.models import (
     LotterySearchPaginationParams,
     LotteryAdvancedQueryParams,
     OthersLotDynListFilterMetadata,
+    LiveLotteryFilterMetadata,
     LotteryDataSortEnum,
     SortOrderEnum,
 )
@@ -88,6 +89,7 @@ from ApiRoutes import RouterPaths, RouterNames
 from fastapi import BackgroundTasks
 from sqlalchemy import select
 from Models.lottery_database.bili.LiveLotteryModels import (
+    LiveLotteryAwardUser,
     LiveLotteryItem,
     LiveLotteryStatsResp,
     LiveLotteryType,
@@ -476,8 +478,43 @@ def _live_lottery_ts(value) -> int:
     return int(value.timestamp()) if value is not None else 0
 
 
+def _live_lottery_raw(row) -> dict:
+    """读取 ``t_live_lottery.raw_json``（驱动可能返回 dict 或 JSON 文本）。"""
+    raw = getattr(row, "raw_json", None)
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
 def _to_live_lottery_item(row) -> LiveLotteryItem:
-    """``t_live_lottery`` 行 → 对外条目。"""
+    """``t_live_lottery`` 行 → 对外条目（奖品图 / 数量 / 参与条件从 raw_json 透出）。"""
+    raw = _live_lottery_raw(row)
+    last_seen_ts = _live_lottery_ts(row.last_seen_at)
+    end_time = int(row.end_time or 0)
+    # anchor 的原始数据只有「剩余秒数 time」，用采集时刻推导结束时间，供前端动态判定过期
+    if end_time == 0 and str(row.lottery_type) == LiveLotteryType.ANCHOR.value:
+        remain = int(raw.get("time") or 0)
+        if remain > 0 and last_seen_ts > 0:
+            derived = last_seen_ts + remain
+            # 采集时间较旧的记录推导结果已过期，不再返回结束时间，避免前端误判为已结束
+            if derived > int(time.time()):
+                end_time = derived
+    award_users = [
+        LiveLotteryAwardUser(
+            uid=int(item.get("uid") or 0),
+            uname=str(item.get("uname") or ""),
+            face=str(item.get("face") or ""),
+            level=int(item.get("level") or 0),
+        )
+        for item in (raw.get("award_users") or [])
+        if isinstance(item, dict)
+    ]
     return LiveLotteryItem(
         id=int(row.id),
         lottery_type=str(row.lottery_type),
@@ -486,14 +523,24 @@ def _to_live_lottery_item(row) -> LiveLotteryItem:
         title=row.title,
         status=int(row.status or 0),
         start_time=int(row.start_time or 0),
-        end_time=int(row.end_time or 0),
+        end_time=end_time,
         gift_id=int(row.gift_id or 0),
         gift_name=row.gift_name,
         award_name=row.award_name,
         sender_uid=int(row.sender_uid or 0),
         sender_name=row.sender_name,
         first_seen_at=_live_lottery_ts(row.first_seen_at),
-        last_seen_at=_live_lottery_ts(row.last_seen_at),
+        last_seen_at=last_seen_ts,
+        award_num=int(raw.get("award_num") or raw.get("num") or 0),
+        award_image=raw.get("award_image") or raw.get("asset_icon") or None,
+        require_type=int(raw.get("require_type") or 0),
+        require_value=int(raw.get("require_value") or 0),
+        require_text=raw.get("require_text") or raw.get("require_message") or None,
+        join_type=int(raw.get("join_type") or 0),
+        gift_num=int(raw.get("gift_num") or 0),
+        danmu=raw.get("danmu") or None,
+        ruid=int(raw.get("ruid") or 0),
+        award_users=award_users,
     )
 
 
@@ -504,7 +551,8 @@ def _to_live_lottery_item(row) -> LiveLotteryItem:
     response_model=CommonResponseModel[ResponsePaginationItems[LiveLotteryItem]],
     description="""分页返回爬虫按直播间采集并写入 biliopusdb.t_live_lottery 的记录，
 按 lottery_type + lottery_id 去重，支持按类型 / 房间 / 状态 / 关键词筛选。
-GET 查询，前端每次请求附带 t 时间戳防浏览器缓存。""",
+status=-1 为跨类型「进行中」哨兵（含 end_time 未过期判定）；不传 status 时
+查看全部并把进行中记录置顶。GET 查询，前端每次请求附带 t 时间戳防浏览器缓存。""",
 )
 @cache(expire=180, key_builder=lottery_query_cache_key)
 async def api_GetLiveLotteryList(
@@ -515,7 +563,10 @@ async def api_GetLiveLotteryList(
         description="抽奖类型: gold_box / anchor / red_pocket / popular_red_pocket，不传为全部",
     ),
     room_id: Optional[int] = Query(default=None, ge=0, description="直播间 id"),
-    status: Optional[int] = Query(default=None, description="抽奖状态（按类型语义不同）"),
+    status: Optional[int] = Query(
+        default=None,
+        description="抽奖状态：-1=跨类型进行中（默认口径由前端显式传入）；其他值按类型原始 status 精确匹配；不传=全部（进行中置顶）",
+    ),
     keyword: Optional[str] = Query(
         default=None, max_length=100, description="关键词（标题 / 礼物 / 奖品 / 发送者）"
     ),
@@ -547,6 +598,7 @@ async def api_GetLiveLotteryList(
         keyword=keyword,
         sort_by=sort_by,
         sort_order=sort_order,
+        ongoing_first=status is None,
     )
     return CommonResponseModel(
         data=ResponsePaginationItems[LiveLotteryItem](
@@ -1255,6 +1307,11 @@ async def api_GetLotteryFilterParams():
             endpoint_path="GetOthersLotDynList",
             display_name="第三方抽奖动态列表",
             params=pydantic_model_to_filter_params(OthersLotDynListFilterMetadata),
+        ),
+        EndpointFilterMeta(
+            endpoint_path="GetLiveLotteryList",
+            display_name="直播抽奖",
+            params=pydantic_model_to_filter_params(LiveLotteryFilterMetadata),
         ),
     ]
     return CommonResponseModel(data=LotteryFilterParamsResp(endpoints=endpoints))

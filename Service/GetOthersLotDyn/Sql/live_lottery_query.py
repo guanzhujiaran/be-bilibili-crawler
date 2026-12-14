@@ -7,8 +7,11 @@
 
 from __future__ import annotations
 
-from sqlalchemy import func, or_, select
+import time
 
+from sqlalchemy import Integer, and_, case, func, or_, select
+
+from CONFIG import CONFIG
 from Service.GetOthersLotDyn.Sql.models import TLiveLottery
 from Service.GetOthersLotDyn.Sql.sql_helper import SqlHelper
 from Utils.通用.Common import log_sql_retry_wrapper
@@ -21,6 +24,72 @@ LIVE_LOTTERY_SORT_COLUMNS = {
     "first_seen_at": TLiveLottery.first_seen_at,
     "last_seen_at": TLiveLottery.last_seen_at,
 }
+
+# status=-1 是「跨类型进行中」哨兵：各类型原始 status 语义不同，不能用单一数值表示
+LIVE_LOTTERY_ONGOING_STATUS = -1
+
+
+def _raw_expire_ts(raw_key: str):
+    """``last_seen_at + raw_json 中的剩余秒``，提供 end_time 缺失时的动态过期时间。
+
+    天选时刻只有 ``time``（剩余秒），普通红包只有 ``remain_time``（剩余秒）；
+    这些记录落库时 ``end_time=0``，必须按「采集时刻 + 剩余秒」判断是否过期，
+    否则已开奖/已过期的记录会一直留在「进行中」列表里。
+    """
+    remain = func.cast(func.json_extract(TLiveLottery.raw_json, raw_key), Integer)
+    return func.unix_timestamp(TLiveLottery.last_seen_at) + remain
+
+
+def live_lottery_ongoing_condition(now_ts: int | None = None):
+    """跨类型「进行中」复合条件；未传 ``now_ts`` 时按查询时刻动态计算。
+
+    - 金宝箱 / 天选时刻 / 人气红包：原始 ``status=0`` 为进行中或可参与；
+    - 普通红包：原始 ``status=1``（remain_time > 0）才仍可领取；
+    - ``end_time`` 已过期（且非 0）一律视为结束；
+    - ``end_time=0`` 的天选 / 红包用 ``last_seen_at + raw 剩余秒`` 动态判定，
+      避免 status 回写滞后导致已开奖记录仍被返回。
+    """
+    if now_ts is None:
+        now_ts = int(time.time())
+    end_not_expired = or_(TLiveLottery.end_time == 0, TLiveLottery.end_time > now_ts)
+    anchor_expire = _raw_expire_ts("$.time")
+    red_remain = _raw_expire_ts("$.remain_time")
+    # 刚开奖的记录短暂保留，供前端展示 30 秒抽奖结果
+    recent_awarded = and_(
+        TLiveLottery.lottery_type == "anchor",
+        TLiveLottery.status == 2,
+        func.json_extract(TLiveLottery.raw_json, "$.awarded_at")
+        >= now_ts - int(CONFIG.live_lottery.award_result_visible_seconds),
+    )
+    return or_(
+        recent_awarded,
+        and_(
+            TLiveLottery.lottery_type == "gold_box",
+            TLiveLottery.status == 0,
+            end_not_expired,
+        ),
+        and_(
+            TLiveLottery.lottery_type == "anchor",
+            TLiveLottery.status == 0,
+            or_(
+                TLiveLottery.end_time > now_ts,
+                and_(TLiveLottery.end_time == 0, anchor_expire > now_ts),
+            ),
+        ),
+        and_(
+            TLiveLottery.lottery_type == "popular_red_pocket",
+            TLiveLottery.status == 0,
+            end_not_expired,
+        ),
+        and_(
+            TLiveLottery.lottery_type == "red_pocket",
+            TLiveLottery.status == 1,
+            or_(
+                TLiveLottery.end_time > now_ts,
+                and_(TLiveLottery.end_time == 0, red_remain > now_ts),
+            ),
+        ),
+    )
 
 
 class LiveLotteryReadHelper:
@@ -42,14 +111,24 @@ class LiveLotteryReadHelper:
         keyword: str | None = None,
         sort_by: str = "last_seen_at",
         sort_order: str = "desc",
+        ongoing_first: bool = False,
     ) -> tuple[list[TLiveLottery], int]:
-        """分页查询直播抽奖记录，返回 ``(items, total)``。"""
+        """分页查询直播抽奖记录，返回 ``(items, total)``。
+
+        ``status=-1`` 表示跨类型「进行中」；``ongoing_first=True`` 用于在
+        「全部」视图里把进行中记录置顶（排在用户指定的排序字段之前）。
+        """
         conditions = []
         if lottery_type:
             conditions.append(TLiveLottery.lottery_type == lottery_type)
         if room_id is not None:
             conditions.append(TLiveLottery.room_id == room_id)
-        if status is not None:
+
+        need_ongoing = status == LIVE_LOTTERY_ONGOING_STATUS or ongoing_first
+        ongoing_cond = live_lottery_ongoing_condition() if need_ongoing else None
+        if status == LIVE_LOTTERY_ONGOING_STATUS:
+            conditions.append(ongoing_cond)
+        elif status is not None:
             conditions.append(TLiveLottery.status == status)
         if keyword:
             like = f"%{keyword}%"
@@ -65,9 +144,11 @@ class LiveLotteryReadHelper:
         sort_column = LIVE_LOTTERY_SORT_COLUMNS.get(
             sort_by, TLiveLottery.last_seen_at
         )
-        order_clause = (
-            sort_column.asc() if sort_order == "asc" else sort_column.desc()
-        )
+        orders = []
+        if ongoing_first and ongoing_cond is not None:
+            orders.append(case((ongoing_cond, 0), else_=1).asc())
+        orders.append(sort_column.asc() if sort_order == "asc" else sort_column.desc())
+        orders.append(TLiveLottery.id.desc())
         offset = max(0, (page_num - 1) * page_size)
 
         async with SqlHelper.async_session() as session:
@@ -80,7 +161,7 @@ class LiveLotteryReadHelper:
                 await session.execute(
                     select(TLiveLottery)
                     .where(*conditions)
-                    .order_by(order_clause, TLiveLottery.id.desc())
+                    .order_by(*orders)
                     .offset(offset)
                     .limit(page_size)
                 )

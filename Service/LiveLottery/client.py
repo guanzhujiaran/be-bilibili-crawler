@@ -49,6 +49,7 @@ from Service.LiveLottery.models import (
 from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.RequestConf import RequestConf
 from Utils.代理.redisProxyRequest.RedisRequestProxy import request_with_proxy_internal
+from Utils.加密.wbi加密 import get_wbi_params
 
 T = TypeVar("T")
 
@@ -64,6 +65,8 @@ PATH_RED_PACKET_RESULT = "/xlive/lottery-interface/v1/red_pocket/get_result"
 PATH_POPULAR_RED_PACKET_DETAIL = (
     "/xlive/lottery-interface/v1/popularityRedPocket/RedPocketDetail"
 )
+# 用户等级（中奖用户展示用）：web 端卡片接口返回 card.level_info.current_level
+URL_USER_CARD = "https://api.bilibili.com/x/web-interface/card"
 # 房间发现（抽奖没有全站 id 列表时的退化方案）
 PATH_AREA_LIST = "/xlive/app-interface/v2/index/getAreaList"
 PATH_ROOM_LIST = "/room/v1/Area/getRoomList"
@@ -269,6 +272,39 @@ class LiveLotteryClient:
             (("roomid", room_id),),
             BiliEnvelope[AnchorLottery],
         )
+
+    async def get_user_level(self, uid: int) -> int:
+        """查询 B 站用户等级（LV）；失败返回 0，不阻断中奖回写。"""
+        if uid <= 0:
+            return 0
+        # x/web-interface/card 需要 WBI 鉴权：mid + w_rid + wts
+        # 自建出口被 -352 时换公共池/直连再试一次，仍失败返回 0
+        for local_exit_only in (True, False):
+            try:
+                params: dict[str, int | str] = {"mid": uid}
+                params.update(await get_wbi_params(params))
+                request_conf, cookie_data, headers = await self._prepare(
+                    local_exit_only=local_exit_only
+                )
+                data = await request_with_proxy_internal.request_with_proxy(
+                    request_conf=request_conf,
+                    cookie_data=cookie_data,
+                    method="GET",
+                    url=URL_USER_CARD,
+                    params=tuple(params.items()),
+                    headers=headers,
+                )
+                if not isinstance(data, dict) or data.get("code") != 0:
+                    continue
+                card = (data.get("data") or {}).get("card") or {}
+                level = (card.get("level_info") or {}).get("current_level")
+                if level:
+                    return int(level)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+        return 0
 
     async def collect_snapshot(
         self, room_id: int, *, need_guard: bool = True
