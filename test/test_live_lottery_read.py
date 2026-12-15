@@ -30,6 +30,109 @@ def test_ongoing_condition_covers_all_types_and_expiry():
     assert "end_time" in str(compiled)
 
 
+@pytest.mark.asyncio
+async def test_ongoing_condition_popular_red_pocket_and_gold_box_semantics():
+    """人气红包按 lot_status=1 判定，金宝箱按轮次时间窗口判定（忽略用户参与 status）。"""
+    import datetime
+    import time
+
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from Service.GetOthersLotDyn.Sql.models import TLiveLottery
+    from Service.GetOthersLotDyn.Sql.live_lottery_query import LiveLotteryReadHelper
+
+    # list_items 的 status=-1 使用查询时刻；测试数据必须相对真实时间构造。
+    now_ts = int(time.time())
+    seen = datetime.datetime.fromtimestamp(now_ts - 10)
+    engine = create_async_engine("sqlite+aiosqlite://")
+
+    # 生产用 MySQL 的 unix_timestamp 在 SQLite 里注册等价实现，便于真实执行复合 SQL。
+    @event.listens_for(engine.sync_engine, "connect")
+    def _register_sqlite_func(dbapi_conn, _record):
+        dbapi_conn.create_function(
+            "unix_timestamp",
+            1,
+            lambda value: int(datetime.datetime.fromisoformat(value).timestamp())
+            if value
+            else 0,
+        )
+
+    rows = [
+        # 人气红包：status=1 进行中；status=2 已开奖；end_time 过期排除；end_time=0 按 raw remain_time
+        dict(id=1, lottery_type="popular_red_pocket", lottery_id=1001, room_id=1,
+             title="pr-ongoing", status=1, start_time=0, end_time=now_ts + 300,
+             raw_json={"lot_status": 1}, first_seen_at=seen, last_seen_at=seen),
+        dict(id=2, lottery_type="popular_red_pocket", lottery_id=1002, room_id=1,
+             title="pr-awarded", status=2, start_time=0, end_time=now_ts + 300,
+             raw_json={"lot_status": 2}, first_seen_at=seen, last_seen_at=seen),
+        dict(id=3, lottery_type="popular_red_pocket", lottery_id=1003, room_id=1,
+             title="pr-expired", status=1, start_time=0, end_time=now_ts - 100,
+             raw_json={"lot_status": 1}, first_seen_at=seen, last_seen_at=seen),
+        dict(id=4, lottery_type="popular_red_pocket", lottery_id=1004, room_id=1,
+             title="pr-remain", status=1, start_time=0, end_time=0,
+             raw_json={"remain_time": 300}, first_seen_at=seen, last_seen_at=seen),
+        # 金宝箱：status=1 表示已参与，仍在轮次窗口内就应算进行中；窗口未开始/已结束排除
+        dict(id=5, lottery_type="gold_box", lottery_id=1005, room_id=1,
+             title="gb-joined-ongoing", status=1, start_time=now_ts - 100,
+             end_time=now_ts + 300, raw_json={}, first_seen_at=seen, last_seen_at=seen),
+        dict(id=6, lottery_type="gold_box", lottery_id=1006, room_id=1,
+             title="gb-unjoined-ongoing", status=0, start_time=now_ts - 100,
+             end_time=now_ts + 300, raw_json={}, first_seen_at=seen, last_seen_at=seen),
+        dict(id=7, lottery_type="gold_box", lottery_id=1007, room_id=1,
+             title="gb-ended", status=1, start_time=now_ts - 500,
+             end_time=now_ts - 100, raw_json={}, first_seen_at=seen, last_seen_at=seen),
+        dict(id=8, lottery_type="gold_box", lottery_id=1008, room_id=1,
+             title="gb-not-started", status=0, start_time=now_ts + 100,
+             end_time=now_ts + 300, raw_json={}, first_seen_at=seen, last_seen_at=seen),
+    ]
+
+    table = TLiveLottery.__table__
+    saved_defaults = {column.name: column.server_default for column in table.columns}
+    try:
+        # MySQL 专属的 server_default 无法在 SQLite DDL 里编译，建表期间临时移除。
+        for column in table.columns:
+            column.server_default = None
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda sync_conn: table.create(sync_conn))
+    finally:
+        for column in table.columns:
+            column.server_default = saved_defaults[column.name]
+
+    async with AsyncSession(engine) as session:
+        await session.execute(table.insert(), rows)
+        await session.commit()
+
+    @asynccontextmanager
+    async def _fake_session():
+        async with AsyncSession(engine) as session:
+            yield session
+
+    helper = LiveLotteryReadHelper()
+    with mock.patch(
+        "Service.GetOthersLotDyn.Sql.live_lottery_query.SqlHelper.async_session",
+        _fake_session,
+    ):
+        items, total = await helper.list_items(status=-1, page_size=50)
+        stats = await helper.summary_stats(
+            yesterday_start=datetime.datetime.fromtimestamp(now_ts - 86400),
+            prev_day_start=datetime.datetime.fromtimestamp(now_ts - 2 * 86400),
+            today_start=datetime.datetime.fromtimestamp(now_ts),
+            week_start=datetime.datetime.fromtimestamp(now_ts - 7 * 86400),
+            month_start=datetime.datetime.fromtimestamp(now_ts - 30 * 86400),
+            now_ts=now_ts,
+        )
+
+    assert {item.title for item in items} == {
+        "pr-ongoing", "pr-remain", "gb-joined-ongoing", "gb-unjoined-ongoing"
+    }
+    assert total == 4
+    # 汇总的 not_drawn / drawing_soon_24h 与列表 status=-1 共用同一进行中口径
+    assert stats["not_drawn"] == total
+    assert stats["drawing_soon_24h"] == total
+    await engine.dispose()
+
+
 def test_ongoing_first_uses_case_order():
     """全部视图把进行中记录置顶：ORDER BY 首个表达式是 CASE WHEN。"""
     from Service.GetOthersLotDyn.Sql.live_lottery_query import (
@@ -167,3 +270,35 @@ def test_anchor_item_exposes_prize_and_conditions():
     assert item.ruid == 123456
     assert item.award_users[0].level == 6
     assert item.end_time == int(_Row.last_seen_at.timestamp()) + 569
+
+
+def test_expired_anchor_still_exposes_derived_end_time():
+    """已过期的 anchor 也要回传推导 end_time，否则前端会退回 raw status 误标「进行中」。"""
+    import datetime
+    import time
+
+    from controller.v1.lotttery_database.bili.LotteryData import _to_live_lottery_item
+
+    seen = datetime.datetime.now() - datetime.timedelta(hours=1)
+
+    class _Row:
+        id = 2
+        lottery_type = "anchor"
+        lottery_id = 16660001
+        room_id = 100
+        title = "奖品"
+        status = 0
+        start_time = 0
+        end_time = 0
+        gift_id = 0
+        gift_name = ""
+        award_name = "奖品"
+        sender_uid = 0
+        sender_name = ""
+        first_seen_at = seen
+        last_seen_at = seen
+        raw_json = {"time": 60}
+
+    item = _to_live_lottery_item(_Row())
+    assert item.end_time == int(seen.timestamp()) + 60
+    assert item.end_time <= int(time.time())

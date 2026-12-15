@@ -44,10 +44,14 @@ def _raw_expire_ts(raw_key: str):
 def live_lottery_ongoing_condition(now_ts: int | None = None):
     """跨类型「进行中」复合条件；未传 ``now_ts`` 时按查询时刻动态计算。
 
-    - 金宝箱 / 天选时刻 / 人气红包：原始 ``status=0`` 为进行中或可参与；
+    - 金宝箱：``status`` 是「用户是否已参与」（1=已参与），与轮次是否进行中无关；
+      用当前轮次落库的 ``start_time``（join_start_time）/ ``end_time``（join_end_time）
+      判定轮次窗口，避免把「已参与但仍在开奖中」的记录排除；
+    - 天选时刻：原始 ``status=0`` 为进行中；
+    - 人气红包：原始 ``status=1`` 为进行中、``status=2`` 为已结束（库中不存在 0）；
     - 普通红包：原始 ``status=1``（remain_time > 0）才仍可领取；
     - ``end_time`` 已过期（且非 0）一律视为结束；
-    - ``end_time=0`` 的天选 / 红包用 ``last_seen_at + raw 剩余秒`` 动态判定，
+    - ``end_time=0`` 的天选 / 红包 / 人气红包用 ``last_seen_at + raw 剩余秒`` 动态判定，
       避免 status 回写滞后导致已开奖记录仍被返回。
     """
     if now_ts is None:
@@ -66,7 +70,9 @@ def live_lottery_ongoing_condition(now_ts: int | None = None):
         recent_awarded,
         and_(
             TLiveLottery.lottery_type == "gold_box",
-            TLiveLottery.status == 0,
+            # status 只表示用户是否参与，不能作为轮次进行中的门槛；
+            # start_time=0 表示轮次开始时间未知，与 end_time=0 一样不做过期排除。
+            or_(TLiveLottery.start_time == 0, TLiveLottery.start_time <= now_ts),
             end_not_expired,
         ),
         and_(
@@ -79,8 +85,12 @@ def live_lottery_ongoing_condition(now_ts: int | None = None):
         ),
         and_(
             TLiveLottery.lottery_type == "popular_red_pocket",
-            TLiveLottery.status == 0,
-            end_not_expired,
+            # 人气红包 lot_status：1=进行中、2=已开奖；end_time 缺失时按 raw 剩余秒兜底
+            TLiveLottery.status == 1,
+            or_(
+                TLiveLottery.end_time > now_ts,
+                and_(TLiveLottery.end_time == 0, red_remain > now_ts),
+            ),
         ),
         and_(
             TLiveLottery.lottery_type == "red_pocket",
@@ -206,8 +216,9 @@ class LiveLotteryReadHelper:
         if now_ts is None:
             now_ts = int(time.time())
         ongoing_cond = live_lottery_ongoing_condition(now_ts)
-        # 天选时刻 / 普通红包落库时 end_time=0，真实结束时间要从 raw_json 剩余秒推导，
-        # 否则「24h 内开奖」永远统计不到这两类（与直播列表的过期判定保持同一口径）。
+        # 天选时刻用 raw.time，普通红包 / 人气红包用 raw.remain_time：这些类型落库时
+        # end_time 可能为 0，真实结束时间要从 raw_json 剩余秒推导，否则「24h 内开奖」
+        # 统计不到（与直播列表 status=-1 的过期判定保持同一口径）。
         effective_end = case(
             (
                 and_(
@@ -218,7 +229,9 @@ class LiveLotteryReadHelper:
             ),
             (
                 and_(
-                    TLiveLottery.lottery_type == "red_pocket",
+                    TLiveLottery.lottery_type.in_(
+                        ["popular_red_pocket", "red_pocket"]
+                    ),
                     TLiveLottery.end_time == 0,
                 ),
                 _raw_expire_ts("$.remain_time"),

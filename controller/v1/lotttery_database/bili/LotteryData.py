@@ -509,14 +509,19 @@ def _to_live_lottery_item(row) -> LiveLotteryItem:
     raw = _live_lottery_raw(row)
     last_seen_ts = _live_lottery_ts(row.last_seen_at)
     end_time = int(row.end_time or 0)
-    # anchor 的原始数据只有「剩余秒数 time」，用采集时刻推导结束时间，供前端动态判定过期
-    if end_time == 0 and str(row.lottery_type) == LiveLotteryType.ANCHOR.value:
-        remain = int(raw.get("time") or 0)
-        if remain > 0 and last_seen_ts > 0:
-            derived = last_seen_ts + remain
-            # 采集时间较旧的记录推导结果已过期，不再返回结束时间，避免前端误判为已结束
-            if derived > int(time.time()):
-                end_time = derived
+    # anchor / red_pocket 落库时 end_time=0，真实结束时间只能由「采集时刻 + raw 剩余秒」推导。
+    # 推导结果即使已过期也必须回传：前端靠 end_time 判定结束，若回 0 会退回 raw status
+    # 把已过期记录显示成「进行中」，与 status=-1 的进行中筛选口径不一致。
+    if end_time == 0 and last_seen_ts > 0:
+        raw_status = int(row.status or 0)
+        if str(row.lottery_type) == LiveLotteryType.ANCHOR.value and raw_status == 0:
+            remain = int(raw.get("time") or 0)
+        elif str(row.lottery_type) == LiveLotteryType.RED_POCKET.value and raw_status == 1:
+            remain = int(raw.get("remain_time") or 0)
+        else:
+            remain = 0
+        if remain > 0:
+            end_time = last_seen_ts + remain
     award_users = [
         LiveLotteryAwardUser(
             uid=int(item.get("uid") or 0),
