@@ -477,3 +477,73 @@ async def test_pool_wait_has_timeout(monkeypatch, fast_sleep):
     with pytest.raises(MetadataUnavailableError) as exc_info:
         await asyncio.wait_for(grpc.metadata_productor({"proxy": {}}), timeout=10)
     assert exc_info.value.reason == "pool_wait_timeout"
+
+
+# ---------------------------------------------------------------------------
+# 极验 MissingParam(data)：分类为 captcha_unavailable + 后备解法
+# ---------------------------------------------------------------------------
+
+
+def _missing_param_breaker(monkeypatch, *, fallback_ok: bool):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from Utils.GrpcUtils.极验 import 极验点击验证码 as captcha_module
+
+    breaker = captcha_module.GeetestV3Breaker()
+    logs: list[str] = []
+    breaker.log = SimpleNamespace(
+        info=lambda *args, **kwargs: None,
+        warning=lambda msg: logs.append(str(msg)),
+    )
+    fallback_calls: list[tuple[str, str]] = []
+
+    class _FakeClick:
+        def simple_match_retry(self, gt, challenge):
+            raise RuntimeError(
+                'bili_ticket极验模块错误 { 错误类型: MissingParam("data") }'
+            )
+
+        def simple_match(self, gt, challenge):
+            fallback_calls.append((gt, challenge))
+            if not fallback_ok:
+                raise RuntimeError(
+                    'bili_ticket极验模块错误 { 错误类型: MissingParam("data") }'
+                )
+            return "validation"
+
+    breaker.__dict__["click"] = _FakeClick()
+    reg = SimpleNamespace(
+        geetest_gt="gt", geetest_challenge="challenge", token="token"
+    )
+    monkeypatch.setattr(
+        captcha_module, "get_geetest_reg_info", AsyncMock(return_value=reg)
+    )
+    monkeypatch.setattr(
+        captcha_module, "validate_geetest", AsyncMock(return_value="vtoken")
+    )
+    return breaker, logs, fallback_calls
+
+
+async def test_geetest_missing_param_falls_back_to_simple_match(monkeypatch):
+    breaker, logs, fallback_calls = _missing_param_breaker(monkeypatch, fallback_ok=True)
+    token = await breaker.a_validate_form_voucher_ua(
+        "voucher-123456", proxy="http://1.2.3.4:3128"
+    )
+    assert token == "vtoken"
+    assert fallback_calls == [("gt", "challenge")]
+    assert any(
+        "event=captcha_unavailable" in line and "missing_param" in line
+        for line in logs
+    )
+    assert any("依赖升级提示" in line for line in logs)
+
+
+async def test_geetest_missing_param_raises_classified_error_when_required(monkeypatch):
+    breaker, logs, _ = _missing_param_breaker(monkeypatch, fallback_ok=False)
+    with pytest.raises(CaptchaServiceUnavailableError) as exc_info:
+        await breaker.a_validate_form_voucher_ua(
+            "voucher-123456", proxy="http://1.2.3.4:3128", raise_unresolvable=True
+        )
+    assert "MissingParam(data)" in str(exc_info.value)
+    assert any("event=captcha_unavailable" in line for line in logs)

@@ -21,7 +21,12 @@ from Service.BaseCrawler.CrawlerType import UnlimitedCrawler
 from Service.BaseCrawler.config import LiveLotteryCrawlerConfig
 from Service.BaseCrawler.model.base import WorkerStatus
 from Service.GrpcModule.Models.CustomRequestErrorModel import Request352Error
-from Service.LiveLottery.client import BiliApiError, BiliApiRiskError, LiveLotteryClient
+from Service.LiveLottery.client import (
+    BiliApiError,
+    BiliApiRiskError,
+    LiveLotteryClient,
+    LiveLotteryExitQuarantined,
+)
 from Service.LiveLottery.models import LotterySnapshot
 from Service.LiveLottery.repository import live_lottery_sql_helper
 
@@ -63,6 +68,10 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
         self._cursor_rooms: set[int] = set()
         self._cursor_source: str = ""
         self._cursor_loaded: bool = False
+        # 本轮出口隔离熔断：专线被风控隔离时房间会被快速跳过，
+        # 连续多个房间都跳过就没必要把整份在播快照逐个空转一遍。
+        self._quarantine_skip_streak: int = 0
+        self._round_quarantine_open: bool = False
 
     async def is_stop(self) -> bool:
         return False
@@ -208,6 +217,9 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
         在播房间，把已经下播的房间从待爬队列里剔掉，顺带加入新开播的房间。
         """
         cfg = CONFIG.live_lottery
+        # 新一轮：重置上一轮的出口隔离熔断状态（cron 每轮杀旧开新也会重建实例）
+        self._quarantine_skip_streak = 0
+        self._round_quarantine_open = False
         seen: set[int] = set()
         for room_id in cfg.room_ids:
             if room_id not in seen:
@@ -243,6 +255,17 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
             if room_id not in seen and room_id not in self._cursor_rooms
         )
         while pending:
+            if self._round_quarantine_open:
+                # 连续多个房间都因专线隔离被跳过：熔断本轮，剩余房间留在游标之外，
+                # 下一轮 cron 从它们继续；不把 2 万房间逐个空转一遍。
+                self.log.warning(
+                    self.format_log(
+                        f"event=live_lottery_round_circuit_open "
+                        f"skipped={self._quarantine_skip_streak} pending={len(pending)}"
+                        f"（自建出口风控隔离中，本轮提前结束）"
+                    )
+                )
+                return
             if self._snapshot_expired():
                 fresh = await self._live_room_snapshot(force=True)
                 if fresh:
@@ -372,6 +395,22 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
                 params.room_id,
                 need_guard=CONFIG.live_lottery.need_guard,
             )
+        except LiveLotteryExitQuarantined as error:
+            # 专线被风控隔离：直连必 412、重试只是把单房间挂满 600s。
+            # 快速跳过本房间（不重试、不降级），连续多个则熔断本轮。
+            self._quarantine_skip_streak += 1
+            threshold = int(CONFIG.live_lottery.risk_cooldown_round_break_threshold)
+            if threshold > 0 and self._quarantine_skip_streak >= threshold:
+                self._round_quarantine_open = True
+            if self._quarantine_skip_streak == 1 or self._quarantine_skip_streak % 50 == 0:
+                self.log.warning(
+                    self.format_log(
+                        f"event=live_lottery_exit_quarantine_skip room={params.room_id} "
+                        f"streak={self._quarantine_skip_streak} "
+                        f"retry_after={error.retry_after_ts}（未降级直连、未绕过冷却）"
+                    )
+                )
+            return WorkerStatus.nullData
         except BiliApiRiskError as error:
             # 让框架归类为 risk_control，参与退避 / 重入队
             raise Request352Error(str(error)) from error
@@ -384,7 +423,12 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
         """按抽奖 id upsert 到 MySQL，同时保留 Redis 房间快照。"""
         saved_rows = await live_lottery_sql_helper.upsert_snapshot(snapshot)
         key = f"{CONFIG.live_lottery.redis_key_prefix}{snapshot.room_id}"
-        await comm_storage_redis_obj.set_val(key, snapshot.model_dump_json())
+        # 快照必须带 TTL：下播 / 不再被采集的房间不能永久残留（历史上积累 10 万+ TTL=-1 的键）
+        await comm_storage_redis_obj.set_val_with_ttl(
+            key,
+            snapshot.model_dump_json(),
+            CONFIG.live_lottery.snapshot_ttl_seconds,
+        )
         self.log.info(
             self.format_log(
                 f"room={snapshot.room_id} captured_at={snapshot.captured_at} "
@@ -448,7 +492,10 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
                     )
                 )
             try:
-                anchor = await self._client.check_anchor_lottery(item.room_id)
+                # 开奖回查必须绕过「每房间 600s」采集节流，否则中奖结果会延迟回写
+                anchor = await self._client.check_anchor_lottery(
+                    item.room_id, throttled=False
+                )
             except (BiliApiError, BiliApiRiskError, Request352Error) as error:
                 self.log.debug(
                     self.format_log(

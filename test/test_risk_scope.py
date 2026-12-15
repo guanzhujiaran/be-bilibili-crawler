@@ -157,6 +157,8 @@ async def test_cross_scope_risk_cooldown_does_not_leak(monkeypatch):
     store = ProxyHealthStore()
     fake = _FakeRedis()
     monkeypatch.setattr(store, "_get_client", lambda: fake, raising=False)
+    # 本用例关注 scope 隔离而非低样本保护：把升级门槛降到 1 次
+    monkeypatch.setattr(CONFIG.proxy_health, "prefix_risk_ladder_min_failures", 1)
     proxy_key = "http://[2001:db8:1:2::7]:8080"
     prefix = proxy_prefix_of(proxy_key)
 

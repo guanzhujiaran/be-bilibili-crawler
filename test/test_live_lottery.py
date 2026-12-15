@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,10 +18,12 @@ from Service.GrpcModule.Models.CustomRequestErrorModel import (
     Request352Error,
     RequestProxyUnavailableError,
 )
+from Service.BaseCrawler.model.base import WorkerStatus
 from Service.LiveLottery.client import (
     BiliApiError,
     BiliApiRiskError,
     LiveLotteryClient,
+    LiveLotteryExitQuarantined,
 )
 from Service.LiveLottery.crawler import LiveLotteryParams, live_lottery_crawler
 from Service.LiveLottery.models import (
@@ -401,20 +404,24 @@ async def test_crawler_site_room_source_respects_max_rooms() -> None:
 
 
 @pytest.mark.asyncio
-async def test_client_auto_falls_back_to_direct_when_ipv6_unavailable() -> None:
+async def test_client_auto_uses_slow_pool_when_ipv6_unavailable() -> None:
+    """专线不可用：改走 slow 代理池换 IP，不再降级直连（服务器 IP 必 412）。"""
     client = LiveLotteryClient(egress_mode="auto")
-    direct = AsyncMock(return_value={"code": 0, "data": [{"roomid": 12345}]})
+    direct = AsyncMock()
+    slow = AsyncMock(return_value={"code": 0, "data": [{"roomid": 12345}]})
     with (
         patch.object(
             client,
             "_request_by_self_built_exit",
             AsyncMock(side_effect=RequestProxyUnavailableError("ipv6 down")),
         ),
+        patch.object(client, "_request_by_pool_slow", slow),
         patch.object(client, "_request_direct", direct),
     ):
         rooms = await client.list_site_rooms(page=1, page_size=99)
     assert rooms == (12345,)
-    direct.assert_awaited_once()
+    slow.assert_awaited_once()
+    direct.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -432,6 +439,160 @@ async def test_client_ipv6_mode_does_not_fall_back_to_direct() -> None:
     ):
         await client.list_site_rooms(page=1, page_size=99)
     direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_auto_retries_on_slow_pool_when_exit_quarantined() -> None:
+    """专线在风控冷却中：换 slow 代理池重试成功，不降级直连、也不硬穿冷却。"""
+    client = LiveLotteryClient(egress_mode="auto")
+    direct = AsyncMock()
+    slow = AsyncMock(return_value={"code": 0, "data": [{"roomid": 12345}]})
+    cooling_error = RequestProxyUnavailableError(
+        "自建出口前缀在风控域 web:live_lottery 处于风控冷却中（剩余 3600s）",
+        reason=RequestProxyUnavailableError.REASON_LOCAL_EXIT_ONLY,
+        retry_after_ts=int(time.time()) + 3600,
+    )
+    with (
+        patch.object(
+            client,
+            "_request_by_self_built_exit",
+            AsyncMock(side_effect=cooling_error),
+        ),
+        patch.object(client, "_request_by_pool_slow", slow),
+        patch.object(client, "_request_direct", direct),
+    ):
+        rooms = await client.list_site_rooms(page=1)
+    assert rooms == (12345,)
+    slow.assert_awaited_once()
+    direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_auto_retries_412_on_slow_pool() -> None:
+    """专线返回 code=412（请求太频繁）：换 slow 代理池重试，不降级直连。"""
+    client = LiveLotteryClient(egress_mode="auto")
+    direct = AsyncMock()
+    slow = AsyncMock(return_value={"code": 0, "data": [{"roomid": 12345}]})
+    with (
+        patch.object(
+            client,
+            "_request_by_self_built_exit",
+            AsyncMock(return_value={"code": 412, "message": "too frequent"}),
+        ),
+        patch.object(client, "_request_by_pool_slow", slow),
+        patch.object(client, "_request_direct", direct),
+    ):
+        rooms = await client.list_site_rooms(page=1)
+    assert rooms == (12345,)
+    slow.assert_awaited_once()
+    direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_client_skips_room_when_slow_pool_also_returns_412() -> None:
+    """换 IP 后 slow 仍 412：交回爬虫快速跳过，不继续给接口加压。"""
+    client = LiveLotteryClient(egress_mode="auto")
+    direct = AsyncMock()
+    with (
+        patch.object(
+            client,
+            "_request_by_self_built_exit",
+            AsyncMock(return_value={"code": 412, "message": "too frequent"}),
+        ),
+        patch.object(
+            client,
+            "_request_by_pool_slow",
+            AsyncMock(return_value={"code": 412, "message": "still frequent"}),
+        ),
+        patch.object(client, "_request_direct", direct),
+        pytest.raises(LiveLotteryExitQuarantined),
+    ):
+        await client.list_site_rooms(page=1)
+    direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_anchor_check_throttled_per_room(monkeypatch) -> None:
+    """同一房间 Anchor/Check 在 600s 窗口内只打一次；开奖回查可绕过。"""
+    client = LiveLotteryClient()
+    anchor = AnchorLottery(id=16658957, room_id=12345, award_name="粉丝团灯牌")
+    store: dict[str, str] = {}
+
+    async def _get(key):
+        return store.get(str(key))
+
+    async def _setex(key, value, ttl):
+        assert ttl == CONFIG.live_lottery.anchor_check_interval_seconds
+        store[str(key)] = str(value)
+        return True
+
+    monkeypatch.setattr(comm_storage_redis_obj, "get_val", _get)
+    monkeypatch.setattr(comm_storage_redis_obj, "set_val_with_ttl", _setex)
+    fetch = AsyncMock(return_value=anchor)
+    with patch.object(client, "_fetch_optional", fetch):
+        assert await client.check_anchor_lottery(12345) is anchor
+        assert await client.check_anchor_lottery(12345) is None
+        # 开奖回查显式绕过节流
+        assert await client.check_anchor_lottery(12345, throttled=False) is anchor
+    assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_collect_snapshot_keeps_web_when_anchor_fails() -> None:
+    """Anchor/Check 是可选来源：412 失败不得中断 Web 数据的采集与落库。"""
+    client = LiveLotteryClient()
+    envelope = BiliEnvelope[LotteryInfoData].model_validate(json.loads(LOTTERY_PAYLOAD))
+    assert envelope.data is not None
+    web = LotterySnapshot.from_data(12345, envelope.data, now=1)
+    with (
+        patch.object(
+            client,
+            "check_anchor_lottery",
+            AsyncMock(
+                side_effect=BiliApiError(
+                    412, "Anchor/Check: code=412", "/Anchor/Check"
+                )
+            ),
+        ),
+        patch.object(client, "get_lottery_info_web", AsyncMock(return_value=web)),
+    ):
+        snapshot = await client.collect_snapshot(12345)
+    assert snapshot.room_id == 12345
+    assert snapshot.gold_box is not None
+    assert snapshot.anchor is not None  # Web 响应里也带 anchor，仍应保留
+
+
+@pytest.mark.asyncio
+async def test_handle_fetch_skips_quarantined_room_and_breaks_round() -> None:
+    """专线被隔离时快速跳过房间（不重试），连续多次后熔断本轮。"""
+    original_threshold = CONFIG.live_lottery.risk_cooldown_round_break_threshold
+    CONFIG.live_lottery.risk_cooldown_round_break_threshold = 2
+    live_lottery_crawler._quarantine_skip_streak = 0
+    live_lottery_crawler._round_quarantine_open = False
+    try:
+        with (
+            patch.object(live_lottery_crawler, "_client") as client,
+            patch.object(live_lottery_crawler, "_save_snapshot", AsyncMock()) as save,
+        ):
+            client.collect_snapshot = AsyncMock(
+                side_effect=LiveLotteryExitQuarantined(
+                    "专线隔离中", retry_after_ts=123
+                )
+            )
+            first = await live_lottery_crawler.handle_fetch(
+                LiveLotteryParams(room_id=1)
+            )
+            second = await live_lottery_crawler.handle_fetch(
+                LiveLotteryParams(room_id=2)
+            )
+        assert first is WorkerStatus.nullData
+        assert second is WorkerStatus.nullData
+        assert live_lottery_crawler._round_quarantine_open is True
+        save.assert_not_awaited()
+    finally:
+        CONFIG.live_lottery.risk_cooldown_round_break_threshold = original_threshold
+        live_lottery_crawler._quarantine_skip_streak = 0
+        live_lottery_crawler._round_quarantine_open = False
 
 
 @pytest.mark.asyncio
@@ -473,7 +634,7 @@ async def test_crawler_saves_snapshot_to_redis() -> None:
     with (
         patch.object(live_lottery_crawler, "_client") as client,
         patch(
-            "Service.LiveLottery.crawler.comm_storage_redis_obj.set_val",
+            "Service.LiveLottery.crawler.comm_storage_redis_obj.set_val_with_ttl",
             AsyncMock(),
         ) as save,
         patch(
@@ -486,6 +647,8 @@ async def test_crawler_saves_snapshot_to_redis() -> None:
 
     assert status is not None
     assert save.call_args.args[0] == f"{CONFIG.live_lottery.redis_key_prefix}12345"
+    assert save.call_args.args[2] == CONFIG.live_lottery.snapshot_ttl_seconds
+    assert CONFIG.live_lottery.snapshot_ttl_seconds > 0
     assert db.await_args.args[0].room_id == 12345
 
 

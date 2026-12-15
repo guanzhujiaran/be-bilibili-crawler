@@ -126,8 +126,11 @@ def test_risk_cooldown_ladder_is_2h_6h_24h():
 
 
 def test_risk_plan_escalates_ladder_per_episode():
-    base = ProxyPrefixRecord()
-    plan1 = _store.plan_prefix_failure(base, ProxyFailureKind.RISK_CONTROL)
+    now = int(time.time())
+    # 升级需要足够的失败绝对量（低样本场景另有用例覆盖）
+    enough = CONFIG.proxy_health.prefix_risk_ladder_min_failures
+    base = ProxyPrefixRecord(fail_total=enough, update_ts=now)
+    plan1 = _store.plan_prefix_failure(base, ProxyFailureKind.RISK_CONTROL, now)
     assert plan1.risk_control is True
     assert plan1.claim_episode is True
     assert plan1.state is ProxyHealthState.QUARANTINE
@@ -135,17 +138,48 @@ def test_risk_plan_escalates_ladder_per_episode():
     assert plan1.next_risk_level == 1
 
     plan2 = _store.plan_prefix_failure(
-        ProxyPrefixRecord(risk_level=1), ProxyFailureKind.RISK_CONTROL
+        ProxyPrefixRecord(risk_level=1, fail_total=enough, update_ts=now),
+        ProxyFailureKind.RISK_CONTROL,
+        now,
     )
     assert plan2.cooldown == CONFIG.proxy_health.prefix_risk_cooldown_second
     assert plan2.next_risk_level == 2
 
     plan3 = _store.plan_prefix_failure(
-        ProxyPrefixRecord(risk_level=2), ProxyFailureKind.RISK_CONTROL
+        ProxyPrefixRecord(risk_level=2, fail_total=enough, update_ts=now),
+        ProxyFailureKind.RISK_CONTROL,
+        now,
     )
     assert plan3.cooldown == CONFIG.proxy_health.prefix_risk_cooldown_max
     # 档位封顶，不会突破阶梯末级
     assert plan3.next_risk_level == 2
+
+
+def test_risk_ladder_does_not_escalate_on_low_sample_scope():
+    """web:live_lottery 仅 4 次失败：只施加第一级冷却，不跳到 24h。"""
+    now = int(time.time())
+    record = ProxyPrefixRecord(
+        fail_total=4,
+        update_ts=now,
+        consecutive_fail=4,
+    )
+    plan = _store.plan_prefix_failure(record, ProxyFailureKind.RISK_CONTROL, now)
+    assert plan.cooldown == CONFIG.proxy_health.prefix_risk_cooldown_first
+    assert plan.next_risk_level == 0
+
+
+def test_risk_ladder_decays_after_idle_interval():
+    """距上次风控命中超过衰减间隔，下一次判定先回落一级。"""
+    now = int(time.time())
+    seconds = CONFIG.proxy_health.prefix_risk_decay_seconds
+    record = ProxyPrefixRecord(
+        risk_level=2,
+        fail_total=50,
+        update_ts=now - seconds - 1,
+    )
+    plan = _store.plan_prefix_failure(record, ProxyFailureKind.RISK_CONTROL, now)
+    assert plan.cooldown == CONFIG.proxy_health.prefix_risk_cooldown_second
+    assert plan.next_risk_level == 2  # 2 → 1（时间衰减）→ 2（重新升级）
 
 
 def test_network_failure_needs_prefix_threshold():
@@ -203,6 +237,20 @@ def test_prefix_success_decays_risk_level():
     assert record.risk_level == 0
     _store._prefix_success_transition(record, now)
     assert record.risk_level == 0  # 不会降到负数
+
+
+def test_prefix_success_time_decay_when_long_idle():
+    """长时间未被风控命中又恢复可用：成功时按时间再回落一级。"""
+    now = int(time.time())
+    seconds = CONFIG.proxy_health.prefix_risk_decay_seconds
+    record = ProxyPrefixRecord(
+        state=ProxyHealthState.HOT,
+        risk_level=2,
+        cooldown_until=0,
+        update_ts=now - seconds - 1,
+    )
+    _store._prefix_success_transition(record, now)
+    assert record.risk_level == 0  # 成功 1 级 + 时间 1 级
 
 
 # ---------------------------------------------------------------------------
@@ -369,3 +417,73 @@ async def test_cool_prefix_for_captcha_ignores_empty_or_no_ladder():
             "http://45.74.31.7:8080", scope="grpc.DynDetail", cooldown_ladder=[]
         )
     ).until == 0
+
+
+# ---------------------------------------------------------------------------
+# 墙钟预算：ContextVar 倒计时 + request_wrapper 发起前拦截
+# ---------------------------------------------------------------------------
+
+
+def test_request_budget_contextvar_counts_down():
+    from Utils.代理.mdoel.request_context import (
+        bind_request_budget,
+        remaining_request_seconds,
+        reset_request_budget,
+    )
+
+    token = bind_request_budget(None)
+    try:
+        assert remaining_request_seconds() is None
+    finally:
+        reset_request_budget(token)
+
+    token = bind_request_budget(10.0)
+    try:
+        remaining = remaining_request_seconds()
+        assert remaining is not None
+        assert 9.0 < remaining <= 10.0
+    finally:
+        reset_request_budget(token)
+
+
+async def test_request_wrapper_prechecks_wallclock_before_next_attempt():
+    """单次请求自身耗时越过墙钟预算后，不得再发起下一次尝试。"""
+    import asyncio
+    from unittest.mock import patch
+
+    import pytest
+
+    from Service.GrpcModule.Models.CustomRequestErrorModel import (
+        ProxyRetryBudgetExhausted,
+        RequestProxyNetworkError,
+    )
+    from Service.GrpcModule.Grpc.Bapi.BapiUtils import request_wrapper
+    from Utils.代理.mdoel.ProxyTier import ProxyTier
+    from Utils.代理.mdoel.RequestConf import RequestConf, RequestRetryPolicy
+
+    policy = RequestRetryPolicy(
+        tier=ProxyTier.SLOW,
+        backoff_base=0.01,
+        backoff_max=0.01,
+        backoff_jitter=0.0,
+        max_total_seconds=100.0,
+        max_total_attempts=5,
+        max_elapsed_seconds=0.05,
+    )
+    conf = RequestConf(retry_policy=policy)
+    calls = 0
+
+    @request_wrapper
+    async def _fn(request_conf=None):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.08)
+        raise RequestProxyNetworkError("boom", -1)
+
+    # 屏蔽「失败后」的预算判定，确保拦住第二次尝试的只能是「发起前」校验
+    with (
+        patch.object(policy, "is_exhausted", return_value=False),
+        pytest.raises(ProxyRetryBudgetExhausted),
+    ):
+        await _fn(request_conf=conf)
+    assert calls == 1

@@ -11,14 +11,16 @@ Pydantic 模型的地方（边界转换点）。
 - ``Anchor/Check`` 无需登录、无 ``-352``，是天选时刻的稳定来源；
 - 全站房间用 ``/room/v1/Area/getRoomList?parent_area_id=0&area_id=0`` 分页枚举；
 - 代理池对直播接口基本不可用；默认出口策略 ``auto``：先走自建 IPv6 出口
-  （``local_exit_only``），失败再降级直连，**不使用公共代理池**。
+  （``local_exit_only``）。412 的根因是请求太频繁，因此 Anchor/Check 按房间节流
+  600s；一旦 412 / 专线被隔离，改走公共代理池 slow 档（换 IP + 正常节流），
+  **不降级直连**（服务器 IP 稳定 412）；slow 也失败才让爬虫快速跳过房间。
 
 请求链路：
 
 ``RequestConf(is_use_cookie=True)``
 → ``prepare_request_data()``（Cookie 池：Redis → 内存 → 现场模拟生成）
 → 自建 IPv6 出口 ``request_with_proxy_internal.request_with_proxy(local_exit_only=True)``
-   或直连 ``curl_cffi``
+  → 412 / 不可用时改走 ``RequestConf(pool_only=True, tier=SLOW)``
 → JSON → Pydantic。
 """
 
@@ -30,11 +32,14 @@ from typing import Any, Literal, TypeVar
 
 from curl_cffi.requests import AsyncSession
 
+from CONFIG import CONFIG
+from dao.commStorageRedisObj import comm_storage_redis_obj
 from Service.GrpcModule.Grpc.Bapi.RequestHandler import prepare_request_data
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     Request352Error,
     RequestKnownError,
 )
+from log.base_log import bapi_log
 from Service.LiveLottery.models import (
     AnchorLottery,
     BiliEnvelope,
@@ -53,9 +58,15 @@ from Utils.加密.wbi加密 import get_wbi_params
 
 T = TypeVar("T")
 
-# 出口策略：auto=自建 IPv6 优先、失败降级直连（不碰公共代理池）；
-# ipv6=只走自建 IPv6；direct=只直连；pool=公共代理池（旧行为，仅应急）
+# 出口策略：auto=自建 IPv6 优先，412/隔离时改走 slow 代理池（不降级直连）；
+# ipv6=只走自建 IPv6；direct=只直连；pool=公共代理池
 EgressMode = Literal["auto", "ipv6", "direct", "pool"]
+
+# 所有直播抽奖接口共用的请求头（专线 / slow 代理池一致）
+_LIVE_EXTRA_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "referer": "https://live.bilibili.com/",
+}
 
 BASE_URL = "https://api.live.bilibili.com"
 PATH_LOTTERY_INFO = "/xlive/lottery-interface/v1/lottery/getLotteryInfo"
@@ -89,11 +100,24 @@ class BiliApiRiskError(BiliApiError):
     """风控拦截（如 ``-352``）：Cookie 池 / 出口需要换一个再试。"""
 
 
+class LiveLotteryExitQuarantined(RuntimeError):
+    """专线与 slow 代理池都被 412 拦截 / 不可用：本次快速跳过房间。
+
+    处理顺序是「先降频（Anchor/Check 每房间节流）→ 412 换 slow 代理池重试」；
+    只有换 IP 后仍被 412 才抛本异常，让爬虫层跳过房间并记日志。
+    绝不降级直连（服务器 IP 稳定 412），也不使用 ``ignore_risk_cooldown`` 硬穿。
+    """
+
+    def __init__(self, message: str, *, retry_after_ts: int = 0) -> None:
+        super().__init__(message)
+        self.retry_after_ts = int(retry_after_ts or 0)
+
+
 class LiveLotteryClient:
     """只读直播抽奖接口客户端；Cookie 复用微服务现有池。
 
-    默认 ``egress_mode=auto``：先走自建 IPv6 出口，失败降级直连；
-    不使用公共代理池（``pool`` 仅保留作应急）。
+    默认 ``egress_mode=auto``：先走自建 IPv6 出口，412 / 隔离时改走 slow 代理池；
+    不降级直连（服务器 IP 对直播接口稳定 412）。
     """
 
     def __init__(
@@ -111,6 +135,8 @@ class LiveLotteryClient:
             tier=self._proxy_tier,
             risk_scope=RISK_SCOPE,
             local_exit_only=local_exit_only,
+            # 直播抽奖绝不硬穿风控冷却：专线被隔离时换 slow 代理池，不绕过冷却
+            ignore_risk_cooldown=False,
             # local_exit_only 本身已豁免节流；显式打开便于日志语义一致
             skip_throttle=local_exit_only,
         )
@@ -121,13 +147,45 @@ class LiveLotteryClient:
         """准备 Cookie / TLS 会话；IPv6 自建出口的 Cookie 必须同出口取证。"""
         request_conf = self._request_conf(local_exit_only=local_exit_only)
         cookie_data, headers = await prepare_request_data(
-            request_conf,
-            extra_headers={
-                "accept": "application/json, text/plain, */*",
-                "referer": "https://live.bilibili.com/",
-            },
+            request_conf, extra_headers=_LIVE_EXTRA_HEADERS
         )
         return request_conf, cookie_data, headers
+
+    @staticmethod
+    def _is_412(response: dict[str, Any]) -> bool:
+        """识别「请求太频繁」的 412（兼容数值 / 字符串 / -412 三种形态）。"""
+        return str(response.get("code", "")).lstrip("-") == "412"
+
+    async def _request_by_pool_slow(
+        self,
+        path: str,
+        params: tuple[tuple[str, Any], ...],
+    ) -> dict[str, Any]:
+        """412 / 专线隔离后改用公共代理池 slow 档请求（换 IP + 正常节流）。
+
+        ``pool_only=True`` 保证不再碰自建出口；``tier=SLOW`` 走已验证代理 +
+        低速探测；不打开 ``ignore_risk_cooldown``（不硬穿任何出口的冷却）。
+        """
+        request_conf = RequestConf(
+            is_use_cookie=True,
+            tier=ProxyTier.SLOW,
+            pool_only=True,
+            risk_scope=RISK_SCOPE,
+            ignore_risk_cooldown=False,
+            # 保留业务请求的浏览路径模拟 / 随机节流，进一步降低 412 概率
+            skip_throttle=False,
+        )
+        cookie_data, headers = await prepare_request_data(
+            request_conf, extra_headers=_LIVE_EXTRA_HEADERS
+        )
+        return await request_with_proxy_internal.request_with_proxy(
+            request_conf=request_conf,
+            cookie_data=cookie_data,
+            method="GET",
+            url=f"{BASE_URL}{path}",
+            params=params,
+            headers=headers,
+        )
 
     async def _request_by_self_built_exit(
         self,
@@ -170,11 +228,14 @@ class LiveLotteryClient:
     ) -> dict[str, Any]:
         """底层请求：按 ``egress_mode`` 选择出口，返回原始 JSON。
 
-        - ``auto``（默认）：先自建 IPv6，失败（出口不可用 / 网络 / -352）降级直连；
-        - ``ipv6``：只走自建 IPv6；
+        - ``auto``（默认）：先走自建 IPv6；专线不可用或响应 ``code=412`` 时
+          改用公共代理池 slow 档重试（换 IP + 正常节流），**不降级直连**；
+          slow 仍 412 / 无可用代理才抛 :class:`LiveLotteryExitQuarantined`。
+        - ``ipv6``：只走自建 IPv6，不做任何降级；
         - ``direct``：只直连；
-        - ``pool``：公共代理池（旧行为，仅应急）。
+        - ``pool``：公共代理池，按 ``proxy_tier`` 取代理。
         """
+        used_slow = False
         if self._egress_mode == "pool":
             request_conf, cookie_data, headers = await self._prepare(
                 local_exit_only=False
@@ -192,14 +253,52 @@ class LiveLotteryClient:
         else:
             try:
                 response = await self._request_by_self_built_exit(path, params)
-            except (RequestKnownError, asyncio.TimeoutError):
+            except (RequestKnownError, asyncio.TimeoutError) as error:
+                # 专线不可用（含风控隔离 / 冷却）：换 slow 代理池，不降级直连
                 if self._egress_mode == "ipv6":
                     raise
-                # auto：自建出口失败，直连兜底；不碰公共代理池
-                response = await self._request_direct(path, params)
+                response = await self._slow_after_egress_failure(path, params, error)
+                used_slow = True
+            else:
+                if self._is_412(response):
+                    # 412 = 请求太频繁；同一房间已由 Anchor/Check 节流降频，
+                    # 这里再换一条 slow 代理（新 IP + 浏览路径节流）重试。
+                    if self._egress_mode == "ipv6":
+                        raise BiliApiError(412, "code=412（请求太频繁）", path)
+                    response = await self._slow_after_egress_failure(path, params, None)
+                    used_slow = True
+            if used_slow and self._is_412(response):
+                # slow 代理也吃到 412：说明不是单 IP 频率问题，快速跳过房间，
+                # 由 crawler 记事件 / 熔断本轮，不再继续加重接口压力。
+                raise LiveLotteryExitQuarantined(
+                    f"专线与 slow 代理池均被 412 拦截（{RISK_SCOPE}）：{path}"
+                )
         if not isinstance(response, dict):
             raise BiliApiError(-1, f"非 JSON 对象响应: {type(response).__name__}", path)
         return response
+
+    async def _slow_after_egress_failure(
+        self,
+        path: str,
+        params: tuple[tuple[str, Any], ...],
+        cause: BaseException | None,
+    ) -> dict[str, Any]:
+        """专线失败后改走 slow 代理池；slow 也不可用则交回爬虫快速跳过。"""
+        bapi_log.warning(
+            f"event=live_lottery_slow_retry path={path} "
+            f"cause={type(cause).__name__ if cause else 'code=412'} "
+            f"（不降级直连、不硬穿风控冷却）"
+        )
+        try:
+            return await self._request_by_pool_slow(path, params)
+        except (RequestKnownError, asyncio.TimeoutError) as error:
+            retry_after = int(getattr(cause, "retry_after_ts", 0) or 0) or int(
+                getattr(error, "retry_after_ts", 0) or 0
+            )
+            raise LiveLotteryExitQuarantined(
+                f"专线失效且 slow 代理池也不可用：{error}",
+                retry_after_ts=retry_after,
+            ) from error
 
     async def _fetch(
         self,
@@ -262,11 +361,32 @@ class LiveLotteryClient:
         )
         return LotterySnapshot.from_data(room_id, data, now=now)
 
-    async def check_anchor_lottery(self, room_id: int) -> AnchorLottery | None:
-        """``Anchor/Check``：天选时刻的稳定来源（无需登录，无 -352）。
+    async def check_anchor_lottery(
+        self, room_id: int, *, throttled: bool = True
+    ) -> AnchorLottery | None:
+        """``Anchor/Check``：天选时刻来源（无需登录，无 -352）。
 
-        无抽奖时 ``data=null``；有抽奖时返回完整天选数据（``id`` 即抽奖 id）。
+        412 的根因是请求太频繁，因此采集路径按房间做最小间隔节流：
+        窗口内直接返回 ``None``（Web 响应里的 anchor 仍会被保留）。
+        Redis 故障时降级为不节流，不阻断采集。
+
+        :param throttled: 采集传 ``True``；开奖回查传 ``False``，避免拖慢中奖回写。
         """
+        cfg = CONFIG.live_lottery
+        if throttled and cfg.anchor_check_interval_seconds > 0:
+            key = f"{cfg.anchor_check_key_prefix}{room_id}"
+            try:
+                if await comm_storage_redis_obj.get_val(key):
+                    return None
+                # 请求前落键：无论本次成功失败，窗口内都不再重复打接口（降频是目的）
+                await comm_storage_redis_obj.set_val_with_ttl(
+                    key, "1", cfg.anchor_check_interval_seconds
+                )
+            except Exception as error:  # noqa: BLE001
+                bapi_log.warning(
+                    f"event=live_anchor_throttle_failed room={room_id} "
+                    f"error={type(error).__name__}: {error}（降级为不节流）"
+                )
         return await self._fetch_optional(
             PATH_ANCHOR_CHECK,
             (("roomid", room_id),),
@@ -309,17 +429,41 @@ class LiveLotteryClient:
     async def collect_snapshot(
         self, room_id: int, *, need_guard: bool = True
     ) -> LotterySnapshot:
-        """组合采集：Anchor/Check（稳定）+ getLotteryInfoWeb（间歇可用）。
+        """组合采集：Web（主数据源）+ Anchor/Check（可选补充）。
 
-        Web 端业务错误（含 -352 风控）时保留 Anchor 结果，不让整次采集失败；
-        Anchor 失败（如 Cookie/网络异常）仍然抛出，交给爬虫框架重试。
+        - 专线被风控隔离时上抛 :class:`LiveLotteryExitQuarantined`，让爬虫快速跳过；
+        - Anchor/Check 失败只告警，不中断 Web 采集与落库（它是可选项）；
+        - Web 业务错误（含 -352 风控）保留已拿到的 Anchor 结果；
+        - 两个来源**都报错**才抛业务错误，避免用空快照覆盖上一次的 Redis 数据。
         """
-        anchor = await self.check_anchor_lottery(room_id)
+        anchor: AnchorLottery | None = None
+        anchor_failed = False
+        try:
+            anchor = await self.check_anchor_lottery(room_id)
+        except LiveLotteryExitQuarantined:
+            raise
+        except (BiliApiError, Request352Error, RequestKnownError, asyncio.TimeoutError) as error:
+            anchor_failed = True
+            bapi_log.warning(
+                f"event=live_snapshot_anchor_failed room={room_id} "
+                f"error={type(error).__name__}: {error}"
+                f"（Anchor/Check 为可选项，继续采集 Web）"
+            )
+        web: LotterySnapshot | None = None
+        web_failed = False
         try:
             web = await self.get_lottery_info_web(room_id, need_guard=need_guard)
-        except (BiliApiError, Request352Error):
-            # Web 端业务错误（含 -352 风控）不丢弃已拿到的 Anchor 结果
-            web = None
+        except LiveLotteryExitQuarantined:
+            raise
+        except (BiliApiError, Request352Error, RequestKnownError, asyncio.TimeoutError) as error:
+            web_failed = True
+            bapi_log.warning(
+                f"event=live_snapshot_web_failed room={room_id} "
+                f"error={type(error).__name__}: {error}"
+                f"（保留已采集的 Anchor 结果）"
+            )
+        if anchor_failed and web_failed:
+            raise BiliApiError(-1, "Anchor/Check 与 Web 采集均失败", "collect_snapshot")
         return LotterySnapshot(
             room_id=room_id,
             captured_at=int(time.time()),

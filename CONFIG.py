@@ -436,6 +436,29 @@ class LiveLotteryConfig(BaseModel):
         le=1.0,
         description="游标对当前在播快照的覆盖率达到该比例时重置游标，开始新一轮。",
     )
+    snapshot_ttl_seconds: int = Field(
+        default=1800,
+        ge=60,
+        description="Redis 房间快照 key（live_lottery:snapshot:<room_id>）的 TTL（秒）。"
+        "与 room_refresh_seconds 同量级；避免下播房间的快照永久残留（曾积累 10 万+ TTL=-1 的键）。",
+    )
+    anchor_check_interval_seconds: int = Field(
+        default=600,
+        ge=0,
+        description="同一 room_id 的 Anchor/Check 最小请求间隔（秒）。412 的根因是请求太频繁："
+        "在窗口内重复采集同一房间时跳过 Anchor/Check（Web 数据仍照常采集）；"
+        "0 = 关闭节流。开奖回查不受此节流影响。",
+    )
+    anchor_check_key_prefix: str = Field(
+        default="live_anchor_check:",
+        description="每房间 Anchor/Check 节流的 Redis key 前缀（实际 key = 前缀 + room_id）。",
+    )
+    risk_cooldown_round_break_threshold: int = Field(
+        default=3,
+        ge=0,
+        description="单轮内连续因自建出口风控隔离而跳过的房间数达到该值后熔断本轮，"
+        "下一轮从跨轮游标继续；0=关闭熔断（仍逐房间快速跳过）。",
+    )
     award_check_interval_seconds: int = Field(
         default=60,
         ge=10,
@@ -710,6 +733,18 @@ class ProxyHealthConfig(BaseModel):
     )
     prefix_risk_cooldown_max: int = Field(
         default=86400, description="412/352 第 3 级及以后的前缀冷却上限（秒）"
+    )
+    prefix_risk_ladder_min_failures: int = Field(
+        default=8,
+        ge=1,
+        description="风控阶梯升级所需的最小失败绝对量（按 scope 累计 fail_total）。"
+        "低于该值只施加第一级冷却，避免低样本 scope 仅 4 次失败就跳到 24h。",
+    )
+    prefix_risk_decay_seconds: int = Field(
+        default=6 * 3600,
+        ge=0,
+        description="风控阶梯按时间自动衰减的间隔（秒）：距最后一次更新超过该值时，"
+        "下一次失败判定先把 risk_level 回落一级；0=关闭时间衰减。",
     )
     # ================= 风控域（risk scope）：前缀 × 接口维度 =================
     # B 站各接口风控相互独立（web / gRPC 分开、topic / dynamic 分开）。历史实现只按

@@ -6,7 +6,14 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import Body, HTTPException, Path, Query
+from bili_common.models.response import StandardResponse as CommonResponseModel
 from ApiRoutes import RouterPaths, RouterNames, RouterTags
+from Utils.代理.数据库操作.ProxyHealth import (
+    PrefixCoolingClearRequest,
+    PrefixCoolingClearResult,
+    PrefixCoolingSnapshot,
+    proxy_health_store,
+)
 from Utils.FastAPI import memory_probe
 from controller.common.base import new_router
 from log.base_log import myfastapi_logger
@@ -502,6 +509,40 @@ async def toutiao_get_others_lot_ids():
     result = result if result else []
     await a_pushme(f"获取到头条抽奖{len(result)}条", "\n".join(result))
     return result
+
+
+# region 前缀风控隔离的运维入口（只读查看 + 受控清除，不自动绕过）
+@router.get(
+    "/api/v1/proxy_health/prefix_cooling",
+    name="GetPrefixCooling",
+    summary="查看指定风控域下仍被风控隔离的出口前缀（只读）",
+    response_model=CommonResponseModel[PrefixCoolingSnapshot],
+)
+async def get_prefix_cooling(
+    scope: str | None = Query(default=None, description="风控域；空 = 全局桶 *"),
+    limit: int = Query(default=200, ge=1, le=1000),
+):
+    return CommonResponseModel(
+        data=await proxy_health_store.describe_prefix_cooling(scope=scope, limit=limit)
+    )
+
+
+@router.post(
+    "/api/v1/proxy_health/prefix_cooling/clear",
+    name="ClearPrefixCooling",
+    summary="受控清除指定前缀的风控隔离（必须填写操作人与理由，写审计日志）",
+    response_model=CommonResponseModel[PrefixCoolingClearResult],
+)
+async def clear_prefix_cooling(payload: PrefixCoolingClearRequest):
+    # 只清冷却闸门；不提供批量 / 自动绕过。请求模型已要求 operator / reason 非空。
+    return CommonResponseModel(
+        data=await proxy_health_store.clear_prefix_cooling(
+            payload.prefix.strip(),
+            payload.scope,
+            operator=payload.operator.strip(),
+            reason=payload.reason.strip(),
+        )
+    )
 
 
 # endregion

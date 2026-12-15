@@ -361,6 +361,49 @@ class CaptchaUnresolvableIsolation(CustomBaseModel):
     until: int = Field(description="冷却到期时间（unix 秒）")
 
 
+class PrefixCoolingItem(CustomBaseModel):
+    """运维只读视图里的一条「前缀 × 风控域」隔离明细。"""
+
+    prefix: str
+    scope: str
+    state: ProxyHealthState
+    risk_level: int
+    cooldown_until: int
+    remaining_seconds: int
+    fail_total: int
+    success_total: int
+    unresolvable_hits: int
+
+
+class PrefixCoolingSnapshot(CustomBaseModel):
+    """运维只读视图：指定风控域当前仍在冷却的前缀列表。"""
+
+    scope: str
+    now: int
+    items: list[PrefixCoolingItem] = Field(default_factory=list)
+
+
+class PrefixCoolingClearRequest(CustomBaseModel):
+    """受控清除请求：必须给出操作人与理由，便于事后审计。"""
+
+    prefix: str = Field(min_length=1, description="要解除隔离的前缀串")
+    scope: str | None = Field(default=None, description="风控域；空 = 全局桶 *")
+    operator: str = Field(min_length=1, description="操作人（必填，写审计日志）")
+    reason: str = Field(min_length=1, description="操作理由（必填，写审计日志）")
+
+
+class PrefixCoolingClearResult(CustomBaseModel):
+    """受控清除的执行回执。"""
+
+    prefix: str
+    scope: str
+    operator: str
+    reason: str
+    cleared_cooling: bool = Field(default=False, description="是否从冷却 zset 摘除")
+    cleared_detail: bool = Field(default=False, description="是否重写了前缀明细")
+    deleted_episode_keys: int = Field(default=0, description="删除的本轮冷却互斥标记数")
+
+
 def seed_health_record(
     success_times: int | None, score: int | None
 ) -> ProxyHealthRecord:
@@ -1098,6 +1141,91 @@ class ProxyHealthStore:
             self._warn(f"读取前缀冷却集合失败：{type(e).__name__} {e}")
             return []
 
+    async def describe_prefix_cooling(
+        self, scope: str | None = None, limit: int = 200
+    ) -> PrefixCoolingSnapshot:
+        """运维只读入口：列出指定风控域下仍在冷却的前缀与明细（不修改任何状态）。"""
+        effective = self._effective_scope(scope)
+        now = int(time.time())
+        prefixes = await self.list_prefix_cooling(
+            limit=max(1, min(int(limit), 1000)), scope=effective
+        )
+        detail_map = await self.get_prefixes(prefixes, effective) if prefixes else ProxyPrefixMap()
+        items = [
+            PrefixCoolingItem(
+                prefix=prefix,
+                scope=effective,
+                state=detail_map.get(prefix).state,
+                risk_level=detail_map.get(prefix).risk_level,
+                cooldown_until=detail_map.get(prefix).cooldown_until,
+                remaining_seconds=max(0, detail_map.get(prefix).cooldown_until - now),
+                fail_total=detail_map.get(prefix).fail_total,
+                success_total=detail_map.get(prefix).success_total,
+                unresolvable_hits=detail_map.get(prefix).unresolvable_hits,
+            )
+            for prefix in prefixes
+        ]
+        return PrefixCoolingSnapshot(scope=effective, now=now, items=items)
+
+    async def clear_prefix_cooling(
+        self,
+        prefix: str,
+        scope: str | None,
+        *,
+        operator: str,
+        reason: str,
+    ) -> PrefixCoolingClearResult:
+        """受控运维入口：人工清除指定 ``scope|前缀`` 的风控隔离。
+
+        绝不自动绕过：只有显式调用、且带操作人与理由才生效，并写审计 WARNING。
+        只清冷却闸门（zset / cd / state / 本轮互斥标记），保留 fail_total / risk_level
+        等历史计数，避免解除后立刻被认为「从未失败过」。
+        """
+        effective = self._effective_scope(scope)
+        result = PrefixCoolingClearResult(
+            prefix=prefix, scope=effective, operator=operator, reason=reason
+        )
+        try:
+            client = self._get_client()
+            async with client.pipeline(transaction=False) as pipe:
+                pipe.zrem(self._prefix_cooling_key(effective), prefix)
+                pipe.hgetall(self._prefix_detail_key(prefix, effective))
+                pipe.delete(self._prefix_episode_key(prefix, effective))
+                removed, raw, episode_deleted = await pipe.execute()
+            result.cleared_cooling = bool(removed)
+            result.deleted_episode_keys = int(episode_deleted or 0)
+            if raw:
+                record = self._parse_prefix(raw)
+                record.cooldown_until = 0
+                # 落到 cold：需要重新验证，不直接宣称 hot（不是自动绕过）
+                record.state = ProxyHealthState.COLD
+                record.last_kind = None
+                async with client.pipeline(transaction=False) as pipe:
+                    pipe.hset(
+                        self._prefix_detail_key(prefix, effective),
+                        mapping=self._prefix_record_mapping(record),
+                    )
+                    member = (
+                        prefix if effective == "*" else f"{effective}|{prefix}"
+                    )
+                    for state in ProxyHealthState:
+                        if state is not ProxyHealthState.COLD:
+                            pipe.srem(self._prefix_state_set_key(state), member)
+                    await pipe.execute()
+                result.cleared_detail = True
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"人工清除前缀风控隔离失败：{type(e).__name__} {e}")
+            return result
+        self._cooling_prefixes.discard(f"{effective}|{prefix}")
+        sql_log.warning(
+            f"event=proxy_prefix_cooling_manual_clear prefix={prefix} "
+            f"scope={effective} operator={operator} reason={reason} "
+            f"cleared_cooling={result.cleared_cooling} "
+            f"cleared_detail={result.cleared_detail} "
+            f"episode_keys={result.deleted_episode_keys}"
+        )
+        return result
+
     async def prefix_members(self, prefix: str) -> list[str]:
         """该前缀下被实际使用过的**全部**代理串（冷却时据此把整段写回 MySQL）。
 
@@ -1515,6 +1643,7 @@ class ProxyHealthStore:
         用它们把 2h→6h→24h 的惩罚抹掉，等于给风控开了后门。
         """
         alpha = min(max(self.cfg.ewma_alpha, 0.01), 1.0)
+        previous_update = int(record.update_ts or 0)
         record.ewma_success = min(1.0, record.ewma_success * (1 - alpha) + alpha)
         record.consecutive_fail = 0
         record.success_total += 1
@@ -1527,6 +1656,15 @@ class ProxyHealthStore:
         record.risk_level = max(0, record.risk_level - 1)
         # 硬拒绝阶梯同样回落：隔离到期后能正常跑通的出口，不该永久背着 120 分钟
         record.unresolvable_hits = max(0, record.unresolvable_hits - 1)
+        # 长时间没有被风控命中又恢复可用：按时间再回落一级，避免阶梯永久粘在高位
+        decay_seconds = int(getattr(self.cfg, "prefix_risk_decay_seconds", 0) or 0)
+        if (
+            decay_seconds > 0
+            and previous_update > 0
+            and now - previous_update >= decay_seconds
+        ):
+            record.risk_level = max(0, record.risk_level - 1)
+            record.unresolvable_hits = max(0, record.unresolvable_hits - 1)
 
     def _failure_transition(
         self,
@@ -1576,17 +1714,25 @@ class ProxyHealthStore:
 
         - 412/352：QUARANTINE + 阶梯冷却，需要抢占「本轮冷却」标记；
           阶梯档位 ``record.risk_level`` 来自**该 scope 的记录**，因此各接口独立推进；
+          升级要求该 scope 的失败**绝对量**达到 ``prefix_risk_ladder_min_failures``，
+          低样本 scope 只施加第一级冷却，不会 4 次失败就跳到 24h；
+          距上次更新超过 ``prefix_risk_decay_seconds`` 时先按时间回落一级。
         - 网络层：连续失败达到 ``prefix_network_fail_threshold`` 才冷却，
           时长沿用 10~30min 区间（单个坏代理掉线不该停掉整段）。
         """
+        now_ts = int(time.time()) if now is None else int(now)
         if kind is ProxyFailureKind.RISK_CONTROL:
-            level = min(max(record.risk_level, 0), len(self.prefix_risk_ladder()) - 1)
+            ladder_size = len(self.prefix_risk_ladder())
+            level = min(max(self._decayed_risk_level(record, now_ts), 0), ladder_size - 1)
+            # 绝对量门槛：低样本 scope 只停留在当前（通常第一级）冷却
+            min_failures = max(1, int(self.cfg.prefix_risk_ladder_min_failures))
+            should_escalate = (int(record.fail_total) + 1) >= min_failures
             return PrefixFailurePlan(
                 state=ProxyHealthState.QUARANTINE,
                 cooldown=self.prefix_risk_cooldown(level),
                 claim_episode=True,
-                next_risk_level=min(
-                    record.risk_level + 1, len(self.prefix_risk_ladder()) - 1
+                next_risk_level=(
+                    min(level + 1, ladder_size - 1) if should_escalate else level
                 ),
                 risk_control=True,
             )
@@ -1598,6 +1744,22 @@ class ProxyHealthStore:
         return PrefixFailurePlan(
             state=state, cooldown=self._network_cooldown(fails, state)
         )
+
+    def _decayed_risk_level(self, record: ProxyPrefixRecord, now: int) -> int:
+        """按时间自动衰减风控阶梯：距最后一次更新超过间隔就回落一级。
+
+        只做纯计算（与 ``plan_prefix_failure`` 一样便于单测）；实际落库由
+        ``_apply_prefix_failure`` 把 ``plan.next_risk_level`` 写回记录完成。
+        成功路径 ``_prefix_success_transition`` 仍按「每次成功回落一级」处理。
+        """
+        level = max(0, int(record.risk_level))
+        seconds = int(getattr(self.cfg, "prefix_risk_decay_seconds", 0) or 0)
+        if seconds <= 0 or level <= 0:
+            return level
+        updated = int(record.update_ts or 0)
+        if updated > 0 and now - updated >= seconds:
+            return level - 1
+        return level
 
     def _apply_prefix_failure(
         self,

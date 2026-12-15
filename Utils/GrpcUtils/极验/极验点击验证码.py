@@ -6,6 +6,7 @@ from typing import Awaitable, Callable
 import bili_ticket_gt_python
 from log.base_log import Voucher352_logger
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
+    CaptchaServiceUnavailableError,
     CaptchaUnresolvableError,
 )
 from Utils.GrpcUtils.UserAgentParser import UserAgentParser
@@ -41,6 +42,42 @@ class GeetestV3Breaker:
         「只读状态」的进程也白背 66MB 模型。改惰性后：不用极验就永远不加载。
         """
         return bili_ticket_gt_python.ClickPy()
+
+    @staticmethod
+    def _is_missing_param_error(err: BaseException) -> bool:
+        """识别 ``bili_ticket_gt_python`` 的 ``MissingParam("data")`` 依赖契约错误。
+
+        该扩展模块抛的是 ``RuntimeError: bili_ticket极验模块错误 { 错误类型:
+        MissingParam(\"data\") }``，而不是可直接 catch 的 pydantic 异常，
+        因此按异常类型名 + 文案双重判定，避免把普通网络错误误分类。
+        """
+        if type(err).__name__ == "MissingParam":
+            return True
+        text = str(err)
+        return "MissingParam" in text and "data" in text
+
+    def _log_captcha_unavailable(
+        self,
+        stage: str,
+        voucher: str,
+        proxy: str | None,
+        err: BaseException,
+    ) -> None:
+        """统一输出可统计的 ``captcha_unavailable`` 事件（不再被通用 warning 吞掉）。"""
+        missing = self._is_missing_param_error(err)
+        hint = (
+            "（依赖升级提示：bili_ticket_gt_python 的 ClickPy.simple_match"
+            "/simple_match_retry 接口契约变化，缺少 data 参数；"
+            "请升级到与当前极验接口匹配的版本）"
+            if missing
+            else ""
+        )
+        self.log.warning(
+            f"event=captcha_unavailable stage={stage} "
+            f"reason={'missing_param' if missing else 'solve_failed'} "
+            f"voucher={voucher[:12]} proxy={proxy or '-'} "
+            f"error={type(err).__name__}: {str(err)[:200]}{hint}"
+        )
 
     @staticmethod
     def _request_conf(session_id: str, proxy: str | None) -> RequestConf:
@@ -124,9 +161,34 @@ class GeetestV3Breaker:
                 geetest_reg_info.geetest_gt,
                 geetest_reg_info.geetest_challenge,
             )
-            validation = await asyncio.to_thread(
-                self.click.simple_match_retry, gt, challenge
-            )
+            try:
+                validation = await asyncio.to_thread(
+                    self.click.simple_match_retry, gt, challenge
+                )
+            except Exception as solve_err:
+                # MissingParam("data") 是 SDK 侧契约错误：重试同一个入口没有意义。
+                # 后备解法：退到不带 retry 包装的 simple_match（同样接收 gt+challenge）；
+                # 再失败就按 captcha_unavailable 明确交回上层，不再当普通 warning 吞掉。
+                if not self._is_missing_param_error(solve_err):
+                    raise
+                self._log_captcha_unavailable(
+                    "simple_match_retry", v_voucher, proxy, solve_err
+                )
+                try:
+                    validation = await asyncio.to_thread(
+                        self.click.simple_match, gt, challenge
+                    )
+                except Exception as fallback_err:
+                    self._log_captcha_unavailable(
+                        "simple_match_fallback", v_voucher, proxy, fallback_err
+                    )
+                    self.succ_stats.total_time -= 1
+                    if raise_unresolvable:
+                        raise CaptchaServiceUnavailableError(
+                            "bili_ticket_gt_python MissingParam(data)，后备解法 "
+                            "simple_match 仍失败：" + str(fallback_err)
+                        ) from fallback_err
+                    return ""
             if not validation:
                 self.log.warning(
                     f"event=geetest_solve_failed voucher={v_voucher[:12]} "
@@ -160,8 +222,14 @@ class GeetestV3Breaker:
             )
             return ""
         except Exception as e:
-            self.log.warning(f"极验验证失败！{type(e).__name__}: {e}")
+            # 所有未单独分类的极验失败都带 captcha_unavailable 事件字段，
+            # 避免日志里只有「极验验证失败！」却无法统计是验证码服务不可用。
+            self._log_captcha_unavailable("unexpected", v_voucher, proxy, e)
             self.succ_stats.total_time -= 1
+            if raise_unresolvable and self._is_missing_param_error(e):
+                raise CaptchaServiceUnavailableError(
+                    "bili_ticket_gt_python MissingParam(data)：" + str(e)
+                ) from e
             return ""
 
 

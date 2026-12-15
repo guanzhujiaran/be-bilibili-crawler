@@ -55,6 +55,7 @@ from Utils.代理.mdoel.RiskScope import scope_label, scope_of_request
 from Utils.代理.mdoel.request_context import (
     excluded_proxy_keys,
     note_failed_proxy,
+    remaining_request_seconds,
     resolve_tier,
     retry_sleep,
 )
@@ -899,6 +900,14 @@ class RequestWithProxy:
         request_timeout = (
             self.timeout if is_use_custom_proxy else self.available_proxy_timeout
         )
+        # 墙钟预算封顶：request_wrapper 把「本次尝试还剩多少秒」放进 ContextVar。
+        # 修复「时间预算 10s、已耗时 31.2s」这类越界：15s 的 curl 超时不能吃光
+        # 10s 的总预算，外层 asyncio.timeout 的宽限也同步收紧。
+        budget_seconds = remaining_request_seconds()
+        outer_grace = 2.0
+        if budget_seconds is not None:
+            request_timeout = max(0.5, min(float(request_timeout), budget_seconds))
+            outer_grace = 0.5
         # 健康记账口径：
         # - **池代理**：地址级 + 前缀级都记（地址级明细用于分档集合，前缀级用于 /64、/24 冷却）；
         # - **自建出口**（is_local）：只记前缀级，**绝不写地址级**。它不是 proxy_tab 成员，
@@ -922,7 +931,7 @@ class RequestWithProxy:
             # 之前只有 curl 自身的超时生效，一旦它没生效，请求会一直占着 worker
             # 直到 worker_max_timeout（300s）才被取消，期间代理也无法及时标记失败；
             # 这里超时抛出 TimeoutError 会走下面的网络错误分支，标记坏代理后抛出。
-            async with asyncio.timeout(request_timeout + 2):
+            async with asyncio.timeout(request_timeout + outer_grace):
                 req = await my_async_httpx.request(
                     **kwargs,
                     timeout=request_timeout,

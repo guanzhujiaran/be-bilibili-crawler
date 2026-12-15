@@ -22,7 +22,9 @@ from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.RequestConf import RequestConf, RequestRetryPolicy
 from Utils.代理.mdoel.request_context import (
     begin_retry_round,
+    bind_request_budget,
     report_pool_failure,
+    reset_request_budget,
     resolve_tier,
     retry_sleep,
     set_proxy_tier,
@@ -143,6 +145,31 @@ def request_wrapper(
             log_interval = max(1, policy.log_interval)
 
             while True:
+                # 墙钟前置校验：必须在**发起下一次尝试之前**判断剩余预算。
+                # 旧逻辑只在失败后检查 elapsed：单次请求自身耗时 30s 已经越过
+                # 10s 预算时，仍会再发一次请求（日志里出现「预算 10s，已耗时 31.2s」）。
+                elapsed_before = time.monotonic() - started_monotonic
+                if (
+                    policy.max_elapsed_seconds is not None
+                    and elapsed_before >= policy.max_elapsed_seconds
+                ):
+                    exhausted = ProxyRetryBudgetExhausted(
+                        f"{fn.__name__} 墙钟预算耗尽（{policy.max_elapsed_seconds:.1f}s），"
+                        f"发起第 {known_error_retry_count + 1} 次尝试前已耗时 "
+                        f"{elapsed_before:.1f}s，不再发起请求",
+                        attempts=known_error_retry_count,
+                    )
+                    await report_pool_failure("墙钟预算耗尽（尝试前）", exhausted)
+                    bapi_log.error(str(exhausted))
+                    raise exhausted
+                # 把本次尝试的剩余预算传给请求层：单次请求超时按它封顶，
+                # 避免 15s 的 curl 超时把 10s 的总预算整个吃掉。
+                remaining_budget = (
+                    None
+                    if policy.max_elapsed_seconds is None
+                    else policy.max_elapsed_seconds - elapsed_before
+                )
+                budget_token = bind_request_budget(remaining_budget)
                 try:
                     resp_dict = await fn(*args, **kwargs)
                     if known_error_retry_count:
@@ -298,6 +325,9 @@ def request_wrapper(
                         raise
                     # 同样让出并发额度，避免普通重试也把 worker 挂住
                     await retry_sleep(10)
+                finally:
+                    # 每次尝试结束都恢复上下文：下一轮会按新档位预算重新绑定
+                    reset_request_budget(budget_token)
 
         return wrapper
 

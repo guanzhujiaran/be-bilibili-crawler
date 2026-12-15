@@ -13,8 +13,10 @@
 """
 
 import asyncio
+import time
 from collections import deque
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Protocol
 
 from log.base_log import request_with_proxy_logger
@@ -238,6 +240,42 @@ async def retry_sleep(delay: float) -> None:
             await asyncio.sleep(delay)
         return
     await hook(delay)
+
+
+# endregion
+
+
+# region 请求墙钟预算（单次尝试可读取剩余秒数，用于封顶请求超时）
+@dataclass(frozen=True, slots=True)
+class RequestBudgetDeadline:
+    """一次尝试的墙钟截止时间（``time.monotonic()`` 口径）。"""
+
+    deadline: float | None = None
+
+
+_request_budget_ctx: ContextVar[RequestBudgetDeadline | None] = ContextVar(
+    "request_wallclock_budget", default=None
+)
+
+
+def bind_request_budget(
+    seconds: float | None,
+) -> Token[RequestBudgetDeadline | None]:
+    """绑定本次尝试的剩余预算；``None`` = 不限。"""
+    deadline = time.monotonic() + float(seconds) if seconds is not None else None
+    return _request_budget_ctx.set(RequestBudgetDeadline(deadline=deadline))
+
+
+def reset_request_budget(token: Token[RequestBudgetDeadline | None]) -> None:
+    _request_budget_ctx.reset(token)
+
+
+def remaining_request_seconds() -> float | None:
+    """本次尝试还剩多少墙钟秒数；``None`` = 未绑定 / 不限预算。"""
+    budget = _request_budget_ctx.get()
+    if budget is None or budget.deadline is None:
+        return None
+    return max(0.0, budget.deadline - time.monotonic())
 
 
 # endregion
