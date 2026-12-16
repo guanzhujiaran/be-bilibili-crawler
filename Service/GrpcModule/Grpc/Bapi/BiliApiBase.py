@@ -165,6 +165,9 @@ async def gaia_gateway_ExClimbWuzhi(
             "origin": "https://www.bilibili.com",
             "referer": URL_BILI_MAIN_PAGE,
             "cookie": cookie_str,
+            # 2026-12-16 浏览器抓包/实测：缺 JSON Content-Type 时 ExClimbWuzhi
+            # 返回 code=130212，buvid3 未完成激活，后续 REST 稳定 -352。
+            "content-type": "application/json;charset=UTF-8",
         },
     )
     cookie_data = None

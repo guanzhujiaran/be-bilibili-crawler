@@ -156,6 +156,11 @@ class LiveLotteryClient:
         """识别「请求太频繁」的 412（兼容数值 / 字符串 / -412 三种形态）。"""
         return str(response.get("code", "")).lstrip("-") == "412"
 
+    @staticmethod
+    def _is_352(response: dict[str, Any]) -> bool:
+        """识别风控挑战 -352（兼容数值 / 字符串 / -352 三种形态）。"""
+        return str(response.get("code", "")).lstrip("-") == "352"
+
     async def _request_by_pool_slow(
         self,
         path: str,
@@ -226,7 +231,41 @@ class LiveLotteryClient:
         path: str,
         params: tuple[tuple[str, Any], ...],
     ) -> dict[str, Any]:
-        """底层请求：按 ``egress_mode`` 选择出口，返回原始 JSON。
+        """底层请求入口：对间歇性 -352 做有限退避重试（换 Cookie / 出口）。
+
+        - 请求级签名/参数校验失败（RedisRequestProxy 标记 ``request_level``）
+          不重试、不换出口、不熔断本轮；
+        - 出口 / Cookie 级 -352（如单 Cookie 配额用尽或瞬时风控）最多尝试 3 次，
+          每次重新 ``_prepare``（换 Cookie）并短暂退避；仍失败只抛风控错误，
+          保留 Anchor 数据，不触发整轮隔离。
+        """
+        max_attempts = 3 if path == PATH_LOTTERY_INFO_WEB else 1
+        for attempt in range(max_attempts):
+            try:
+                return await self._request_json_once(path, params)
+            except BiliApiRiskError as error:
+                request_level = bool(getattr(error, "request_level", False))
+                if (
+                    error.code == -352
+                    and not request_level
+                    and attempt + 1 < max_attempts
+                ):
+                    delay = min(1.0, 0.2 * (2**attempt))
+                    bapi_log.warning(
+                        f"event=live_lottery_352_retry path={path} "
+                        f"attempt={attempt + 2}/{max_attempts} "
+                        f"delay={delay:.1f}s error={error}"
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
+    async def _request_json_once(
+        self,
+        path: str,
+        params: tuple[tuple[str, Any], ...],
+    ) -> dict[str, Any]:
+        """单次请求：按 ``egress_mode`` 选择出口，返回原始 JSON。
 
         - ``auto``（默认）：先走自建 IPv6；专线不可用或响应 ``code=412`` 时
           改用公共代理池 slow 档重试（换 IP + 正常节流），**不降级直连**；
@@ -236,45 +275,63 @@ class LiveLotteryClient:
         - ``pool``：公共代理池，按 ``proxy_tier`` 取代理。
         """
         used_slow = False
-        if self._egress_mode == "pool":
-            request_conf, cookie_data, headers = await self._prepare(
-                local_exit_only=False
-            )
-            response = await request_with_proxy_internal.request_with_proxy(
-                request_conf=request_conf,
-                cookie_data=cookie_data,
-                method="GET",
-                url=f"{BASE_URL}{path}",
-                params=params,
-                headers=headers,
-            )
-        elif self._egress_mode == "direct":
-            response = await self._request_direct(path, params)
-        else:
-            try:
-                response = await self._request_by_self_built_exit(path, params)
-            except (RequestKnownError, asyncio.TimeoutError) as error:
-                # 专线不可用（含风控隔离 / 冷却）：换 slow 代理池，不降级直连
-                if self._egress_mode == "ipv6":
-                    raise
-                response = await self._slow_after_egress_failure(path, params, error)
-                used_slow = True
-            else:
-                if self._is_412(response):
-                    # 412 = 请求太频繁；同一房间已由 Anchor/Check 节流降频，
-                    # 这里再换一条 slow 代理（新 IP + 浏览路径节流）重试。
-                    if self._egress_mode == "ipv6":
-                        raise BiliApiError(412, "code=412（请求太频繁）", path)
-                    response = await self._slow_after_egress_failure(path, params, None)
-                    used_slow = True
-            if used_slow and self._is_412(response):
-                # slow 代理也吃到 412：说明不是单 IP 频率问题，快速跳过房间，
-                # 由 crawler 记事件 / 熔断本轮，不再继续加重接口压力。
-                raise LiveLotteryExitQuarantined(
-                    f"专线与 slow 代理池均被 412 拦截（{RISK_SCOPE}）：{path}"
+        try:
+            if self._egress_mode == "pool":
+                request_conf, cookie_data, headers = await self._prepare(
+                    local_exit_only=False
                 )
+                response = await request_with_proxy_internal.request_with_proxy(
+                    request_conf=request_conf,
+                    cookie_data=cookie_data,
+                    method="GET",
+                    url=f"{BASE_URL}{path}",
+                    params=params,
+                    headers=headers,
+                )
+            elif self._egress_mode == "direct":
+                response = await self._request_direct(path, params)
+            else:
+                try:
+                    response = await self._request_by_self_built_exit(path, params)
+                except Request352Error:
+                    # -352 是请求级校验失败（签名 / 公共参数），换出口无意义，
+                    # 交回上层按风控错误处理，不隔离出口 / 不触发本轮熔断。
+                    raise
+                except (RequestKnownError, asyncio.TimeoutError) as error:
+                    # 专线不可用（含风控隔离 / 冷却）：换 slow 代理池，不降级直连
+                    if self._egress_mode == "ipv6":
+                        raise
+                    response = await self._slow_after_egress_failure(path, params, error)
+                    used_slow = True
+                else:
+                    if self._is_412(response):
+                        # 412 = 请求太频繁；同一房间已由 Anchor/Check 节流降频，
+                        # 这里再换一条 slow 代理（新 IP + 浏览路径节流）重试。
+                        if self._egress_mode == "ipv6":
+                            raise BiliApiError(412, "code=412（请求太频繁）", path)
+                        response = await self._slow_after_egress_failure(
+                            path, params, None
+                        )
+                        used_slow = True
+                if used_slow and self._is_412(response):
+                    # slow 代理也吃到 412：说明不是单 IP 频率问题，快速跳过房间，
+                    # 由 crawler 记事件 / 熔断本轮，不再继续加重接口压力。
+                    raise LiveLotteryExitQuarantined(
+                        f"专线与 slow 代理池均被 412 拦截（{RISK_SCOPE}）：{path}"
+                    )
+        except Request352Error as error:
+            # 352 分类：请求级签名/参数失败标记 request_level（不重试、不熔断）；
+            # 出口 / Cookie 级 -352 由外层有限重试，仍失败由 collect_snapshot
+            # 保留已采到的 Anchor 数据。
+            risk_error = BiliApiRiskError(-352, str(error), path)
+            if bool(getattr(error, "request_level", False)):
+                risk_error.request_level = True
+            raise risk_error from error
         if not isinstance(response, dict):
             raise BiliApiError(-1, f"非 JSON 对象响应: {type(response).__name__}", path)
+        if self._is_352(response):
+            message = str(response.get("message") or response.get("msg") or "-352")
+            raise BiliApiRiskError(-352, message, path)
         return response
 
     async def _slow_after_egress_failure(
@@ -291,6 +348,9 @@ class LiveLotteryClient:
         )
         try:
             return await self._request_by_pool_slow(path, params)
+        except Request352Error:
+            # 请求级 -352 不是「slow 代理池不可用」：不能让上层把它当出口隔离熔断
+            raise
         except (RequestKnownError, asyncio.TimeoutError) as error:
             retry_after = int(getattr(cause, "retry_after_ts", 0) or 0) or int(
                 getattr(error, "retry_after_ts", 0) or 0
@@ -348,15 +408,21 @@ class LiveLotteryClient:
     ) -> LotterySnapshot:
         """Web 端 ``getLotteryInfoWeb``：金宝箱 / 红包 / 人气红包的唯一来源。
 
-        参数与直播间前端 JS 保持一致（``need_guard=true``）。接口会间歇返回
-        ``-352``，调用方需按风控错误处理（下一轮或退避后重试）。
+        参数来自 2026-12-16 真实浏览器抓包：
+        ``roomid`` + ``need_guard`` + ``web_location=444.8`` + WBI 签名
+        ``w_rid`` / ``wts``（``referer`` 必须为 live.bilibili.com）。
+        缺签名或签名错误会返回 -352（响应头 ``x-rid-result`` 非 0），
+        属于请求级校验失败而非出口风控。
         """
+        params: dict[str, Any] = {
+            "roomid": room_id,
+            "need_guard": "true" if need_guard else "false",
+            "web_location": "444.8",
+        }
+        params.update(await get_wbi_params(params))
         data = await self._fetch(
             PATH_LOTTERY_INFO_WEB,
-            (
-                ("roomid", room_id),
-                ("need_guard", "true" if need_guard else "false"),
-            ),
+            tuple(params.items()),
             BiliEnvelope[LotteryInfoData],
         )
         return LotterySnapshot.from_data(room_id, data, now=now)
@@ -499,7 +565,11 @@ class LiveLotteryClient:
         )
 
     async def list_areas(self) -> tuple[LiveAreaRef, ...]:
-        """取直播分区树并摊平为 (parent_id, area_id)；用于房间发现。"""
+        """取一级直播主分区（``parent_area_id=主分区 id``、``area_id=0``）；用于房间发现。
+
+        只返回 13 个真实主分区，跳过 ``id=0 推荐`` 聚合组与重复子分区：
+        ``getRoomList(area_id=0)`` 本身就覆盖该主分区下全部子分区房间。
+        """
         data = await self._fetch(
             PATH_AREA_LIST, (), BiliEnvelope[LiveAreaListData]
         )

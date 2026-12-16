@@ -117,3 +117,32 @@ def test_evidence_constants_match_code() -> None:
     assert summary["inline_wasm"]["magic"] == "0061736d01000000"
     assert "encrypt_data" in summary["inline_wasm"]["exports"]
     assert summary["inline_wasm"]["bytes"] > 200_000
+
+
+async def test_exclimb_wuzhi_sends_json_content_type(monkeypatch) -> None:
+    """ExClimbWuzhi 缺 JSON Content-Type 会返回 code=130212，buvid3 未激活。"""
+    from types import SimpleNamespace
+
+    captured: dict = {}
+
+    async def _fake_request(**kwargs):
+        captured.update(kwargs)
+        return {"code": 0, "message": "OK", "data": {}}
+
+    monkeypatch.setattr(
+        BiliApiBase.request_with_proxy_internal,
+        "request_with_proxy",
+        _fake_request,
+    )
+    fake_cookie = SimpleNamespace(
+        gen_web_cookie_params=SimpleNamespace(ua="test-ua")
+    )
+    await BiliApiBase.gaia_gateway_ExClimbWuzhi(
+        cookie_str="buvid3=test",
+        bili_web_cookie=fake_cookie,
+        payload='{"payload":"{}"}',
+    )
+    assert (
+        captured["headers"]["content-type"]
+        == "application/json;charset=UTF-8"
+    )

@@ -325,7 +325,7 @@ class PopularRedPacketPanel(BiliModel):
 
 
 class LiveAreaRef(BiliModel):
-    """直播分区叶子节点；``parent_id`` 用来请求房间列表。"""
+    """直播分区查询参数；``parent_id`` 为一级主分区 id，``id=0`` 表示该主分区全部子分区。"""
 
     id: int
     parent_id: int = Field(default=0, alias="parent_id")
@@ -356,30 +356,27 @@ class LiveAreaListData(BiliModel):
         return value or []
 
     def flatten(self) -> tuple[LiveAreaRef, ...]:
-        """摊平成 (parent_id, area_id) 列表，供房间分页接口使用。
+        """只返回一级主分区的查询参数：``parent_area_id=group.id``、``area_id=0``。
 
-        ``parent_id`` 优先取**子分区自带的** ``parent_id``：实测 ``getAreaList`` v2
-        的 ``area_list`` 每项都带（145→1、86→2），而一级分区的 ``id`` 不一定是它
-        —— 「推荐」分区的 ``id=0``，用它会拼出 ``parent_area_id=0``（接口当前能容忍，
-        语义上是错的）。只有子分区缺 ``parent_id`` 时才回退到一级分区 id。
+        2026-12-16 实测 ``getAreaList``：
 
-        同一叶子分区会在多个一级分区下重复出现（如「英雄联盟」86 同时在
-        「推荐」与「网游」里），按 ``id`` 去重，避免同一分区重复翻页请求。
+        - ``data.list`` 共 14 组，其中 ``id=0「推荐」`` 不是真实 ``parent_area_id``，
+          它的 ``area_list`` 只是各主分区热门子集（子分区会跨组重复）；
+        - 其余 13 个 ``id>0`` 是真实一级主分区，每个都带 ``id=0「全部XX」``；
+        - ``getRoomList(parent_area_id=<主分区>, area_id=0)`` 返回该主分区下全部子分区
+          的房间（已核对「娱乐」「聊天室」：主分区 ``area_id=0`` 全量 roomid 集合与
+          所有子分区并集一致，首页响应包含多个不同 ``area_id``）。
+
+        因此只请求 13 个主分区，不再逐页遍历 463 个子分区（含跨组重复）。
         """
         result: list[LiveAreaRef] = []
         seen: set[int] = set()
         for group in self.groups:
-            for area in group.sub_areas:
-                if area.id in seen:
-                    continue
-                seen.add(area.id)
-                result.append(
-                    LiveAreaRef(
-                        id=area.id,
-                        parent_id=area.parent_id or group.id,
-                        name=area.name,
-                    )
-                )
+            # id=0 是「推荐」聚合组，作为 parent_area_id 会命中全站范围
+            if group.id <= 0 or group.id in seen:
+                continue
+            seen.add(group.id)
+            result.append(LiveAreaRef(id=0, parent_id=group.id, name=group.name))
         return tuple(result)
 
 

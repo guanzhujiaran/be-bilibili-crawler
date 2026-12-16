@@ -176,6 +176,202 @@ async def test_risk_control_is_error_not_empty_data() -> None:
 
 
 @pytest.mark.asyncio
+async def test_web_lottery_uses_browser_params_and_wbi_signature() -> None:
+    """真实浏览器抓包确认：getLotteryInfoWeb 需 web_location + WBI w_rid/wts。"""
+    payload = json.loads(LOTTERY_PAYLOAD)
+    request = AsyncMock(return_value=payload)
+    received: dict = {}
+
+    async def _fake_wbi(params: dict) -> dict[str, str]:
+        received.update(params)
+        return {"w_rid": "rid123", "wts": "1797354921"}
+
+    with (
+        patch(
+            "Service.LiveLottery.client.prepare_request_data",
+            AsyncMock(return_value=(object(), {"cookie": "test"})),
+        ),
+        patch(
+            "Service.LiveLottery.client.request_with_proxy_internal.request_with_proxy",
+            request,
+        ),
+        patch("Service.LiveLottery.client.get_wbi_params", _fake_wbi),
+    ):
+        snapshot = await LiveLotteryClient().get_lottery_info_web(12345)
+
+    assert received == {
+        "roomid": 12345,
+        "need_guard": "true",
+        "web_location": "444.8",
+    }
+    assert request.call_args.kwargs["params"] == (
+        ("roomid", 12345),
+        ("need_guard", "true"),
+        ("web_location", "444.8"),
+        ("w_rid", "rid123"),
+        ("wts", "1797354921"),
+    )
+    assert snapshot.room_id == 12345
+
+
+@pytest.mark.asyncio
+async def test_web_lottery_request_level_352_is_not_retried_or_quarantined() -> None:
+    """请求级 -352（签名/参数）：不重试、不换 slow 池、不隔离出口、不触发熔断。"""
+    client = LiveLotteryClient(egress_mode="auto")
+    slow = AsyncMock()
+    direct = AsyncMock()
+    err = Request352Error("code=-352", -352)
+    err.request_level = True
+    self_built = AsyncMock(side_effect=err)
+
+    async def _fake_wbi(_params: dict) -> dict[str, str]:
+        return {"w_rid": "rid", "wts": "wts"}
+
+    with (
+        patch.object(client, "_request_by_self_built_exit", self_built),
+        patch.object(client, "_request_by_pool_slow", slow),
+        patch.object(client, "_request_direct", direct),
+        patch("Service.LiveLottery.client.get_wbi_params", _fake_wbi),
+        pytest.raises(BiliApiRiskError),
+    ):
+        await client.get_lottery_info_web(12345)
+    assert self_built.await_count == 1
+    slow.assert_not_awaited()
+    direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_web_lottery_exit_level_352_retries_then_succeeds() -> None:
+    """出口/Cookie 级 -352：有限退避重试（换 Cookie）可恢复 code=0。"""
+    client = LiveLotteryClient(egress_mode="auto")
+    payload = json.loads(LOTTERY_PAYLOAD)
+    self_built = AsyncMock(
+        side_effect=[Request352Error("code=-352", -352), payload]
+    )
+
+    async def _fake_wbi(_params: dict) -> dict[str, str]:
+        return {"w_rid": "rid", "wts": "wts"}
+
+    with (
+        patch.object(client, "_request_by_self_built_exit", self_built),
+        patch("Service.LiveLottery.client.get_wbi_params", _fake_wbi),
+    ):
+        snapshot = await client.get_lottery_info_web(12345)
+    assert self_built.await_count == 2
+    assert snapshot.room_id == 12345
+
+
+@pytest.mark.asyncio
+async def test_web_lottery_412_then_slow_352_is_not_quarantine() -> None:
+    client = LiveLotteryClient(egress_mode="auto")
+    direct = AsyncMock()
+
+    async def _fake_wbi(_params: dict) -> dict[str, str]:
+        return {"w_rid": "rid", "wts": "wts"}
+
+    with (
+        patch.object(
+            client,
+            "_request_by_self_built_exit",
+            AsyncMock(return_value={"code": 412, "message": "too frequent"}),
+        ),
+        patch.object(
+            client,
+            "_request_by_pool_slow",
+            AsyncMock(side_effect=Request352Error("slow -352", -352)),
+        ),
+        patch.object(client, "_request_direct", direct),
+        patch("Service.LiveLottery.client.get_wbi_params", _fake_wbi),
+        pytest.raises(BiliApiRiskError),
+    ):
+        await client.get_lottery_info_web(12345)
+    direct.assert_not_awaited()
+
+
+def test_request_level_352_header_classification() -> None:
+    from Utils.代理.redisProxyRequest.RedisRequestProxy import _is_request_level_352
+
+    class _Resp:
+        def __init__(self, headers):
+            self.headers = headers
+
+    assert _is_request_level_352(_Resp({"x-rid-result": "1"})) is True
+    assert _is_request_level_352(_Resp({"x-rid-result": "2"})) is True
+    assert _is_request_level_352(_Resp({"x-rid-result": "0"})) is False
+    assert _is_request_level_352(_Resp({})) is False
+
+
+@pytest.mark.asyncio
+async def test_request_level_352_does_not_cool_proxy_prefix(monkeypatch) -> None:
+    """请求级 -352 不调 handle_proxy_352 / note_352，避免把所有代理前缀冷却 7200s。"""
+    from Utils.代理.数据库操作.SqlAlcheyObj.ProxyModel import ProxyTab
+    from Utils.代理.mdoel.RequestConf import RequestConf
+    from Utils.代理.redisProxyRequest import RedisRequestProxy as proxy_mod
+
+    class _Resp:
+        status_code = 200
+        text = '{"code":-352,"message":"-352","ttl":1}'
+        headers = {
+            "x-rid-result": "1",
+            "x-bili-gaia-vvoucher": "voucher-test",
+        }
+        url = type("U", (), {"host": "api.live.bilibili.com"})()
+        request = type("R", (), {"headers": {"user-agent": "test-ua"}})()
+
+        def json(self):
+            return json.loads(self.text)
+
+    class _FakeHttpx:
+        async def request(self, **kwargs):
+            return _Resp()
+
+    calls: list[str] = []
+
+    class _FakeCookie:
+        def note_352(self, prefix):
+            calls.append("note_352")
+            return 1
+
+    async def _hp352(*args, **kwargs):
+        calls.append("handle_proxy_352")
+
+    async def _hp_fail(*args, **kwargs):
+        calls.append("handle_proxy_request_fail")
+
+    monkeypatch.setattr(proxy_mod, "my_async_httpx", _FakeHttpx())
+    monkeypatch.setattr(proxy_mod, "handle_proxy_352", _hp352)
+    monkeypatch.setattr(proxy_mod, "handle_proxy_request_fail", _hp_fail)
+    monkeypatch.setattr(
+        proxy_mod, "note_failed_proxy", lambda key: calls.append("note_failed")
+    )
+
+    proxy = ProxyTab(
+        proxy_id=2,
+        proxy={"http": "http://1.2.3.4:8080", "https": "http://1.2.3.4:8080"},
+        status=0,
+        update_ts=0,
+        score=0,
+        add_ts=0,
+        success_times=0,
+        zhihu_status=0,
+        computed_proxy_str="http://1.2.3.4:8080",
+    )
+    rwp = proxy_mod.RequestWithProxy()
+    with pytest.raises(Request352Error) as exc_info:
+        await rwp._dispatch_request(
+            proxy=proxy,
+            proxy_key="http://1.2.3.4:8080",
+            request_conf=RequestConf(),
+            cookie_data=_FakeCookie(),
+            method="GET",
+            url="https://api.live.bilibili.com/xlive/lottery-interface/v1/lottery/getLotteryInfoWeb",
+            headers={"referer": "https://live.bilibili.com/1"},
+        )
+    assert calls == []
+    assert getattr(exc_info.value, "request_level", False) is True
+
+
+@pytest.mark.asyncio
 async def test_crawler_generates_room_tasks_from_config() -> None:
     original_source = CONFIG.live_lottery.room_source
     original = CONFIG.live_lottery.room_ids
@@ -216,12 +412,12 @@ async def test_client_discovers_areas_and_rooms() -> None:
         rooms = await client.list_area_rooms(
             areas[0].parent_id, areas[0].id, page=1, page_size=30, sort_type="online"
         )
-    assert areas == (LiveAreaRef(id=101, parent_id=1, name="LOL"),)
+    assert areas == (LiveAreaRef(id=0, parent_id=1, name="网游"),)
     assert rooms == (12345,)
     assert request.call_args.kwargs["params"] == (
         ("parent_area_id", 1),
         ("cate_id", 0),
-        ("area_id", 101),
+        ("area_id", 0),
         ("sort_type", "online"),
         ("page", 1),
         ("page_size", 30),
@@ -288,12 +484,12 @@ async def test_client_area_rooms_parses_real_bare_array_response() -> None:
     )
 
 
-def test_list_areas_flatten_uses_sub_area_parent_and_dedupes() -> None:
-    """``getAreaList`` 的子分区自带 ``parent_id``，且会跨一级分区重复出现。
+def test_list_areas_flatten_returns_main_areas_only() -> None:
+    """``getAreaList`` 只取一级主分区：跳过「推荐」聚合组，子分区不再逐页遍历。
 
-    真实响应（2026-12-13）：「推荐」分区 ``id=0`` 下面挂着 ``145(颜值, parent_id=1)``、
-    ``86(英雄联盟, parent_id=2)``，「网游」分区 ``id=2`` 下又挂了一次 ``86``。
-    旧实现用一级分区 id 当 ``parent_area_id``（会对 145 拼出 0），且不做去重。
+    2026-12-16 实测：13 个一级主分区（id>0）各带一个 ``id=0「全部XX」`` 子分区；
+    ``getRoomList(parent_area_id=主分区, area_id=0)`` 返回该主分区下全部子分区房间。
+    「推荐」组 ``id=0`` 的 area_list 只是其它主分区热门子集的跨组重复。
     """
     payload = {
         "code": 0,
@@ -311,8 +507,16 @@ def test_list_areas_flatten_uses_sub_area_parent_and_dedupes() -> None:
                     "id": 2,
                     "name": "网游",
                     "area_list": [
-                        {"id": 86, "parent_id": 2, "name": "英雄联盟"},
                         {"id": 0, "parent_id": 2, "name": "全部网游"},
+                        {"id": 86, "parent_id": 2, "name": "英雄联盟"},
+                    ],
+                },
+                {
+                    "id": 3,
+                    "name": "手游",
+                    "area_list": [
+                        {"id": 0, "parent_id": 3, "name": "全部手游"},
+                        {"id": 35, "parent_id": 3, "name": "王者荣耀"},
                     ],
                 },
             ]
@@ -321,9 +525,8 @@ def test_list_areas_flatten_uses_sub_area_parent_and_dedupes() -> None:
     envelope = BiliEnvelope[LiveAreaListData].model_validate(payload)
     assert envelope.data is not None
     assert envelope.data.flatten() == (
-        LiveAreaRef(id=145, parent_id=1, name="颜值"),
-        LiveAreaRef(id=86, parent_id=2, name="英雄联盟"),
-        LiveAreaRef(id=0, parent_id=2, name="全部网游"),
+        LiveAreaRef(id=0, parent_id=2, name="网游"),
+        LiveAreaRef(id=0, parent_id=3, name="手游"),
     )
 
 

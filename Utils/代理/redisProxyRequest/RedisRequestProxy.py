@@ -150,6 +150,20 @@ def pinned_proxy_tab(proxy_str: str) -> ProxyTab:
     )
 
 
+def _is_request_level_352(req) -> bool:
+    """``-352`` 是否属于请求级签名 / 参数校验失败（而非出口 IP 被风控）。
+
+    2026-12-16 真实浏览器抓包验证：缺 ``w_rid`` / ``web_location`` 时响应头
+    ``x-rid-result: 2``，``w_rid`` 无效时为 ``1``；签名有效（含未登录）为 ``0``。
+    请求级失败在任意出口都会得到同样结果，不能把所有代理前缀记为风控冷却。
+    """
+    try:
+        rid_result = str(req.headers.get("x-rid-result") or "").strip()
+    except Exception:
+        return False
+    return rid_result not in ("", "0")
+
+
 def classify_proxy_failure(err: BaseException) -> ProxyFailureKind:
     """把异常分流成「网络层 / 风控层 / 上游响应 / 未知」。
 
@@ -897,6 +911,7 @@ class RequestWithProxy:
         referer = kwargs.get("headers", {}).get("referer", "https://www.bilibili.com/")
         req_dict = False
         req_text = ""
+        request_level_352 = False
         request_timeout = (
             self.timeout if is_use_custom_proxy else self.available_proxy_timeout
         )
@@ -991,7 +1006,9 @@ class RequestWithProxy:
                     or req_dict.get("code") == -352
                     or req_dict.get("code") == 65539
                 ):
-                    if cookie_data:
+                    if req_dict.get("code") == -352:
+                        request_level_352 = _is_request_level_352(req)
+                    if cookie_data and not request_level_352:
                         # 按「出口前缀」去重计数：同一个坏出口连续命中不会把整个 cookie 池废掉
                         cookie_data.note_352(proxy_prefix_of(proxy_key))
                         # 把计数写回 Redis，跨进程继续生效（失败只降级，不影响本次请求）
@@ -1017,26 +1034,30 @@ class RequestWithProxy:
                     if req_dict.get("code") == -412:
                         raise Request412Error(err_msg, -412)
                     elif req_dict.get("code") == -352:
-                        voucher = req.headers.get("x-bili-gaia-vvoucher")
-                        ua = req.request.headers.get("user-agent")
-                        task = asyncio.create_task(
-                            BiliLotDataPublisher.pub_bili_voucher(
-                                body=VoucherInfo(
-                                    voucher=voucher,
-                                    ua=ua,
-                                    generate_ts=int(time.time()),
-                                    ck=cookie_data.ck.to_str() if cookie_data else "",
-                                    origin=origin,
-                                    referer=referer,
-                                    ticket="",
-                                    version="",
-                                    session_id="",
+                        if not request_level_352:
+                            voucher = req.headers.get("x-bili-gaia-vvoucher")
+                            ua = req.request.headers.get("user-agent")
+                            task = asyncio.create_task(
+                                BiliLotDataPublisher.pub_bili_voucher(
+                                    body=VoucherInfo(
+                                        voucher=voucher,
+                                        ua=ua,
+                                        generate_ts=int(time.time()),
+                                        ck=cookie_data.ck.to_str() if cookie_data else "",
+                                        origin=origin,
+                                        referer=referer,
+                                        ticket="",
+                                        version="",
+                                        session_id="",
+                                    )
                                 )
                             )
-                        )
-                        self.task_set.add(task)
-                        task.add_done_callback(self.task_set.discard)
-                        raise Request352Error(err_msg, -352)
+                            self.task_set.add(task)
+                            task.add_done_callback(self.task_set.discard)
+                        error_352 = Request352Error(err_msg, -352)
+                        # 供上层区分：请求级签名/参数校验失败 vs 出口/Cookie 级风控
+                        error_352.request_level = request_level_352
+                        raise error_352
                     raise Request412Error(err_msg, req_dict.get("code"))
         except (Request412Error, Request352Error) as _err:
             if account_health and pool_proxy:
@@ -1048,25 +1069,36 @@ class RequestWithProxy:
                             address_level=address_level_health,
                         )
                     case -352:
-                        Voucher352_logger.warning(
-                            f"代理{pool_proxy.proxy} 报错-352 被封禁\n"
-                            f"{mask_text(_clip(str(kwargs), 500))}"
-                        )
-                        # 与 gRPC 通道对齐：352 是出口风控，不再写回 MySQL status
-                        # （候选查询只取 status==0，写回会在所有接口上剔除该代理）。
-                        await handle_proxy_352(
-                            proxy_tab=pool_proxy,
-                            mark_db_invalid=False,
-                            scope=scope,
-                            address_level=address_level_health,
-                        )
+                        if request_level_352:
+                            self.log.warning(
+                                f"请求级-352（签名/参数校验失败，非出口封禁，"
+                                f"不计代理前缀风险冷却）\n"
+                                f"{mask_text(_clip(str(kwargs), 500))}"
+                            )
+                        else:
+                            Voucher352_logger.warning(
+                                f"代理{pool_proxy.proxy} 报错-352 被封禁\n"
+                                f"{mask_text(_clip(str(kwargs), 500))}"
+                            )
+                            # 与 gRPC 通道对齐：352 是出口风控，不再写回 MySQL status
+                            # （候选查询只取 status==0，写回会在所有接口上剔除该代理）。
+                            await handle_proxy_352(
+                                proxy_tab=pool_proxy,
+                                mark_db_invalid=False,
+                                scope=scope,
+                                address_level=address_level_health,
+                            )
                     case _:
                         await handle_proxy_request_fail(
                             proxy_tab=pool_proxy,
                             scope=scope,
                             address_level=address_level_health,
                         )
-            note_failed_proxy(proxy_key)
+            # -352 不计入「本任务内失败代理」：它可能是 Cookie 配额 / 瞬时风控，
+            # 重试要换 Cookie 而非换出口（专线还有 retry 机会）；request-level
+            # 352 已在上面跳过前缀冷却，这里同样不排除代理。
+            if _err.code != -352:
+                note_failed_proxy(proxy_key)
             raise _err
         except curl_cffi.requests.exceptions.ImpersonateError as _err:
             # 客户端指纹（impersonate）问题：异常在 set_curl_options 阶段抛出，

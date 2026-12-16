@@ -363,13 +363,13 @@ class LiveLotteryCrawler(UnlimitedCrawler[LiveLotteryParams]):
                         sort_type=cfg.room_sort_type,
                     )
                 except (BiliApiError, Request352Error) as error:
-                    # 分区不存在 / 风控 / 偶发业务错误：跳过该分区，继续其它分区。
+                    # 主分区不存在 / 风控 / 偶发业务错误：跳过该主分区，继续其它主分区。
                     # 如果整轮都失败，上层会沿用上一份快照（见 _live_room_snapshot）。
-                    failed_areas.append(area.id)
+                    failed_areas.append(area.parent_id)
                     self.log.debug(
                         self.format_log(
-                            f"event=area_rooms_failed area={area.id} "
-                            f"parent={area.parent_id} page={page} error={error}"
+                            f"event=area_rooms_failed main_area={area.parent_id} "
+                            f"page={page} error={error}"
                         )
                     )
                     break
