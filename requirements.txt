@@ -40,7 +40,9 @@ python_socks
 pandas
 patchright
 playwright
-bili_ticket_gt_python
+# 固定到 0.3.3（最后一个发布版）：ClickPy 直连 Geetest v3 接口，与 B 站当前 gaia
+# 不兼容（MissingParam(data)）；极验链路按「明确快速失败 + 告警」处理，勿随手升级。
+bili_ticket_gt_python==0.3.3
 strawberry-graphql[fastapi]
 strawberry-sqlalchemy-mapper
 captcha

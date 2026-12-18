@@ -1178,7 +1178,7 @@ requires-dist = [
     { name = "asyncer", specifier = ">=0.0.10" },
     { name = "beautifulsoup4", specifier = ">=4.14.2" },
     { name = "bili-common", editable = "../bili-common" },
-    { name = "bili-ticket-gt-python", specifier = ">=0.3.2" },
+    { name = "bili-ticket-gt-python", specifier = "==0.3.3" },
     { name = "browserforge", extras = ["all"], specifier = ">=1.2.4" },
     { name = "captcha", specifier = ">=0.7.1" },
     { name = "cloudscraper", specifier = ">=1.2.71" },

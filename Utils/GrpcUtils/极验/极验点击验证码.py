@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 from functools import cached_property
 from typing import Awaitable, Callable
 
@@ -23,6 +24,18 @@ from Service.GrpcModule.Grpc.Bapi.GeetestHandler import (
 
 
 class GeetestV3Breaker:
+    # bili_ticket_gt_python 0.3.x 的 ClickPy 用自带 reqwest 客户端直连 Geetest v3 的
+    # api.geetest.com/get.php，既不走项目出口，也不支持 B 站当前 gaia 挑战；实测
+    # simple_match / simple_match_retry 稳定抛 MissingParam("data")。这是**依赖契约
+    # 级故障**：同一张 voucher 再调一次 simple_match 只会复现同一错误。
+    # 因此首次确认后进入冷却窗口，窗口内直接快速失败，不再对每张 voucher 空转两次
+    # SDK 调用；冷却到期后自动放一次探针，便于 SDK / 挑战接口恢复后自愈。
+    SDK_INCOMPATIBLE_COOLDOWN_SECONDS = 600.0
+    #: 明确通知的最小间隔（秒）：持续不兼容时只保留第一条与周期性续报，避免告警风暴
+    SDK_INCOMPATIBLE_ALERT_INTERVAL_SECONDS = 300.0
+    _sdk_incompatible_until: float = 0.0
+    _sdk_incompatible_last_alert: float = 0.0
+
     def __init__(self):
         self.log = Voucher352_logger
         self.current_file_root_dir = os.path.dirname(
@@ -77,6 +90,35 @@ class GeetestV3Breaker:
             f"reason={'missing_param' if missing else 'solve_failed'} "
             f"voucher={voucher[:12]} proxy={proxy or '-'} "
             f"error={type(err).__name__}: {str(err)[:200]}{hint}"
+        )
+
+    def _sdk_incompatible_active(self) -> bool:
+        """冷却窗口内 SDK 已被判定与当前 B 站 gaia 不兼容：调用方应直接快速失败。"""
+        return time.monotonic() < self._sdk_incompatible_until
+
+    def _mark_sdk_incompatible(
+        self, voucher: str, proxy: str | None, err: BaseException
+    ) -> None:
+        """确认 MissingParam(data) 后闩锁 SDK 并发出限流告警。
+
+        只记录一条 ``event=captcha_sdk_incompatible`` 醒目事件供值班通知，
+        同时保留逐次的 ``captcha_unavailable`` 统计；冷却窗口内不再重复告警，
+        避免生产 25h 内刷出数千条相同告警。
+        """
+        now = time.monotonic()
+        self._sdk_incompatible_until = now + self.SDK_INCOMPATIBLE_COOLDOWN_SECONDS
+        if now - self._sdk_incompatible_last_alert < self.SDK_INCOMPATIBLE_ALERT_INTERVAL_SECONDS:
+            return
+        self._sdk_incompatible_last_alert = now
+        self.log.error(
+            f"event=captcha_sdk_incompatible ALERT "
+            f"reason=missing_param "
+            f"detail=bili_ticket_gt_python 0.3.x 的 ClickPy 直连 Geetest v3 "
+            f"接口，与当前 B 站 gaia 挑战不兼容（MissingParam(data)），"
+            f"无法解出点击验证码；已闩锁 {int(self.SDK_INCOMPATIBLE_COOLDOWN_SECONDS)}s "
+            f"并停止空转 simple_match，需升级/替换 SDK 后重启生效 "
+            f"voucher={voucher[:12]} proxy={proxy or '-'} "
+            f"error={type(err).__name__}: {str(err)[:200]}"
         )
 
     @staticmethod
@@ -161,34 +203,39 @@ class GeetestV3Breaker:
                 geetest_reg_info.geetest_gt,
                 geetest_reg_info.geetest_challenge,
             )
+            # SDK 已被判定不兼容时直接快速失败：不再加载/调用 ClickPy，
+            # 避免每张 voucher 都空转 simple_match_retry + simple_match 两次。
+            if self._sdk_incompatible_active():
+                self.succ_stats.total_time -= 1
+                if raise_unresolvable:
+                    raise CaptchaServiceUnavailableError(
+                        "bili_ticket_gt_python 已判定与当前 B 站 gaia 不兼容"
+                        "（MissingParam(data)），冷却期内快速失败，请升级/替换 SDK 后重启"
+                    )
+                return ""
+
             try:
                 validation = await asyncio.to_thread(
                     self.click.simple_match_retry, gt, challenge
                 )
             except Exception as solve_err:
-                # MissingParam("data") 是 SDK 侧契约错误：重试同一个入口没有意义。
-                # 后备解法：退到不带 retry 包装的 simple_match（同样接收 gt+challenge）；
-                # 再失败就按 captcha_unavailable 明确交回上层，不再当普通 warning 吞掉。
-                if not self._is_missing_param_error(solve_err):
-                    raise
-                self._log_captcha_unavailable(
-                    "simple_match_retry", v_voucher, proxy, solve_err
-                )
-                try:
-                    validation = await asyncio.to_thread(
-                        self.click.simple_match, gt, challenge
-                    )
-                except Exception as fallback_err:
-                    self._log_captcha_unavailable(
-                        "simple_match_fallback", v_voucher, proxy, fallback_err
-                    )
+                # MissingParam("data") 是 SDK 侧契约错误（Geetest v3 接口已不匹配
+                # 当前 gaia 挑战）：simple_match 走的是同一套接口，再调一次没有意义。
+                # 这里闩锁 SDK + 明确告警 + 快速失败，不做任何二次识别尝试。
+                if self._is_missing_param_error(solve_err):
                     self.succ_stats.total_time -= 1
+                    self._log_captcha_unavailable(
+                        "simple_match_retry", v_voucher, proxy, solve_err
+                    )
+                    self._mark_sdk_incompatible(v_voucher, proxy, solve_err)
                     if raise_unresolvable:
                         raise CaptchaServiceUnavailableError(
-                            "bili_ticket_gt_python MissingParam(data)，后备解法 "
-                            "simple_match 仍失败：" + str(fallback_err)
-                        ) from fallback_err
+                            "bili_ticket_gt_python MissingParam(data)：SDK 与当前 B 站 "
+                            "gaia 不兼容，无法解出点击验证码，请升级/替换 SDK 后重启："
+                            + str(solve_err)
+                        ) from solve_err
                     return ""
+                raise
             if not validation:
                 self.log.warning(
                     f"event=geetest_solve_failed voucher={v_voucher[:12]} "
@@ -211,6 +258,9 @@ class GeetestV3Breaker:
             if validate_result:
                 self.succ_stats.succ_time += 1
             return validate_result
+        except CaptchaServiceUnavailableError:
+            # solve 阶段已闩锁并告警，避免落入通用 except 被二次计数/二次告警。
+            raise
         except CaptchaUnresolvableError:
             # 硬拒绝（code=0 但无 geetest）：不做任何重试，按调用方要求抛出或吞掉。
             # 出口冷却 / 设备多前缀记账已由 GeetestHandler 的 hook 与上层完成。

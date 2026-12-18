@@ -53,6 +53,7 @@ from Models.lottery_database.bili.LotteryDataModels import (
     LotteryDetailResp,
     LotteryDetailListResp,
     TopLotteryByParticipantsResp,
+    HotLotteryActiveIdsResp,
     OthersLotDynDetailListResp,
     LotteryDataSummaryResp,
     LotterySummaryRow,
@@ -77,6 +78,7 @@ from Service.lottery_database.bili_lotterty import (
     get_topic_lottery,
     get_live_lottery,
     get_top_lottery_by_participants,
+    get_hot_lottery_active_ids,
     add_dynamic_lottery_by_dynamic_id,
     add_topic_lottery,
     add_others_lot_dyn_by_dynamic_id,
@@ -1498,6 +1500,26 @@ async def api_GetTopLotteryByParticipants(
             items=items, missing_ids=[], total=total
         )
     )
+
+
+@query_router.get(
+    RouterPaths.GET_HOT_LOTTERY_ACTIVE_IDS,
+    name=RouterNames.GET_HOT_LOTTERY_ACTIVE_IDS,
+    summary="获取热门抽奖榜未开奖过滤用的进行中资源主键",
+    response_model=CommonResponseModel[HotLotteryActiveIdsResp],
+    response_model_exclude_none=True,
+    description="""返回热门抽奖榜按本站浏览记录排序前用于过滤已开奖资源的进行中主键集合。
+
+- ``lottery_ids``：官方 / 预约 / 充电抽奖中 ``status=unfinished`` 且未过开奖时间的
+  lottery_id（预约同样只保留有效预约，与 GetTopLotteryByParticipants 同口径）；
+- ``others_lot_dyn_ids``：近 7 天发布且判定为抽奖的第三方动态 dynId（沿用第三方列表
+  默认 pub_time_preset=7d 的近似开奖状态口径）；
+- 只返回主键，轻量查询，供 be-message 热门抽奖榜过滤已开奖项。""",
+)
+@cache(expire=60)
+async def api_GetHotLotteryActiveIds(t: NoCacheTs = None):
+    data = await get_hot_lottery_active_ids()
+    return CommonResponseModel(data=data)
 
 
 @query_router.get(

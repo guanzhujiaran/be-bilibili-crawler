@@ -1558,6 +1558,30 @@ class __SqlHelper(SqlHelperBase):
 
             return items, total, extra_map
 
+    async def get_active_lot_dyn_ids(self, within_days: int = 7) -> list[int]:
+        """近 ``within_days`` 天发布且判定为抽奖的第三方动态 dynId 列表。
+
+        第三方动态没有 status 字段，沿用列表接口默认的「发布时间近似判断开奖
+        状态」口径（超过 7 天大概率已开奖），供热门榜过滤已开奖动态。
+        """
+        since = datetime.fromtimestamp(int(time.time()) - within_days * 86400)
+        async with self.async_session() as session:
+            rows = (
+                await session.execute(
+                    select(TLotdyninfo.dynId)
+                    .join(
+                        TLotExtraInfo,
+                        and_(
+                            TLotExtraInfo.ref_id == TLotdyninfo.dynId,
+                            TLotExtraInfo.lot_type == "common",
+                            TLotExtraInfo.is_lot == 1,
+                        ),
+                    )
+                    .where(TLotdyninfo.pubTime >= since)
+                )
+            ).scalars().all()
+        return [int(i) for i in rows if i is not None]
+
     # region 第三方抽奖奖品缓存（已并入 t_lot_extra_info）
 
     # region 大奖SVM判断结果子表

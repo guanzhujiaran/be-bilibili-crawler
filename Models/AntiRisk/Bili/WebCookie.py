@@ -1,4 +1,4 @@
-from typing import List, Any
+from typing import Any, ClassVar, List
 from dataclasses import dataclass, field
 import json
 
@@ -90,10 +90,28 @@ class CookieWrapper:
         return self.times_352 < max(1, self.max_352_prefixes)
 
     # ---- Redis 持久化序列化（跨进程 / 重启复用） ----
+    #: CustomBaseModel.extra_fields 是 computed_field：默认会被 model_dump_json 序列化，
+    #: 而 model_config.extra="allow" 又会在 model_validate 时把它当成普通 extra 收进
+    #: model_extra。于是每轮 save/load 都会在 model_extra 里多嵌一层 extra_fields，
+    #: 约 250 轮后触发 PydanticSerializationError: Maximum serialization depth exceeded。
+    #: Redis 记录里不需要它（真 extra 字段本来就按原名平铺），两层都排除。
+    _RECORD_DUMP_EXCLUDE: ClassVar[dict] = {
+        "extra_fields": True,
+        "gen_web_cookie_params": {"extra_fields": True},
+    }
+
     def to_record(self) -> dict:
-        """转成可 JSON 序列化的记录（cookie 字段 + 风控计数）。"""
+        """转成可 JSON 序列化的记录（cookie 字段 + 风控计数）。
+
+        显式排除 ``extra_fields``：它的值就是 ``model_extra`` 本身，序列化后再
+        validate 会被当成新的 extra 收进去，造成逐轮嵌套直至超出 Pydantic 深度上限。
+        """
         return {
-            "ck": json.loads(self.ck.model_dump_json(by_alias=True)),
+            "ck": json.loads(
+                self.ck.model_dump_json(
+                    by_alias=True, exclude=self._RECORD_DUMP_EXCLUDE
+                )
+            ),
             "ua": self.ua,
             "expire_ts": self.expire_ts,
             "times_352": self.times_352,
@@ -111,7 +129,12 @@ class CookieWrapper:
         对应两套 fp。
         """
         ck_payload = dict(data["ck"])
+        # 向后兼容：旧记录里带过多层嵌套的 extra_fields，直接 model_validate 会把它
+        # 当成普通 extra 继续累积；这里在入口一次性剥离（只认这个已知字段，不动
+        # 真正的 cookie 字段与指纹），之后写回的 to_record 就干净了。
+        ck_payload.pop("extra_fields", None)
         params_payload = dict(ck_payload.get("gen_web_cookie_params") or {})
+        params_payload.pop("extra_fields", None)
         saved_buvid_fp = params_payload.get("buvid_fp")
         # 兼容旧记录：历史指纹库可能把 int/str 字段写成 null
         for key, default in (

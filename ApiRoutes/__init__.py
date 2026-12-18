@@ -130,6 +130,9 @@ class RouterPaths(StrEnumAutoDoc):
     GET_TOP_LOTTERY_BY_PARTICIPANTS = (
         "/GetTopLotteryByParticipants"  # 按抓取参与人数获取进行中的抽奖卡片
     )
+    GET_HOT_LOTTERY_ACTIVE_IDS = (
+        "/GetHotLotteryActiveIds"  # 热门抽奖榜未开奖过滤用的进行中资源主键
+    )
 
     # --- 提交类路由 ---
     ADD_DYNAMIC_LOTTERY = "/AddDynamicLottery"  # 提交抽奖动态
@@ -268,6 +271,9 @@ class RouterNames(StrEnumAutoDoc):
     GET_UPCOMING_LOTTERY = "get_upcoming_lottery"  # 即将开奖明细（分页）
     GET_TOP_LOTTERY_BY_PARTICIPANTS = (
         "get_top_lottery_by_participants"  # 按抓取参与人数获取进行中的抽奖卡片
+    )
+    GET_HOT_LOTTERY_ACTIVE_IDS = (
+        "get_hot_lottery_active_ids"  # 热门抽奖榜未开奖过滤用的进行中资源主键
     )
 
     # --- 提交类路由 ---

@@ -480,11 +480,15 @@ async def test_pool_wait_has_timeout(monkeypatch, fast_sleep):
 
 
 # ---------------------------------------------------------------------------
-# 极验 MissingParam(data)：分类为 captcha_unavailable + 后备解法
+# 极验 MissingParam(data)：SDK 契约失效 → 闩锁 + 限流告警 + 快速失败
+#
+# 2026-12-17 事故：25h 内 1951 次 voucher 全部空转两次 simple_match 仍失败。
+# 根因是 bili_ticket_gt_python 0.3.x 直连 Geetest v3 接口，与 B 站当前 gaia
+# 不兼容；同一入口再调一次 simple_match 必然复现，所以只允许调用一次并闩锁。
 # ---------------------------------------------------------------------------
 
 
-def _missing_param_breaker(monkeypatch, *, fallback_ok: bool):
+def _missing_param_breaker(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -495,21 +499,19 @@ def _missing_param_breaker(monkeypatch, *, fallback_ok: bool):
     breaker.log = SimpleNamespace(
         info=lambda *args, **kwargs: None,
         warning=lambda msg: logs.append(str(msg)),
+        error=lambda msg: logs.append(str(msg)),
     )
-    fallback_calls: list[tuple[str, str]] = []
+    solve_calls: list[str] = []
 
     class _FakeClick:
         def simple_match_retry(self, gt, challenge):
+            solve_calls.append("simple_match_retry")
             raise RuntimeError(
                 'bili_ticket极验模块错误 { 错误类型: MissingParam("data") }'
             )
 
         def simple_match(self, gt, challenge):
-            fallback_calls.append((gt, challenge))
-            if not fallback_ok:
-                raise RuntimeError(
-                    'bili_ticket极验模块错误 { 错误类型: MissingParam("data") }'
-                )
+            solve_calls.append("simple_match")
             return "validation"
 
     breaker.__dict__["click"] = _FakeClick()
@@ -522,28 +524,46 @@ def _missing_param_breaker(monkeypatch, *, fallback_ok: bool):
     monkeypatch.setattr(
         captcha_module, "validate_geetest", AsyncMock(return_value="vtoken")
     )
-    return breaker, logs, fallback_calls
+    return captcha_module, breaker, logs, solve_calls
 
 
-async def test_geetest_missing_param_falls_back_to_simple_match(monkeypatch):
-    breaker, logs, fallback_calls = _missing_param_breaker(monkeypatch, fallback_ok=True)
+async def test_geetest_missing_param_fast_fails_without_second_match(monkeypatch):
+    """MissingParam(data)：一次识别失败即闩锁，不再回退 simple_match。"""
+    _captcha_module, breaker, logs, solve_calls = _missing_param_breaker(monkeypatch)
+    breaker._sdk_incompatible_until = 0.0
+    breaker._sdk_incompatible_last_alert = 0.0
     token = await breaker.a_validate_form_voucher_ua(
         "voucher-123456", proxy="http://1.2.3.4:3128"
     )
-    assert token == "vtoken"
-    assert fallback_calls == [("gt", "challenge")]
+    assert token == ""
+    assert solve_calls == ["simple_match_retry"]
     assert any(
         "event=captcha_unavailable" in line and "missing_param" in line
         for line in logs
     )
-    assert any("依赖升级提示" in line for line in logs)
+    assert any("event=captcha_sdk_incompatible ALERT" in line for line in logs)
+    assert breaker._sdk_incompatible_active() is True
+
+
+async def test_geetest_missing_param_latch_skips_sdk_in_cooldown(monkeypatch):
+    """闩锁生效时连一次 simple_match_retry 都不调用，直接快速失败。"""
+    _captcha_module, breaker, _logs, solve_calls = _missing_param_breaker(monkeypatch)
+    breaker._sdk_incompatible_until = time.monotonic() + 600
+    token = await breaker.a_validate_form_voucher_ua(
+        "voucher-123456", proxy="http://1.2.3.4:3128"
+    )
+    assert token == ""
+    assert solve_calls == []
 
 
 async def test_geetest_missing_param_raises_classified_error_when_required(monkeypatch):
-    breaker, logs, _ = _missing_param_breaker(monkeypatch, fallback_ok=False)
+    _captcha_module, breaker, logs, solve_calls = _missing_param_breaker(monkeypatch)
+    breaker._sdk_incompatible_until = 0.0
     with pytest.raises(CaptchaServiceUnavailableError) as exc_info:
         await breaker.a_validate_form_voucher_ua(
             "voucher-123456", proxy="http://1.2.3.4:3128", raise_unresolvable=True
         )
     assert "MissingParam(data)" in str(exc_info.value)
+    assert solve_calls == ["simple_match_retry"]
     assert any("event=captcha_unavailable" in line for line in logs)
+    assert any("event=captcha_sdk_incompatible ALERT" in line for line in logs)

@@ -231,34 +231,19 @@ class LiveLotteryClient:
         path: str,
         params: tuple[tuple[str, Any], ...],
     ) -> dict[str, Any]:
-        """底层请求入口：对间歇性 -352 做有限退避重试（换 Cookie / 出口）。
+        """底层请求入口：-352 的处置收敛到 ``_request_json_once`` 内部换出口。
 
-        - 请求级签名/参数校验失败（RedisRequestProxy 标记 ``request_level``）
-          不重试、不换出口、不熔断本轮；
-        - 出口 / Cookie 级 -352（如单 Cookie 配额用尽或瞬时风控）最多尝试 3 次，
-          每次重新 ``_prepare``（换 Cookie）并短暂退避；仍失败只抛风控错误，
-          保留 Anchor 数据，不触发整轮隔离。
+        2026-12-17 事故：出口级 -352 时这里在同一出口重试 3 次（4583 次/25h），
+        对一个「换个 ip」的风控响应毫无意义。现在：
+
+        - 出口级 -352：``_request_json_once`` 直接改走 slow 代理池（换 ip + 节流），
+          不再同一出口退避重试；仍失败只抛风控错误，交给 ``collect_snapshot``
+          保留 Anchor 数据，不触发整轮隔离；
+        - 请求级 -352（``x-rid-result`` 非 0）：不重试、不换出口、不熔断本轮。
+
+        这里只保留一层薄封装，避免任何「同出口重试」语义再次被加回来。
         """
-        max_attempts = 3 if path == PATH_LOTTERY_INFO_WEB else 1
-        for attempt in range(max_attempts):
-            try:
-                return await self._request_json_once(path, params)
-            except BiliApiRiskError as error:
-                request_level = bool(getattr(error, "request_level", False))
-                if (
-                    error.code == -352
-                    and not request_level
-                    and attempt + 1 < max_attempts
-                ):
-                    delay = min(1.0, 0.2 * (2**attempt))
-                    bapi_log.warning(
-                        f"event=live_lottery_352_retry path={path} "
-                        f"attempt={attempt + 2}/{max_attempts} "
-                        f"delay={delay:.1f}s error={error}"
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-                raise
+        return await self._request_json_once(path, params)
 
     async def _request_json_once(
         self,
@@ -267,8 +252,10 @@ class LiveLotteryClient:
     ) -> dict[str, Any]:
         """单次请求：按 ``egress_mode`` 选择出口，返回原始 JSON。
 
-        - ``auto``（默认）：先走自建 IPv6；专线不可用或响应 ``code=412`` 时
-          改用公共代理池 slow 档重试（换 IP + 正常节流），**不降级直连**；
+        - ``auto``（默认）：先走自建 IPv6；专线不可用、响应 ``code=412`` 或
+          **出口级 -352**（``x-rid-result=0``，响应体「换个ip」）时改用公共代理池
+          slow 档（换 IP + 正常节流），**不降级直连**；请求级 -352
+          （``x-rid-result`` 非 0）换出口无意义，立即抛出、不重试；
           slow 仍 412 / 无可用代理才抛 :class:`LiveLotteryExitQuarantined`。
         - ``ipv6``：只走自建 IPv6，不做任何降级；
         - ``direct``：只直连；
@@ -293,10 +280,30 @@ class LiveLotteryClient:
             else:
                 try:
                     response = await self._request_by_self_built_exit(path, params)
-                except Request352Error:
-                    # -352 是请求级校验失败（签名 / 公共参数），换出口无意义，
-                    # 交回上层按风控错误处理，不隔离出口 / 不触发本轮熔断。
-                    raise
+                except Request352Error as error:
+                    # -352 分两类，按响应头 x-rid-result 区分（见 RedisRequestProxy）：
+                    # - 请求级（非 0）：签名 / 公共参数错误，换出口无意义，直接抛出；
+                    # - 出口级（0 / 空）：「换个ip」风控，改走 slow 池换出口，
+                    #   绝不降级直连、不硬穿 risk cooldown。
+                    rid_result = str(getattr(error, "rid_result", "") or "") or "-"
+                    if bool(getattr(error, "request_level", False)):
+                        bapi_log.warning(
+                            f"event=live_lottery_352_request_level path={path} "
+                            f"x-rid-result={rid_result} "
+                            f"（请求级签名/参数失败，不换出口、不重试）"
+                        )
+                        raise
+                    if self._egress_mode == "ipv6":
+                        raise
+                    bapi_log.warning(
+                        f"event=live_lottery_352_exit_switch path={path} "
+                        f"x-rid-result={rid_result} "
+                        f"（出口级风控，自建出口 → slow 池换 ip，不降级直连）"
+                    )
+                    response = await self._slow_after_egress_failure(
+                        path, params, error
+                    )
+                    used_slow = True
                 except (RequestKnownError, asyncio.TimeoutError) as error:
                     # 专线不可用（含风控隔离 / 冷却）：换 slow 代理池，不降级直连
                     if self._egress_mode == "ipv6":
@@ -313,6 +320,21 @@ class LiveLotteryClient:
                             path, params, None
                         )
                         used_slow = True
+                    elif self._is_352(response):
+                        # 响应体里的 -352（「换个ip」）：同样按出口级处理，换 slow 池。
+                        # 请求级失败会由 RedisRequestProxy 抛 Request352Error 走上面的分支，
+                        # 能走到这里的 body -352 都是出口/Cookie 级，换 ip 才有意义。
+                        if self._egress_mode == "ipv6":
+                            raise BiliApiRiskError(-352, str(response), path)
+                        bapi_log.warning(
+                            f"event=live_lottery_352_exit_switch path={path} "
+                            f"source=response_body "
+                            f"（出口级 -352，自建出口 → slow 池换 ip）"
+                        )
+                        response = await self._slow_after_egress_failure(
+                            path, params, None
+                        )
+                        used_slow = True
                 if used_slow and self._is_412(response):
                     # slow 代理也吃到 412：说明不是单 IP 频率问题，快速跳过房间，
                     # 由 crawler 记事件 / 熔断本轮，不再继续加重接口压力。
@@ -321,11 +343,13 @@ class LiveLotteryClient:
                     )
         except Request352Error as error:
             # 352 分类：请求级签名/参数失败标记 request_level（不重试、不熔断）；
-            # 出口 / Cookie 级 -352 由外层有限重试，仍失败由 collect_snapshot
-            # 保留已采到的 Anchor 数据。
+            # 出口级 -352 已在上面的 auto 分支换过 slow 出口，仍失败就交回
+            # collect_snapshot 保留 Anchor 数据，不再同出口重试。
             risk_error = BiliApiRiskError(-352, str(error), path)
             if bool(getattr(error, "request_level", False)):
                 risk_error.request_level = True
+            if getattr(error, "rid_result", ""):
+                risk_error.rid_result = error.rid_result
             raise risk_error from error
         if not isinstance(response, dict):
             raise BiliApiError(-1, f"非 JSON 对象响应: {type(response).__name__}", path)

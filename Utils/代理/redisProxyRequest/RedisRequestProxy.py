@@ -1057,6 +1057,14 @@ class RequestWithProxy:
                         error_352 = Request352Error(err_msg, -352)
                         # 供上层区分：请求级签名/参数校验失败 vs 出口/Cookie 级风控
                         error_352.request_level = request_level_352
+                        # 记录原始响应头值（0=签名有效/出口级风控，1/2=请求级失败），
+                        # 便于直播等调用方在日志里区分两类 -352，且不用重复解析脱敏文本。
+                        try:
+                            error_352.rid_result = str(
+                                req.headers.get("x-rid-result") or ""
+                            ).strip()
+                        except Exception:  # noqa: BLE001 取不到响应头不应影响主错误
+                            error_352.rid_result = ""
                         raise error_352
                     raise Request412Error(err_msg, req_dict.get("code"))
         except (Request412Error, Request352Error) as _err:

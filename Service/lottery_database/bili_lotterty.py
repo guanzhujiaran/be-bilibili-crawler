@@ -21,6 +21,7 @@ from Models.lottery_database.bili.LotteryDataModels import (
     LiveLotteryResp,
     LotdataResp,
     LotteryDetailResp,
+    HotLotteryActiveIdsResp,
     AddTopicLotteryResp,
     TimePresetEnum,
     OfficialLotExtraInfoResp,
@@ -260,6 +261,61 @@ async def get_reserve_lottery(
         )
         ret_reserve_infos.append(reserve_info)
     return ret_reserve_infos, total_num
+
+
+async def get_hot_lottery_active_ids() -> HotLotteryActiveIdsResp:
+    """热门抽奖榜「未开奖」过滤用的进行中资源主键。
+
+    官方 / 预约 / 充电抽奖口径与 ``get_top_lottery_by_participants`` 一致：
+    ``status=UNFINISHED`` 且 ``lottery_time > now``，预约同样只取有效预约缓存；
+    第三方动态沿用列表默认的 7 天发布时间近似口径。
+    """
+    now_ts = int(time.time())
+    business_types = [
+        int(LotteryBusinessType.Official),
+        int(LotteryBusinessType.Reserve),
+        int(LotteryBusinessType.Charge),
+    ]
+    base_conditions = (
+        Lotdata.status == BiliLotDataStatusEnum.UNFINISHED,
+        Lotdata.lottery_time > now_ts,
+        Lotdata.business_type.in_(business_types),
+    )
+    async with bos.async_session() as session:
+        non_reserve_ids = (
+            await session.execute(
+                select(Lotdata.lottery_id).where(
+                    *base_conditions,
+                    Lotdata.business_type != LotteryBusinessType.Reserve,
+                )
+            )
+        ).scalars().all()
+    lottery_ids = [int(i) for i in non_reserve_ids if i is not None]
+
+    available_ids = _current_available_reserve_ids()
+    if available_ids:
+        async with bos.async_session() as session:
+            reserve_ids = (
+                await session.execute(
+                    select(Lotdata.lottery_id).where(
+                        *base_conditions,
+                        Lotdata.business_type == LotteryBusinessType.Reserve,
+                        Lotdata.business_id.in_(available_ids),
+                    )
+                )
+            ).scalars().all()
+        lottery_ids.extend(int(i) for i in reserve_ids if i is not None)
+
+    others_lot_dyn_ids: list[int] = []
+    try:
+        others_lot_dyn_ids = await bds.get_active_lot_dyn_ids()
+    except Exception as e:
+        # 第三方动态过滤失败不影响官方抽奖热门榜
+        bos.log.warning(f"获取第三方抽奖动态进行中 id 失败（弱依赖降级）: {e}")
+    return HotLotteryActiveIdsResp(
+        lottery_ids=lottery_ids,
+        others_lot_dyn_ids=others_lot_dyn_ids,
+    )
 
 
 async def get_top_lottery_by_participants(

@@ -185,6 +185,42 @@ async def test_get_bili_cookie_prefers_redis(monkeypatch) -> None:
     assert picked.ck.buvid3 == remote.ck.buvid3
 
 
+def test_300_roundtrips_do_not_nest_extra_fields() -> None:
+    """300 次 to_record/from_record 后仍能序列化（回归 Maximum serialization depth）。"""
+    cookie = _cookie("uuid-roundtrip")
+    restored = cookie
+    for _ in range(300):
+        record = restored.to_record()
+        assert "extra_fields" not in record["ck"]
+        assert "extra_fields" not in record["ck"]["gen_web_cookie_params"]
+        restored = CookieWrapper.from_record(record)
+
+    # 再序列化一次不能抛 PydanticSerializationError: Maximum serialization depth exceeded
+    final_record = restored.to_record()
+    assert json.loads(json.dumps(final_record))["ck"]["buvid3"] == cookie.ck.buvid3
+    # 指纹往返不变
+    assert (
+        restored.ck.gen_web_cookie_params.buvid_fp
+        == cookie.ck.gen_web_cookie_params.buvid_fp
+    )
+
+
+def test_legacy_record_with_extra_fields_still_loads() -> None:
+    """旧 Redis 记录（含嵌套 extra_fields 与 null 指纹字段）仍能读入，且写回后干净。"""
+    legacy = _cookie("uuid-legacy").to_record()
+    # 模拟历史坏记录：手工塞回 computed field 以及 null 指纹字段
+    legacy["ck"]["extra_fields"] = {"stale": 1}
+    legacy["ck"]["gen_web_cookie_params"]["extra_fields"] = {"stale": 2}
+    legacy["ck"]["gen_web_cookie_params"]["deviceMemory"] = None
+
+    restored = CookieWrapper.from_record(legacy)
+    clean = restored.to_record()
+    assert "extra_fields" not in clean["ck"]
+    assert "extra_fields" not in clean["ck"]["gen_web_cookie_params"]
+    # null 指纹字段不导致校验失败（具体值由 fingerprint_generator 决定）
+    assert clean["ck"]["gen_web_cookie_params"]["deviceMemory"] is not None
+
+
 async def test_risk_counter_is_persisted() -> None:
     backend = FakeRedis()
     store = CookieRedisStore(prefix="test:ck:", max_entries=10, client=backend)

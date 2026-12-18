@@ -283,6 +283,25 @@ class TopLotteryByParticipantsResp(LotteryDetailListResp):
     )
 
 
+class HotLotteryActiveIdsResp(BaseModel):
+    """热门抽奖榜「未开奖」过滤用的进行中资源主键（GetHotLotteryActiveIds）。
+
+    - ``lottery_ids``：官方 / 预约 / 充电抽奖中 status=unfinished 且未过开奖时间的
+      lottery_id（预约同样只保留有效预约）；
+    - ``others_lot_dyn_ids``：近 7 天发布且判定为抽奖的第三方动态 dynId（沿用第三方
+      列表默认 pub_time_preset=7d 的近似开奖状态口径）。
+    """
+
+    lottery_ids: list[int] = Field(
+        default_factory=list,
+        description="进行中的官方 / 预约 / 充电抽奖 lottery_id 列表",
+    )
+    others_lot_dyn_ids: list[int] = Field(
+        default_factory=list,
+        description="近 7 天发布的第三方抽奖动态 dynId 列表",
+    )
+
+
 class GetOthersLotDynDetailReq(BaseModel):
     """按 dynId 获取单个第三方抽奖动态详情的请求体（2.61.0）。
 

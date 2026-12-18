@@ -17,7 +17,9 @@ dependencies = [
     "asyncer>=0.0.10",
     "beautifulsoup4>=4.14.2",
     "bili-common",
-    "bili-ticket-gt-python>=0.3.2",
+    # ClickPy 直连 Geetest v3 接口，与 B 站当前 gaia 不兼容（MissingParam(data)）；
+    # 极验链路按「明确快速失败 + 告警」处理，固定版本避免行为漂移。
+    "bili-ticket-gt-python==0.3.3",
     "browserforge[all]>=1.2.4",
     "captcha>=0.7.1",
     "cloudscraper>=1.2.71",
