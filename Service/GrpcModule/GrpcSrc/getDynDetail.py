@@ -8,7 +8,11 @@ from Service.BaseCrawler.plugin.statusPlugin import StatsPlugin
 import asyncio
 import datetime
 import json
+import os
+import tempfile
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from CONFIG import CONFIG, settings
 from Models.base.custom_pydantic import CustomBaseModelHashable
@@ -59,6 +63,31 @@ def _note_module_item_null(dynamic_id) -> str | None:
     )
 
 
+#: 动态详情扫描游标（`RUNTIME_DIR/dyn_detail_cursor.json`）：
+#: 游标表示「下一条待扫描的 rid」，不再用库内最新动态发布时间判断断点是否有效。
+_CURSOR_FILE_NAME = "dyn_detail_cursor.json"
+_CURSOR_SOURCE_CURSOR = "cursor"
+_CURSOR_SOURCE_BACKFILL = "backfill"
+#: 每处理多少条 rid 或间隔多少秒把游标落盘一次（两个条件任一满足即写）
+_CURSOR_PERSIST_EVERY_RIDS = 200
+_CURSOR_PERSIST_INTERVAL_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class DynDetailCursor:
+    """持久化扫描游标（值对象）。
+
+    Attributes:
+        rid: 下一条待扫描的 rid。
+        updated_at: 最近一次落盘时间戳（秒）。
+        source: 游标来源：``cursor``（正常扫描）/ ``backfill``（空库锚点回补中）。
+    """
+
+    rid: int
+    updated_at: int
+    source: str = _CURSOR_SOURCE_CURSOR
+
+
 class StopCounter(BaseStopCounter):
     def __init__(self):
         super().__init__(30)
@@ -89,9 +118,33 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
     # 至少一次：失败的 rid 必须落 crawl_failed_task，下一轮优先补跑（否则断点会越过它）
     retry_task_type = RetryTaskType.DYN_DETAIL.value
     id_field = "rid"
+    # 游标持久化状态（类属性兜底，兼容不走 __init__ 的单测对象）
+    _cursor_source: str = _CURSOR_SOURCE_CURSOR
+    _cursor_last_persisted_rid: int = 0
+    _cursor_pending_rid: int = 0
+    _cursor_pending_count: int = 0
+    _cursor_last_persist_monotonic: float = 0.0
 
     def make_params(self, business_id: int) -> DynDetailParams:
         return DynDetailParams(rid=business_id)
+
+    async def key_params_gen(self, params: DynDetailParams):
+        """按 rid 递增生成任务，并把「下一条待扫描 rid」节流落盘。
+
+        游标在任务被消费方（run → 入队）接收后推进到 ``rid + 1``：
+        失败 / 未完成任务仍由 ``crawl_failed_task``（worker 失败写回、
+        残留队列恢复）兜底，因此游标前进不会丢失任务（至少一次）。
+        """
+        current = self.business_id_of(params)
+        if current is None:
+            return
+        try:
+            while True:
+                yield self.make_params(current)
+                current += 1
+                self._note_scan_progress(current)
+        finally:
+            self._flush_cursor_progress()
 
     def __init__(self):
         self.offset = 10  # 每次获取rid的数量，数值最好不要超过10，太大的话传输会出问题
@@ -116,6 +169,11 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
         self.stop_limit_time = 2 * 3600  # 提前多少时间停止
         self.succ_counter = SuccCounter()
         self._BiliLotDataPublisher = None
+        self._cursor_source = _CURSOR_SOURCE_CURSOR
+        self._cursor_last_persisted_rid = 0
+        self._cursor_pending_rid = 0
+        self._cursor_pending_count = 0
+        self._cursor_last_persist_monotonic = 0.0
         # 配置（logger / 超时 / 重试 / 插件等）统一由 DynDetailScrapyConfig 控制
         super().__init__()
 
@@ -553,6 +611,105 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
             task_list.append(task)
         await asyncio_gather(*task_list, log=self.log)
 
+    # region 持久化扫描游标
+
+    @staticmethod
+    def _runtime_dir() -> Path:
+        """运行期状态目录：优先 ``RUNTIME_DIR``，否则用项目根下的 ``runtime/``"""
+        raw = (settings.RUNTIME_DIR or "").strip()
+        if raw:
+            return Path(raw)
+        return Path(__file__).resolve().parents[3] / "runtime"
+
+    def _cursor_file_path(self) -> Path:
+        return self._runtime_dir() / _CURSOR_FILE_NAME
+
+    def _load_persisted_cursor(self) -> DynDetailCursor | None:
+        """读取持久化游标；文件缺失 / 损坏 / 字段非法时返回 None（按缺失处理）。"""
+        path = self._cursor_file_path()
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            rid = int(payload["rid"])
+            if rid <= 0:
+                raise ValueError(f"非法游标 rid={rid!r}")
+            updated_at = int(payload.get("updated_at") or 0)
+            source = str(payload.get("source") or _CURSOR_SOURCE_CURSOR)
+            if source not in (_CURSOR_SOURCE_CURSOR, _CURSOR_SOURCE_BACKFILL):
+                raise ValueError(f"非法游标 source={source!r}")
+            return DynDetailCursor(rid=rid, updated_at=updated_at, source=source)
+        except Exception as e:  # noqa: BLE001 坏游标只降级为缺失，不阻断轮次
+            self.log.warning(f"读取动态详情持久化游标失败（按缺失处理）：{path} {e!r}")
+            return None
+
+    def _write_persisted_cursor(self, rid: int, source: str) -> bool:
+        """原子写入持久化游标（先临时文件再 ``os.replace``）。"""
+        path = self._cursor_file_path()
+        payload = {
+            "rid": int(rid),
+            "updated_at": int(time.time()),
+            "source": source,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{_CURSOR_FILE_NAME}.", dir=str(path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                os.chmod(tmp_path, 0o644)
+                os.replace(tmp_path, path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
+        except Exception as e:  # noqa: BLE001 写盘失败只告警，不中断抓取
+            self.log.warning(f"写入动态详情持久化游标失败：{path} {e!r}")
+            return False
+        self._cursor_source = source
+        self._cursor_last_persisted_rid = int(rid)
+        self._cursor_pending_rid = int(rid)
+        self._cursor_pending_count = 0
+        self._cursor_last_persist_monotonic = time.monotonic()
+        self.log.debug(
+            f"动态详情游标已落盘：rid={rid}\tsource={source}"
+        )
+        return True
+
+    def _adopt_cursor(self, cursor: DynDetailCursor) -> None:
+        """把已加载的游标作为本轮扫描进度基线。"""
+        self._cursor_source = cursor.source
+        self._cursor_last_persisted_rid = cursor.rid
+        self._cursor_pending_rid = cursor.rid
+        self._cursor_pending_count = 0
+        self._cursor_last_persist_monotonic = time.monotonic()
+
+    def _note_scan_progress(self, next_rid: int) -> None:
+        """记录下一条待扫描 rid；满足条数或时间阈值时落盘。"""
+        if next_rid <= self._cursor_last_persisted_rid:
+            return
+        self._cursor_pending_rid = max(self._cursor_pending_rid, next_rid)
+        self._cursor_pending_count += 1
+        now = time.monotonic()
+        if (
+            self._cursor_pending_count >= _CURSOR_PERSIST_EVERY_RIDS
+            or now - self._cursor_last_persist_monotonic
+            >= _CURSOR_PERSIST_INTERVAL_SECONDS
+        ):
+            self._flush_cursor_progress()
+
+    def _flush_cursor_progress(self) -> None:
+        """把已推进但尚未落盘的游标立即写入（只前进，不后退）。"""
+        pending = self._cursor_pending_rid
+        if pending <= 0 or pending <= self._cursor_last_persisted_rid:
+            return
+        source = self._cursor_source or _CURSOR_SOURCE_CURSOR
+        self._write_persisted_cursor(pending, source)
+
+    # endregion
+
     @property
     def _backfill_days(self) -> int:
         """空库 / 断点过旧时的回补窗口（天）：默认跟随冷归档保留窗口。
@@ -606,15 +763,19 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
     async def _resolve_latest_rid(self) -> int | None:
         """确定本轮动态详情爬取的起始 rid。
 
-        - 库里的断点还在保留窗口（`COLD_ARCHIVE_KEEP_DAYS_DYNDETAIL`）内：直接沿用，
-          保证增量不断档；
-        - 空库 / 断点早于保留窗口：说明本地库被清过或服务长期没跑。库里本来只保留
-          最近 keep_days 天的热数据（更早的已冷归档删库），因此等价于「这一窗口全丢」，
-          从回补窗口起点那条抽奖动态反查 rid，把整窗口重新灌一遍；
+        - **优先使用持久化扫描游标**（``runtime/dyn_detail_cursor.json``）：
+          它记录「下一条待扫描 rid」，代表真实扫描进度。库内最新动态发布时间
+          ``latest_dynamic_ts`` 只衡量内容时间，扫描滞后超过保留窗口时**不再**
+          否定游标（仅打 WARNING 作为指标），避免每轮被拉回窗口起点重扫；
+        - 游标缺失：回退到库内 ``max(rid_int) + 1`` 断点，并立即落盘为游标；
+          同样不因内容时间落后而回退重扫；
+        - 空库（``bilidyndetail`` 无有效行）：忽略旧游标，从回补窗口起点那条
+          抽奖动态反查 rid 作为锚点，并以 ``source=backfill`` 落盘；后续轮次
+          直接读取该回补游标跨轮续跑；
         - 连锚点动态也拿不到（lotdata 也空 / 窗口内没有官方充电动态）：发告警并跳过
           本轮，提示先去同步数据，而不是静默什么都不做。
 
-        **游标只跟随库内真实入库的最大 rid（+1）前进，绝不因为重试队列有 pending 就回退。**
+        **游标只随扫描进度前进，绝不因为重试队列有 pending 就回退。**
         失败 rid 不会写进 `dyndetail.bilidyndetail`，它们由 `crawl_failed_task` 的 pending
         批次单独补跑：`main()` 里的 `load_retry_params()` → `run(pre_params=...)`
         以及 `GET_DYN_RETRY_SWEEP` 的定时补跑。「至少一次」语义由这条链路保证，
@@ -624,26 +785,60 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
         now = int(time.time())
         keep_days = self._backfill_days
         breakpoint = await self.Sqlhelper.get_latest_rid_breakpoint()
-        if breakpoint is not None and breakpoint.latest_dynamic_ts is not None:
-            lag = now - breakpoint.latest_dynamic_ts
-            if lag <= keep_days * 86400:
-                return breakpoint.rid
-            reason = (
-                f"断点过旧：最新动态为 {self._timeshift(breakpoint.latest_dynamic_ts)}"
-                f"（落后 {format_duration(lag)}，已超出 {keep_days} 天保留窗口）"
+        cursor = self._load_persisted_cursor()
+
+        if breakpoint is not None:
+            if cursor is not None:
+                self._adopt_cursor(cursor)
+                if breakpoint.latest_dynamic_ts is not None:
+                    lag = now - breakpoint.latest_dynamic_ts
+                    if lag > keep_days * 86400:
+                        self.log.warning(
+                            f"库内最新动态发布时间为 "
+                            f"{self._timeshift(breakpoint.latest_dynamic_ts)}"
+                            f"（落后 {format_duration(lag)}，超出 {keep_days} 天保留窗口）；"
+                            f"按持久化扫描游标 rid={cursor.rid} 继续续爬"
+                            "（内容时间仅作告警，不再用于否定游标）"
+                        )
+                self.log.info(
+                    f"使用持久化扫描游标：rid={cursor.rid}\tsource={cursor.source}"
+                    f"\tupdated_at={self._timeshift(cursor.updated_at) if cursor.updated_at else '-'}"
+                )
+                return cursor.rid
+
+            # 游标文件缺失 / 损坏：回退库内断点（只告警内容时间落后，不回退重扫）
+            if breakpoint.latest_dynamic_ts is not None:
+                lag = now - breakpoint.latest_dynamic_ts
+                if lag > keep_days * 86400:
+                    self.log.warning(
+                        f"持久化游标缺失，库内最新动态发布时间为 "
+                        f"{self._timeshift(breakpoint.latest_dynamic_ts)}"
+                        f"（落后 {format_duration(lag)}，超出 {keep_days} 天保留窗口）；"
+                        f"仍按库内断点 rid={breakpoint.rid} 继续，仅作告警"
+                    )
+            self.log.info(
+                f"未找到持久化扫描游标，回退使用库内断点 rid={breakpoint.rid} 并落盘"
             )
-        elif breakpoint is None:
-            reason = "dyndetail.bilidyndetail 为空（空库或尚未初始化）"
+            self._write_persisted_cursor(breakpoint.rid, _CURSOR_SOURCE_CURSOR)
+            return breakpoint.rid
+
+        if cursor is not None:
+            reason = (
+                "dyndetail.bilidyndetail 为空（空库或尚未初始化），"
+                f"忽略旧持久化游标 rid={cursor.rid}"
+            )
         else:
-            # 表里只有 dynamic_id = -1（动态已删除）的记录，没有可用时间参考
-            reason = "dyndetail.bilidyndetail 只有无效记录（无可用发布时间）"
+            reason = "dyndetail.bilidyndetail 为空（空库或尚未初始化）"
+        self._cursor_source = _CURSOR_SOURCE_BACKFILL
 
         anchor_rid = await self._resolve_anchor_rid()
         if anchor_rid is not None:
             self.log.warning(
                 f"{reason}，改用保留窗口（最近 {keep_days} 天）起点那条抽奖动态反查到的 "
-                f"rid={anchor_rid} 重新回补；早于窗口的历史不再尝试"
+                f"rid={anchor_rid} 重新回补（source=backfill，支持跨轮续跑）；"
+                "早于窗口的历史不再尝试"
             )
+            self._write_persisted_cursor(anchor_rid, _CURSOR_SOURCE_BACKFILL)
             return anchor_rid
 
         message = (
@@ -674,6 +869,7 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
                     "启用默认起始 rid 并补缺动态！"
                 )
                 latest_rid = settings.DYN_DETAIL_START_RID
+                self._write_persisted_cursor(latest_rid, self._cursor_source)
                 self.log.info("开始重新获取失败的动态！")
                 task1 = asyncio.create_task(
                     self.get_discontious_dynamics_by_single_detail()
@@ -683,10 +879,11 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
                 self.log.info("重新获取有lot_id，但是lotdata没存进去的抽奖！")
                 task2 = asyncio.create_task(self.get_lost_lottery_notice())
                 task_list.append(task2)
+            self.stop_counter = StopCounter()
             self.succ_counter = SuccCounter()
             self.succ_counter.is_running = True
             self.log.info("开始执行获取动态详情")
-            self.log.debug(f"爬虫，启动！最后的rid为：{latest_rid}\t往前回滚500个rid！")
+            self.log.debug(f"爬虫，启动！起始 rid 为：{latest_rid}")
             task3 = asyncio.create_task(
                 self.run(DynDetailParams(rid=latest_rid), pre_params=retry_params)
             )

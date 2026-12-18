@@ -320,7 +320,8 @@ class SQLHelper(SqlHelperBase):
         与游标位置解耦。
 
         ``latest_dynamic_ts`` 仍按 ``dynamic_id_int`` 倒序取真实动态的发布时间，
-        供调用方判断断点是否已超出保留窗口。
+        现仅供调用方作为内容时间滞后告警指标；断点有效性以持久化扫描游标为准，
+        该查询在游标文件缺失时作为兜底。
         """
         async with self.async_session() as session:
             # 有效 rid：长度 < 18 的（异常长 id 来自历史脏数据 / 非动态 rid）

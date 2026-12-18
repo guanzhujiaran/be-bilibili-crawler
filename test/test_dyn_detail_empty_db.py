@@ -41,6 +41,36 @@ _ANCHOR_DYNAMIC_ID = 1051919215480537096
 _ANCHOR_RID = 360_000_000
 
 
+@pytest.fixture(autouse=True)
+def _isolate_runtime_dir(tmp_path, monkeypatch):
+    """每个用例使用独立 runtime 目录，避免持久化游标互相污染 / 写进仓库。"""
+    monkeypatch.setattr(settings, "RUNTIME_DIR", str(tmp_path))
+
+
+def _cursor_file() -> Path:
+    return Path(settings.RUNTIME_DIR) / dyn_detail_module._CURSOR_FILE_NAME
+
+
+def _write_cursor(rid: int, source: str = "cursor") -> None:
+    import json
+
+    path = _cursor_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"rid": rid, "updated_at": int(time.time()), "source": source},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _read_cursor() -> dict:
+    import json
+
+    return json.loads(_cursor_file().read_text(encoding="utf-8"))
+
+
 def _make_scrapy(
     breakpoint: DynDetailBreakpoint | None,
     *,
@@ -108,6 +138,10 @@ async def test_empty_db_uses_window_start_dynamic_as_anchor(monkeypatch) -> None
     push_error.assert_not_awaited()
     scrapy.run.assert_awaited_once()
     assert scrapy.run.call_args.args[0].rid == _ANCHOR_RID
+    # 锚点回补游标已落盘，且标记 source=backfill 供跨轮续跑
+    cursor = _read_cursor()
+    assert cursor["rid"] == _ANCHOR_RID
+    assert cursor["source"] == "backfill"
     # 锚点窗口 = 冷归档保留窗口（默认 180 天），不是「最近几天」
     since_ts = scrapy.Sqlhelper.get_earliest_lot_dynamic_ids_since.call_args.kwargs[
         "since_ts"
@@ -173,8 +207,10 @@ async def test_fresh_breakpoint_is_reused(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stale_breakpoint_relocates_to_anchor(monkeypatch) -> None:
-    """断点早于保留窗口（本地库停在很久以前）：回到窗口起点回补，而不是追全部历史。"""
+async def test_stale_db_breakpoint_is_not_invalidated_by_content_time(
+    monkeypatch,
+) -> None:
+    """游标缺失时回退库内断点：内容时间落后只告警，不再回退到锚点重扫。"""
     push_error = mock.AsyncMock()
     monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
     breakpoint = DynDetailBreakpoint(
@@ -192,9 +228,14 @@ async def test_stale_breakpoint_relocates_to_anchor(monkeypatch) -> None:
 
     push_error.assert_not_awaited()
     scrapy.run.assert_awaited_once()
-    assert scrapy.run.call_args.args[0].rid == _ANCHOR_RID
+    assert scrapy.run.call_args.args[0].rid == breakpoint.rid
+    scrapy.Sqlhelper.get_earliest_lot_dynamic_ids_since.assert_not_awaited()
+    # 库内断点已落盘为持久化游标
+    assert _read_cursor()["rid"] == breakpoint.rid
+    assert _read_cursor()["source"] == "cursor"
     warning_text = scrapy.log.warning.call_args.args[0]
-    assert "断点过旧" in warning_text
+    assert "仅作告警" in warning_text
+    assert "断点过旧" not in warning_text
 
 
 @pytest.mark.asyncio
@@ -271,3 +312,106 @@ async def test_pending_rids_are_retried_via_pre_params(monkeypatch) -> None:
     assert call.args[0].rid == breakpoint.rid
     # 失败 rid 仍进 pre_params 批次（保证「至少一次」）
     assert call.kwargs["pre_params"] == [pending]
+
+
+@pytest.mark.asyncio
+async def test_persisted_cursor_beats_stale_content_time(monkeypatch) -> None:
+    """持久化游标存在时优先续爬；latest_dynamic_ts 落后只告警，不回退锚点。"""
+    push_error = mock.AsyncMock()
+    monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
+    cursor_rid = 396_859_520
+    _write_cursor(cursor_rid, "cursor")
+    breakpoint = DynDetailBreakpoint(
+        rid=396_859_520,
+        latest_dynamic_ts=int(time.time())
+        - (settings.COLD_ARCHIVE_KEEP_DAYS_DYNDETAIL + 30) * 86400,
+    )
+    scrapy = _make_scrapy(
+        breakpoint,
+        anchor_ids=[_ANCHOR_DYNAMIC_ID],
+        anchor_resp={"item": {"extend": {"businessId": _ANCHOR_RID}}},
+    )
+
+    await scrapy.main()
+
+    push_error.assert_not_awaited()
+    scrapy.run.assert_awaited_once()
+    assert scrapy.run.call_args.args[0].rid == cursor_rid
+    scrapy.Sqlhelper.get_earliest_lot_dynamic_ids_since.assert_not_awaited()
+    all_warnings = [
+        str(call.args[0]) for call in scrapy.log.warning.call_args_list
+    ]
+    assert all("断点过旧" not in text for text in all_warnings)
+    assert any("内容时间仅作告警" in text for text in all_warnings)
+
+
+@pytest.mark.asyncio
+async def test_empty_db_ignores_old_cursor_and_reanchors(monkeypatch) -> None:
+    """库被清空后即使残留旧游标也要走锚点回补，并记录 backfill 进度。"""
+    push_error = mock.AsyncMock()
+    monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
+    _write_cursor(396_859_520, "cursor")
+    scrapy = _make_scrapy(
+        None,
+        anchor_ids=[_ANCHOR_DYNAMIC_ID],
+        anchor_resp={"item": {"extend": {"businessId": _ANCHOR_RID}}},
+    )
+
+    await scrapy.main()
+
+    push_error.assert_not_awaited()
+    scrapy.run.assert_awaited_once()
+    assert scrapy.run.call_args.args[0].rid == _ANCHOR_RID
+    cursor = _read_cursor()
+    assert cursor["rid"] == _ANCHOR_RID
+    assert cursor["source"] == "backfill"
+
+
+@pytest.mark.asyncio
+async def test_backfill_cursor_resumes_across_rounds(monkeypatch) -> None:
+    """回补进行到一半被中断：下一轮从 backfill 游标继续，不重新锚点。"""
+    push_error = mock.AsyncMock()
+    monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
+    resumed_rid = _ANCHOR_RID + 12_345
+    _write_cursor(resumed_rid, "backfill")
+    breakpoint = DynDetailBreakpoint(
+        rid=resumed_rid, latest_dynamic_ts=int(time.time()) - 3600
+    )
+    scrapy = _make_scrapy(breakpoint, anchor_ids=[_ANCHOR_DYNAMIC_ID])
+
+    await scrapy.main()
+
+    push_error.assert_not_awaited()
+    scrapy.run.assert_awaited_once()
+    assert scrapy.run.call_args.args[0].rid == resumed_rid
+    scrapy.Sqlhelper.get_earliest_lot_dynamic_ids_since.assert_not_awaited()
+    assert _read_cursor()["source"] == "backfill"
+
+
+@pytest.mark.asyncio
+async def test_key_params_gen_persists_cursor_progress(monkeypatch) -> None:
+    """key_params_gen 按阈值推进游标，关闭生成器时刷出最新进度。"""
+    monkeypatch.setattr(dyn_detail_module, "_CURSOR_PERSIST_EVERY_RIDS", 2)
+    monkeypatch.setattr(
+        dyn_detail_module, "_CURSOR_PERSIST_INTERVAL_SECONDS", 3600.0
+    )
+    scrapy = _make_scrapy(None)
+    scrapy._adopt_cursor(
+        dyn_detail_module.DynDetailCursor(
+            rid=100, updated_at=int(time.time()), source="cursor"
+        )
+    )
+    gen = scrapy.key_params_gen(dyn_detail_module.DynDetailParams(rid=100))
+
+    yielded = []
+    for _ in range(4):
+        param = await anext(gen)
+        yielded.append(param.rid)
+    await gen.aclose()
+
+    assert yielded == [100, 101, 102, 103]
+    # 第 2 条推进时触发落盘（102），关闭时刷出最后一条已消费的下一 rid（103）
+    cursor = _read_cursor()
+    assert cursor["rid"] == 103
+    assert cursor["source"] == "cursor"
+    assert cursor["updated_at"] > 0
