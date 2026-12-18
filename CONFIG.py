@@ -1082,6 +1082,12 @@ class GrpcDeviceConfig(BaseModel):
         description="gRPC 池代理连续多少次**连接失败**后改走专线：免费池对 HTTP/2 经常整片不可用，"
         "按权重随机（1000:2）永远抽不回专线，每条请求都白等 30s 超时",
     )
+    local_exit_fail_cooldown_seconds: int = Field(
+        default=120,
+        ge=0,
+        description="专线（自建出口）网络层失败后的冷却时间（秒）：冷却期内快速失败并带剩余秒数，"
+        "到期后自动恢复使用专线，不需要等新轮次或重启容器；0 = 关闭冷却，立即重试",
+    )
     # ---- 单请求的重试上限（2026-12-03 事故：极验不可用 → 每条请求无限重试）----
     request_max_attempts: int = Field(
         default=5,

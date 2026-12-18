@@ -255,6 +255,8 @@ class RequestWithProxy:
         self._local_exit_degraded_in_cooldown = 0
         # 出口占比周期日志的时间戳（monotonic）
         self._local_gate_share_ts = 0.0
+        # 按通道记录专线网络层失败时刻（monotonic），用于可配置冷却重置
+        self._local_exit_failed_at: dict[str, float] = {}
 
     def _timeshift(self, timestamp):
         local_time = time.localtime(timestamp)
@@ -407,6 +409,37 @@ class RequestWithProxy:
             return True
         return not CONFIG.proxy_health.local_exit_ignore_risk_cooldown
 
+    @staticmethod
+    def _local_exit_fail_cooldown_seconds() -> int:
+        """专线网络层失败冷却时长（秒，0 = 关闭冷却，立即重试）。"""
+        return max(0, int(CONFIG.grpc_device.local_exit_fail_cooldown_seconds))
+
+    def _note_local_exit_failure(self, channel: str) -> None:
+        """记录专线在指定通道上的网络层失败时刻（monotonic）。"""
+        self._local_exit_failed_at[channel] = time.monotonic()
+
+    def _local_exit_cooldown_remaining(self, channel: str) -> float:
+        """指定通道的专线网络失败冷却剩余秒数（<=0 表示可重试）。"""
+        cooldown = self._local_exit_fail_cooldown_seconds()
+        if cooldown <= 0:
+            return 0.0
+        failed_at = self._local_exit_failed_at.get(channel, 0.0)
+        if failed_at <= 0:
+            return 0.0
+        return cooldown - (time.monotonic() - failed_at)
+
+    def _local_exit_cooldown_remaining_any(self) -> float:
+        """所有通道中最大的专线网络失败冷却剩余秒数。"""
+        if not self._local_exit_failed_at:
+            return 0.0
+        return max(
+            (
+                self._local_exit_cooldown_remaining(channel)
+                for channel in self._local_exit_failed_at
+            ),
+            default=0.0,
+        )
+
     async def _acquire_local_exit(
         self,
         tier: ProxyTier,
@@ -417,9 +450,10 @@ class RequestWithProxy:
 
         闸门按顺序判定（任一不通过就返回 ``proxy=None`` + 原因，由调用方决定兜底 / 快速失败）：
 
-        1. 本任务内已经失败过（或其前缀失败过）→ 不再重试，同段换地址没有意义；
-        2. 该**风控域**（scope）下前缀处于风控冷却（412/352 记在 /64 上）→ 冷却期内一律不用，
+        1. 该**风控域**（scope）下前缀处于风控冷却（412/352 记在 /64 上）→ 冷却期内一律不用，
            **但 ``ignore_risk_cooldown`` 的请求跳过这一道**（冷却只对业务通道有意义）；
+        2. 本条通道的专线网络层失败冷却中（``local_exit_fail_cooldown_seconds``）→ 冷却期内
+           快速失败并带剩余秒数，到期自动恢复使用专线；
         3. 独立通道 QPS 配额（专线独占走 ``local_exit_only_qps``，业务走 ``local_ipv6_qps``；
            业务通道默认 ``0`` = 不限速，此时直接放行、不做 Redis 计数，也不产生
            ``blocked_quota`` 统计）。
@@ -439,18 +473,6 @@ class RequestWithProxy:
         proxy = self._local_ipv6_proxy()
         proxy_key = to_proxy_key(proxy.proxy) or local_addr
         prefix = proxy_prefix_of(proxy_key)
-
-        excluded = excluded_proxy_keys()
-        if proxy_key in excluded or (
-            prefix and prefix in {proxy_prefix_of(key) for key in excluded}
-        ):
-            self._local_gate_stats.blocked_excluded += 1
-            self.log.debug(f"自建出口（前缀 {prefix}）本任务内已失败过，本次不再重试")
-            return LocalExitGate(
-                reason=f"自建出口（前缀 {prefix}）本任务内已失败过",
-                channel=channel,
-                qps=qps,
-            )
 
         if prefix and self._check_risk_cooldown(request_conf):
             # 与 is_prefix_cooling 同样是单次 HGET，但带回**到期时间**：
@@ -480,6 +502,21 @@ class RequestWithProxy:
                     qps=qps,
                     retry_after_ts=cooling_until,
                 )
+
+        remain_cooldown = self._local_exit_cooldown_remaining(channel)
+        if remain_cooldown > 0:
+            self._local_gate_stats.blocked_excluded += 1
+            remain = int(remain_cooldown)
+            reason = (
+                f"自建出口（前缀 {prefix}）网络失败冷却中（剩余 {remain}s）"
+            )
+            self._warn_local_gate(f"{reason}，本次不使用")
+            return LocalExitGate(
+                reason=reason,
+                channel=channel,
+                qps=qps,
+                retry_after_ts=int(time.time() + remain_cooldown) + 1,
+            )
 
         # qps<=0 = 业务通道不限速：跳过 Redis 计数，也不产生 blocked_quota / 配额告警
         if qps > 0 and not await proxy_health_store.acquire_qps(
@@ -543,6 +580,14 @@ class RequestWithProxy:
                 f"（前缀 {prefix}，到期 {self._timeshift(cooling_until)}，剩余 {remain}s；"
                 f"冷却期内不换地址绕行，其他接口不受影响）",
                 cooling_until,
+            )
+        cooldown_remain = self._local_exit_cooldown_remaining_any()
+        if cooldown_remain > 0:
+            cooldown_until = int(time.time() + cooldown_remain) + 1
+            return (
+                False,
+                f"自建出口网络失败冷却中（剩余 {int(cooldown_remain)}s）",
+                cooldown_until,
             )
         quota = (
             f"QPS 配额 {cfg.local_ipv6_qps:g}/s 已满"
@@ -931,7 +976,8 @@ class RequestWithProxy:
         # 例外：**专线独占请求**（cookie / metadata 激活）不写任何池健康 / 前缀冷却 ——
         # 它们的 412/352 不代表公共池网段质量，写进去只会污染池子，
         # 还把自建前缀打进 2h 冷却、连带拖累业务通道。
-        # 「本任务内已失败」去重（note_failed_proxy）仍然保留，只影响本次任务的后续重试。
+        # 「本任务内已失败」去重（note_failed_proxy）只保留给池代理；专线网络层失败
+        # 走按通道的可配置冷却（见 _acquire_local_exit），到期自动恢复。
         # 固定出口（pinned_proxy）同样不写池健康：它可能是池外的「当前出口」，
         # 记进池子里会污染前缀质量统计。
         account_health = not request_conf.local_exit_only and not request_conf.pinned_proxy
@@ -1181,7 +1227,12 @@ class RequestWithProxy:
                     scope=scope,
                     address_level=address_level_health,
                 )
-            note_failed_proxy(proxy_key)
+            if is_local:
+                # 专线网络层失败：按通道进入可配置冷却，到期自动恢复使用专线
+                local_channel, _ = self._local_exit_quota(request_conf)
+                self._note_local_exit_failure(local_channel)
+            else:
+                note_failed_proxy(proxy_key)
             raise RequestProxyNetworkError(
                 f"{type(_err).__name__}: {_err}{local_tag}",
                 -1,

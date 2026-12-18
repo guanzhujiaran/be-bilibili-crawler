@@ -164,20 +164,29 @@ async def test_after_352_falls_back_to_pool_when_local_prefix_cooling(
 async def test_after_352_falls_back_to_pool_when_local_failed_in_task(local_exit):
     grpc = _make_grpc()
     grpc.latest_352_ts = int(time.time()) - 60
-    token = bind_attempt_state(ProxyAttemptState())
-    try:
-        note_failed_proxy(grpc._local_exit_proxy_key())
-        assert (
-            await grpc._decide_use_proxy(
-                force_proxy=False,
-                validate_token="",
-                ipv6_proxy_weights=1,
-                real_proxy_weights=1000,
-            )
-            is True
+    grpc._local_exit_failed_at = time.monotonic()
+    assert (
+        await grpc._decide_use_proxy(
+            force_proxy=False,
+            validate_token="",
+            ipv6_proxy_weights=1,
+            real_proxy_weights=1000,
         )
-    finally:
-        reset_attempt_state(token)
+        is True
+    )
+    # 冷却到期后自动恢复使用专线（不需要等新轮次）
+    grpc._local_exit_failed_at -= (
+        CONFIG.grpc_device.local_exit_fail_cooldown_seconds + 1
+    )
+    assert (
+        await grpc._decide_use_proxy(
+            force_proxy=False,
+            validate_token="",
+            ipv6_proxy_weights=1,
+            real_proxy_weights=1000,
+        )
+        is False
+    )
 
 
 async def test_pool_connect_failures_switch_to_local_exit(local_exit):
@@ -359,7 +368,7 @@ async def test_pick_pool_proxy_switches_to_warm_when_hot_prefix_cooling(
 
 
 async def test_get_random_channel_refuses_excluded_local_exit(monkeypatch, local_exit):
-    """池空 + 专线本任务已失败：不能回退同一个坏出口（返回 None 由调用方快速失败）。"""
+    """池空 + 专线失败冷却中：不能回退同一个坏出口（返回 None 由调用方快速失败）；到期恢复。"""
 
     async def _no_pool(*args, **kwargs):
         return None, False
@@ -367,15 +376,17 @@ async def test_get_random_channel_refuses_excluded_local_exit(monkeypatch, local
     monkeypatch.setattr(grpc_api, "get_available_proxy", _no_pool)
     grpc = _make_grpc()
 
-    token = bind_attempt_state(ProxyAttemptState())
-    try:
-        note_failed_proxy(grpc._local_exit_proxy_key())
-        proxy_tab, channel = await grpc._get_random_channel()
-    finally:
-        reset_attempt_state(token)
-
+    grpc._local_exit_failed_at = time.monotonic()
+    proxy_tab, channel = await grpc._get_random_channel()
     assert proxy_tab is None
     assert channel is None
+
+    grpc._local_exit_failed_at -= (
+        CONFIG.grpc_device.local_exit_fail_cooldown_seconds + 1
+    )
+    proxy_tab, _ = await grpc._get_random_channel()
+    assert proxy_tab is not None
+    assert proxy_tab.proxy == CONFIG.custom_proxy
 
 
 async def test_note_captcha_no_geetest_cools_prefix_in_scope(monkeypatch, local_exit):

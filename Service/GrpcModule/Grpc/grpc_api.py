@@ -194,6 +194,8 @@ def _gaia_identity_of(md: MetaDataWrapper | None) -> GaiaRequestIdentity:
 class BiliGrpc:
     #: 池代理「连不上」计数的衰减窗口（秒）：窗口外的失败不再影响出口决策
     _POOL_FAIL_DECAY_WINDOW = 300
+    #: 专线网络层失败时刻（``time.monotonic()``；0 = 从未失败/已过冷却）
+    _local_exit_failed_at: float = 0.0
 
     @property
     def _352_prefer_local_window(self) -> float:
@@ -292,6 +294,7 @@ class BiliGrpc:
 
         self.timeout = 30
         self.latest_352_ts = 0
+        self._local_exit_failed_at = 0.0
 
     @property
     def proxy_id(self):
@@ -304,8 +307,10 @@ class BiliGrpc:
         if not channel:
             proxy, channel = await self._get_random_channel(is_need_channel=True)
             if proxy is None:
+                blocked = await self._local_exit_blocked_reason()
+                detail = f"，{blocked}" if blocked else ""
                 raise GrpcRequestBudgetExhausted(
-                    "无可用出口（池无 gRPC 代理，专线本任务内已失败或正在隔离）",
+                    f"无可用出口（池无 gRPC 代理{detail}）",
                     reason="no_exit",
                 )
         return proxy, channel
@@ -703,20 +708,16 @@ class BiliGrpc:
     async def _local_exit_blocked_reason(self, scope: str | None = None) -> str:
         """专线为什么不能用于本次请求（``""`` = 可用）。
 
-        闸门口径与 HTTP 通道 ``RequestWithProxy._acquire_local_exit`` 一致：
-
-        - 本任务内专线（或它所在的前缀）已经失败过 → 同段换地址没有意义；
-        - 专线前缀在**当前 gRPC 风控域**处于风控冷却（412/352 记在 /64 上）→ 冷却期内不用。
+        - 专线前缀在**当前 gRPC 风控域**处于风控冷却（412/352 记在 /64 上）→ 冷却期内不用；
+          风控冷却优先级高于网络失败冷却；
+        - 专线网络层失败后在 ``local_exit_fail_cooldown_seconds`` 冷却期内 → 快速失败并带剩余
+          秒数；到期自动恢复使用专线（不再按「本任务内已失败」永久排除）；
+        - 0 = 关闭网络失败冷却，立即重试。
         """
         proxy_key = self._local_exit_proxy_key()
         if not proxy_key:
             return "专线未配置（CONFIG.my_ipv6_addr 为空）"
         prefix = proxy_prefix_of(proxy_key)
-        excluded = excluded_proxy_keys()
-        if proxy_key in excluded:
-            return "本任务内专线已失败"
-        if prefix and prefix in {proxy_prefix_of(key) for key in excluded}:
-            return f"本任务内专线前缀 {prefix} 已失败"
         if prefix:
             try:
                 if await proxy_health_store.is_prefix_cooling(prefix, scope):
@@ -727,6 +728,14 @@ class BiliGrpc:
                 self.grpc_api_any_log.debug(
                     f"读取专线前缀冷却状态失败：{type(e).__name__} {e}"
                 )
+        cooldown = max(
+            0, int(CONFIG.grpc_device.local_exit_fail_cooldown_seconds)
+        )
+        failed_at = self._local_exit_failed_at
+        if cooldown > 0 and failed_at > 0:
+            remain = cooldown - (time.monotonic() - failed_at)
+            if remain > 0:
+                return f"专线失败冷却中（剩余 {int(remain)}s）"
         return ""
 
     async def _decide_use_proxy(
@@ -803,8 +812,9 @@ class BiliGrpc:
             return True
         blocked = await self._local_exit_blocked_reason(scope)
         if blocked:
-            # 按「原因」聚合：冷却 / 本任务内失败 / 未配置 各自每分钟最多 1 条
-            decision = _aggregated("grpc_local_exit", blocked)
+            # 按「原因」聚合：冷却时间随秒数变化，去掉括号内剩余秒数保持稳定的聚合 key
+            reason_key = blocked.split("（", 1)[0]
+            decision = _aggregated("grpc_local_exit", reason_key)
             if decision.allowed:
                 self.grpc_api_any_log.warning(
                     f"专线不可用（{blocked}），本次降级到 gRPC 代理池"
@@ -1067,10 +1077,12 @@ class BiliGrpc:
             if proxy_flag:
                 proxy, channel = await self._get_random_channel(scope=grpc_scope)
                 if proxy is None:
-                    # 池里没有可用 gRPC 代理，且专线本任务内已失败 / 正在隔离：
+                    # 池里没有可用 gRPC 代理，且专线正在冷却 / 风控隔离：
                     # 继续硬发只会带着已知坏出口重试，直接快速失败交回调用方。
+                    blocked = await self._local_exit_blocked_reason(grpc_scope)
+                    detail = f"，{blocked}" if blocked else ""
                     raise GrpcRequestBudgetExhausted(
-                        f"{func_name} 无可用出口（池无 gRPC 代理，专线已失败或隔离），"
+                        f"{func_name} 无可用出口（池无 gRPC 代理{detail}），"
                         f"快速失败：url={url} {req_ident} "
                         f"attempt={attempt}/{max_attempts}",
                         attempts=attempt - 1,
@@ -1335,9 +1347,9 @@ class BiliGrpc:
                     # 专线自己也连不上：池子重新给一次机会（不是每次都要等衰减窗口）
                     self._note_pool_grpc_ok()
                 if self._is_local_exit_proxy(proxy):
-                    # 本任务内不再重试专线（下一轮才允许降级到池）；池代理的记账
-                    # 已经在 handle_proxy_request_fail 里做，这里不重复排除网段。
-                    note_failed_proxy(to_proxy_key(proxy.proxy) or "")
+                    # 专线网络层失败：进入可配置冷却，到期自动恢复使用专线（不再整任务永久排除）；
+                    # 池代理的记账已经在 handle_proxy_request_fail 里做，这里不重复排除网段。
+                    self._local_exit_failed_at = time.monotonic()
             except Request352Error as _352_err:
                 if isinstance(_352_err, CaptchaUnresolvableError):
                     # captcha 硬拒绝（code=0 但服务端不下发 geetest）：
@@ -1587,7 +1599,7 @@ class BiliGrpc:
                     )
                     ipv6_proxy_weights += 1
                     if self._is_local_exit_proxy(proxy):
-                        note_failed_proxy(to_proxy_key(proxy.proxy) or "")
+                        self._local_exit_failed_at = time.monotonic()
                 else:
                     real_proxy_weights += 20
                 validate_token = ""
