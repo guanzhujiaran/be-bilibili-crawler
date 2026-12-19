@@ -23,6 +23,7 @@ grpc_dir = os.path.join(current_dir, "Service/GrpcModule/Grpc/GrpcProto")
 sys.path.append(grpc_dir)
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 from CONFIG import settings
+from log.base_log import add_stdout_sink, myfastapi_logger
 from Utils.通用.Common import mask_settings_for_log
 
 print(f"运行 settings:{mask_settings_for_log(settings)}")
@@ -30,18 +31,11 @@ if not settings.SHOW_LOG:
     print(f"日志输出：stdout sink 级别={settings.LOG_LEVEL}")
     # 只移除 loguru 默认的 stderr sink（id=0），其余 sink（含业务文件 sink）保持不动
     logger.remove(0)
-    logger.add(
-        sink=sys.stdout,
-        level=settings.LOG_LEVEL,
-        colorize=True,
-        backtrace=False,
-        diagnose=False,
-    )
+    add_stdout_sink(level=settings.LOG_LEVEL)
 if sys.platform.startswith("windows"):
     asyncio.set_event_loop_policy(
         asyncio.WindowsProactorEventLoopPolicy()  # type: ignore
     )  # 祖传代码不可删，windows必须替换掉selector，不然跑一半就停了
-from log.base_log import myfastapi_logger
 from Utils.推送.PushMe import a_push_error
 from controller.v1.lotttery_database.bili import LotteryData, ScrapyStatus
 from controller.v1.lotttery_database.bili.lottery_statistic import LotteryStatistic

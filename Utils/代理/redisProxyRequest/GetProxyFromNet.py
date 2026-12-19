@@ -21,7 +21,7 @@ from CONFIG import CONFIG, settings
 from log.base_log import sql_log
 from Utils.通用.Common import asyncio_gather
 from Utils.代理.SealedRequests import my_async_httpx as _sealed_httpx
-from Utils.代理.network_loop import bridge_async_iterable
+from Utils.代理.network_loop import bridge_async_iterable, network_loop
 from Utils.代理.数据库操作.SqlAlcheyObj.ProxyModel import ProxyTab
 from Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver import (
     ProxyKeyLookup,
@@ -259,7 +259,19 @@ class MirrorAwareHttpx:
 
         与 ``get()`` 共用镜像候选与超时策略；某个候选读失败就换下一个候选，
         已经 yield 出去的行无法撤回，由调用方的跨源去重兜底。
+
+        显式隔离保护：``curl_cffi.AsyncSession`` 的 socket 回调会挂在创建它的事件循环上，
+        必须在网络 I/O 循环里创建 / 使用 / 关闭。即使该生成器被直接调用，
+        这里也会桥接到网络循环，禁止在主循环里创建 AsyncSession。
         """
+        if network_loop.enabled and not network_loop.is_network_thread():
+            async for line in bridge_async_iterable(
+                lambda: self._iter_lines_on_network(
+                    url, headers=headers, proxies=proxies, timeout=timeout
+                )
+            ):
+                yield line
+            return
         for candidate_url, use_github_proxy in build_source_url_candidates(
             url, proxies
         ):
@@ -1024,6 +1036,40 @@ def parse_proxy_lines(
     return proxies
 
 
+def _proxy_dedup_key(proxy_dict: dict) -> str:
+    """代理去重键口径必须与 ``computed_proxy_str`` 一致（代理 JSON 第一个 value）。"""
+    if not proxy_dict:
+        return ""
+    return str(next(iter(proxy_dict.values()), "") or "")
+
+
+def _extract_round_dedup_inputs(
+    proxies: list[dict],
+) -> tuple[list[dict], list[str]]:
+    """纯 CPU：过滤空项并算出去重键（供 ``asyncio.to_thread`` 调用，不占主循环）。"""
+    valid: list[dict] = []
+    keys: list[str] = []
+    for item in proxies:
+        if not item:
+            continue
+        key = _proxy_dedup_key(item)
+        if not key:
+            continue
+        valid.append(item)
+        keys.append(key)
+    return valid, keys
+
+
+def _extract_proxy_keys_for_lookup(proxy_dicts: list[dict]) -> list[str]:
+    """纯 CPU：把一批代理字典转成批量预筛 key（供 ``asyncio.to_thread`` 调用）。"""
+    keys: list[str] = []
+    for proxy_dict in proxy_dicts:
+        key = to_proxy_key(proxy_dict)
+        if key:
+            keys.append(key)
+    return keys
+
+
 class _RoundDeduper:
     """单轮抓取的跨源去重：优先 Redis SET，Redis 不可用时降级为内存 set。
 
@@ -1076,9 +1122,7 @@ class _RoundDeduper:
     @staticmethod
     def _key_of(proxy_dict: dict) -> str:
         """去重键口径必须与 ``computed_proxy_str`` 一致（代理 JSON 第一个 value）。"""
-        if not proxy_dict:
-            return ""
-        return str(list(proxy_dict.values())[0] or "")
+        return _proxy_dedup_key(proxy_dict)
 
     def _fallback_filter(self, proxies: list[dict]) -> list[dict]:
         if self._fallback is None:
@@ -1094,22 +1138,28 @@ class _RoundDeduper:
             )
 
     async def filter_batch(self, proxies: list[dict]) -> list[dict]:
-        """返回本批中「本轮首次出现」的代理 dict（保持原顺序）。"""
+        """返回本批中「本轮首次出现」的代理 dict（保持原顺序）。
+
+        去重键计算 / 内存降级去重是纯 CPU，整批丢到线程池（``asyncio.to_thread``），
+        主循环只负责 await Redis pipeline 往返。
+        """
         if not proxies:
             return []
         if self._fallback is not None:
-            return self._fallback_filter(proxies)
-        valid = [item for item in proxies if item and self._key_of(item)]
+            return await asyncio.to_thread(self._fallback_filter, proxies)
+        valid, keys = await asyncio.to_thread(_extract_round_dedup_inputs, proxies)
         if not valid:
             return []
         kept: list[dict] = []
         try:
             client = self._get_client()
             for start in range(0, len(valid), self._batch_size):
-                chunk = valid[start : start + self._batch_size]
+                end = start + self._batch_size
+                chunk = valid[start:end]
+                chunk_keys = keys[start:end]
                 async with client.pipeline(transaction=False) as pipe:
-                    for item in chunk:
-                        pipe.sadd(self.key, self._key_of(item))
+                    for key in chunk_keys:
+                        pipe.sadd(self.key, key)
                     pipe.expire(self.key, self._ttl)
                     results = await pipe.execute()
                 added_flags = results[:-1]
@@ -1120,7 +1170,7 @@ class _RoundDeduper:
             return kept
         except Exception as e:  # noqa: BLE001 Redis 故障必须降级，不能让抓取中断
             self._degrade(e)
-            return self._fallback_filter(valid)
+            return await asyncio.to_thread(self._fallback_filter, valid)
 
     async def count(self) -> int:
         """本轮去重后的累计条数（Redis 用 SCARD，不读回成员）。"""
@@ -2559,13 +2609,10 @@ class GetProxyMethods:
         semaphore = asyncio.Semaphore(_INGEST_CONCURRENCY)
         for start in range(0, len(proxy_dicts), _INGEST_CHUNK_SIZE):
             chunk = proxy_dicts[start : start + _INGEST_CHUNK_SIZE]
-            lookup = await SQLHelper.lookup_proxy_keys(
-                [
-                    key
-                    for proxy_dict in chunk
-                    if (key := to_proxy_key(proxy_dict))
-                ]
+            proxy_keys = await asyncio.to_thread(
+                _extract_proxy_keys_for_lookup, chunk
             )
+            lookup = await SQLHelper.lookup_proxy_keys(proxy_keys)
 
             async def _one(
                 proxy_dict: dict, chunk_lookup: ProxyKeyLookup = lookup

@@ -109,6 +109,25 @@ async def test_proxy_response_code_is_returned_as_is(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_expected_upstream_code_is_warning_without_push(monkeypatch) -> None:
+    """可预期上游码（如 -412 风控/限流）按 WARNING 聚合，不刷 ERROR、不推运行异常。"""
+    responses = [
+        {"code": -412, "message": "请求被拦截"},
+        {"code": 0, "data": {"lottery_id": 7}},
+    ]
+    request_mock, push_error, bapi_log = _patch_dependencies(monkeypatch, responses)
+
+    result = await BiliApi.get_lot_notice(business_type=88, business_id=1)
+
+    assert result["code"] == 0
+    assert request_mock.await_count == 2
+    push_error.assert_not_awaited()
+    bapi_log.error.assert_not_called()
+    assert bapi_log.warning.call_count == 1
+    assert "WARNING 可预期上游响应" in bapi_log.warning.call_args.args[0]
+
+
+@pytest.mark.asyncio
 async def test_other_error_code_keeps_old_behaviour(monkeypatch) -> None:
     responses = [{"code": -500, "message": "其他错误"}, {"code": 0, "data": {}}]
     request_mock, push_error, bapi_log = _patch_dependencies(monkeypatch, responses)

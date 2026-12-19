@@ -51,12 +51,32 @@ from Service.LiveLottery.models import (
     PopularRedPacketPanel,
     RedPacketResult,
 )
+from Utils.通用.LogAggregator import LogAggregator, LogDecision
 from Utils.代理.mdoel.ProxyTier import ProxyTier
+from Utils.代理.network_loop import run_on_network_loop
 from Utils.代理.mdoel.RequestConf import RequestConf
 from Utils.代理.redisProxyRequest.RedisRequestProxy import request_with_proxy_internal
 from Utils.加密.wbi加密 import get_wbi_params
 
 T = TypeVar("T")
+
+#: 同类事件日志聚合（-352 / slow 重试 / 房间采集失败）：故障态下防止每房间每条请求刷 WARNING。
+_LOG_AGG = LogAggregator()
+
+
+def _aggregated(*parts: str) -> LogDecision:
+    _LOG_AGG.interval = max(
+        1.0, float(CONFIG.live_lottery.log_aggregate_interval_seconds)
+    )
+    return _LOG_AGG.hit(*parts)
+
+
+def _warn_aggregated(reason: str, line: str) -> None:
+    decision = _aggregated("live_lottery", reason)
+    if decision.allowed:
+        bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+    else:
+        bapi_log.debug(f"{line}（已在窗口内聚合）")
 
 # 出口策略：auto=自建 IPv6 优先，412/隔离时改走 slow 代理池（不降级直连）；
 # ipv6=只走自建 IPv6；direct=只直连；pool=公共代理池
@@ -213,18 +233,31 @@ class LiveLotteryClient:
         path: str,
         params: tuple[tuple[str, Any], ...],
     ) -> dict[str, Any]:
-        """直连（不走任何代理），复用 Cookie 池的 Cookie / UA。"""
+        """直连（不走任何代理），复用 Cookie 池的 Cookie / UA。
+
+        ``curl_cffi.AsyncSession`` 必须在网络 I/O 循环里创建 / 使用 / 关闭：
+        放在主事件循环会把 libcurl multi 的 socket 回调挂到主循环上（event_loop_stall）。
+        """
         _, _, headers = await self._prepare(local_exit_only=False)
-        async with AsyncSession(impersonate="chrome") as session:
-            result = await session.get(
-                f"{BASE_URL}{path}",
-                params=dict(params),
-                headers=headers,
-                timeout=15,
-            )
+        result = await run_on_network_loop(
+            self._direct_get(f"{BASE_URL}{path}", dict(params), headers)
+        )
         if result.status_code != 200:
             raise BiliApiError(result.status_code, f"http {result.status_code}", path)
         return result.json()
+
+    @staticmethod
+    async def _direct_get(
+        url: str, params: dict[str, Any], headers: dict[str, str]
+    ) -> Any:
+        """实际直连请求体：由 ``run_on_network_loop`` 调度到网络循环执行。"""
+        async with AsyncSession(impersonate="chrome") as session:
+            return await session.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=15,
+            )
 
     async def _request_json(
         self,
@@ -287,18 +320,20 @@ class LiveLotteryClient:
                     #   绝不降级直连、不硬穿 risk cooldown。
                     rid_result = str(getattr(error, "rid_result", "") or "") or "-"
                     if bool(getattr(error, "request_level", False)):
-                        bapi_log.warning(
+                        _warn_aggregated(
+                            "352_request_level",
                             f"event=live_lottery_352_request_level path={path} "
                             f"x-rid-result={rid_result} "
-                            f"（请求级签名/参数失败，不换出口、不重试）"
+                            f"（请求级签名/参数失败，不换出口、不重试）",
                         )
                         raise
                     if self._egress_mode == "ipv6":
                         raise
-                    bapi_log.warning(
+                    _warn_aggregated(
+                        "352_exit_switch",
                         f"event=live_lottery_352_exit_switch path={path} "
                         f"x-rid-result={rid_result} "
-                        f"（出口级风控，自建出口 → slow 池换 ip，不降级直连）"
+                        f"（出口级风控，自建出口 → slow 池换 ip，不降级直连）",
                     )
                     response = await self._slow_after_egress_failure(
                         path, params, error
@@ -326,10 +361,11 @@ class LiveLotteryClient:
                         # 能走到这里的 body -352 都是出口/Cookie 级，换 ip 才有意义。
                         if self._egress_mode == "ipv6":
                             raise BiliApiRiskError(-352, str(response), path)
-                        bapi_log.warning(
+                        _warn_aggregated(
+                            "352_exit_switch",
                             f"event=live_lottery_352_exit_switch path={path} "
                             f"source=response_body "
-                            f"（出口级 -352，自建出口 → slow 池换 ip）"
+                            f"（出口级 -352，自建出口 → slow 池换 ip）",
                         )
                         response = await self._slow_after_egress_failure(
                             path, params, None
@@ -365,10 +401,11 @@ class LiveLotteryClient:
         cause: BaseException | None,
     ) -> dict[str, Any]:
         """专线失败后改走 slow 代理池；slow 也不可用则交回爬虫快速跳过。"""
-        bapi_log.warning(
+        _warn_aggregated(
+            "slow_retry",
             f"event=live_lottery_slow_retry path={path} "
             f"cause={type(cause).__name__ if cause else 'code=412'} "
-            f"（不降级直连、不硬穿风控冷却）"
+            f"（不降级直连、不硬穿风控冷却）",
         )
         try:
             return await self._request_by_pool_slow(path, params)
@@ -473,9 +510,10 @@ class LiveLotteryClient:
                     key, "1", cfg.anchor_check_interval_seconds
                 )
             except Exception as error:  # noqa: BLE001
-                bapi_log.warning(
+                _warn_aggregated(
+                    "anchor_throttle_failed",
                     f"event=live_anchor_throttle_failed room={room_id} "
-                    f"error={type(error).__name__}: {error}（降级为不节流）"
+                    f"error={type(error).__name__}: {error}（降级为不节流）",
                 )
         return await self._fetch_optional(
             PATH_ANCHOR_CHECK,
@@ -534,10 +572,11 @@ class LiveLotteryClient:
             raise
         except (BiliApiError, Request352Error, RequestKnownError, asyncio.TimeoutError) as error:
             anchor_failed = True
-            bapi_log.warning(
+            _warn_aggregated(
+                "snapshot_anchor_failed",
                 f"event=live_snapshot_anchor_failed room={room_id} "
                 f"error={type(error).__name__}: {error}"
-                f"（Anchor/Check 为可选项，继续采集 Web）"
+                f"（Anchor/Check 为可选项，继续采集 Web）",
             )
         web: LotterySnapshot | None = None
         web_failed = False
@@ -547,10 +586,11 @@ class LiveLotteryClient:
             raise
         except (BiliApiError, Request352Error, RequestKnownError, asyncio.TimeoutError) as error:
             web_failed = True
-            bapi_log.warning(
+            _warn_aggregated(
+                "snapshot_web_failed",
                 f"event=live_snapshot_web_failed room={room_id} "
                 f"error={type(error).__name__}: {error}"
-                f"（保留已采集的 Anchor 结果）"
+                f"（保留已采集的 Anchor 结果）",
             )
         if anchor_failed and web_failed:
             raise BiliApiError(-1, "Anchor/Check 与 Web 采集均失败", "collect_snapshot")

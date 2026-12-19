@@ -31,7 +31,7 @@ from Service.opus新版官方抽奖.预约抽奖.db.sqlHelper import bili_reserv
 from Utils.通用.Common import sem_gen, asyncio_gather
 from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 from Utils.通用.Tool import format_duration
-from Utils.推送.PushMe import a_push_error
+from Utils.推送.PushMe import PushSubject, a_push_error
 from Utils.通用.LogAggregator import LogAggregator
 from bili_common.core.log_mask import (
     format_full_response,
@@ -45,6 +45,9 @@ from bili_common.core.log_mask import (
 #: （2026-12-03：41 分钟 27,567 条 WARNING）。这里只计数，每个聚合窗口
 #: （默认 1 小时）汇总 1 条 WARNING，明细降 debug。
 _module_item_null_agg = LogAggregator(interval=3600.0)
+#: 接口响应解析/数据异常类告警推送节流：降级为 [w] 后不再走失败主题聚合，
+#: 需要在推送点自己限频（同一类异常窗口内只推一次，明细仍写本地日志）。
+_interface_alert_push_agg = LogAggregator(interval=60.0)
 _module_item_null_count = 0
 
 
@@ -429,13 +432,23 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
             )
             if full_response_log_enabled():
                 self.log.debug(f"解析动态详情出错（完整 dynData）：{format_full_response(dynData)}")
-            await a_push_error(
-                subject="运行异常",
-                content=(
-                    f"解析动态详情出错：{type(e).__name__}: {e}\n"
-                    f"响应摘要：{response_brief(dynData)}"
-                ),
+            alert_decision = _interface_alert_push_agg.hit(
+                "dynamic_detail_parse_error", type(e).__name__
             )
+            if alert_decision.allowed:
+                await a_push_error(
+                    subject="接口告警",
+                    content=(
+                        f"解析动态详情出错（等级=WARNING）：{type(e).__name__}: {e}\n"
+                        f"响应摘要：{response_brief(dynData)}"
+                        f"\nsuppressed={alert_decision.suppressed}"
+                    ),
+                    topic=PushSubject.WARNING,
+                )
+            else:
+                self.log.debug(
+                    f"解析动态详情告警推送已聚合（窗口内 suppressed={alert_decision.suppressed}）"
+                )
             return 0, 0, 0, self._timeshift(0)
 
     async def _finish_single_detail(
@@ -848,7 +861,11 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
             "（scripts/database/sync_lottery_from_prod），或确认抽奖 / 代理链路是否正常"
         )
         self.log.error(message)
-        await a_push_error(subject="运行异常", content=f"GET_DYN：{message}")
+        await a_push_error(
+            subject="接口告警",
+            content=f"GET_DYN（等级=WARNING）：{message}",
+            topic=PushSubject.WARNING,
+        )
         return None
 
     async def main(self):

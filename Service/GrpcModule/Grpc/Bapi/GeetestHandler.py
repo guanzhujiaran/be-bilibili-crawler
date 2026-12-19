@@ -57,11 +57,25 @@ from Utils.代理.redisProxyRequest.RedisRequestProxy import request_with_proxy_
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     CaptchaUnresolvableError,
 )
+from Utils.通用.LogAggregator import LogAggregator, LogDecision
 from Utils.GrpcUtils.极验.models.captcha_models import (
     GaiaRequestIdentity,
     GaiaRequestSnapshot,
     GeetestRegInfo,
 )
+
+#: 故障态日志聚合：极验风暴时同一事件每个窗口只放行 1 条 WARNING，
+#: 其余降 debug，并在放行那条上带 suppressed 计数（不能把关键告警和累计次数一起丢掉）。
+_LOG_AGG = LogAggregator()
+
+
+def _aggregated(*parts: str) -> LogDecision:
+    """按 ``(scope, reason...)`` 聚合的一次判定（间隔取 ``CONFIG.gaia_register``）。"""
+    _LOG_AGG.interval = max(
+        1.0, float(CONFIG.gaia_register.log_aggregate_interval_seconds)
+    )
+    return _LOG_AGG.hit(*parts)
+
 
 #: 默认 h5 UA（调用方不传 UA 时的兜底，与历史默认值保持一致）
 _DEFAULT_H5_UA = (
@@ -453,8 +467,12 @@ def _log_outcome(
     )
     if ok:
         bapi_log.info(line)
+        return
+    decision = _aggregated(event, "fail", str(code), str(message)[:64])
+    if decision.allowed:
+        bapi_log.warning(f"{line} suppressed={decision.suppressed}")
     else:
-        bapi_log.warning(line)
+        bapi_log.debug(f"{line}（已在窗口内聚合）")
 
 
 def _identity_of(
@@ -509,20 +527,31 @@ async def get_geetest_reg_info(
     if CONFIG.gaia_register.voucher_single_use:
         if _voucher_consumed(v_voucher):
             # 已收到过响应 = 服务端已消费，再发一次必然 100000：直接跳过，别刷日志
-            bapi_log.warning(
-                f"event=gaia_register_skip reason=voucher_used voucher={_log_prefix(v_voucher)} "
+            decision = _aggregated("gaia_register_skip", "voucher_used")
+            line = (
+                f"event=gaia_register_skip reason=voucher_used "
+                f"voucher={_log_prefix(v_voucher)} "
                 f"version={resolved.version or '-'} exit={mask_text(exit_key)}"
             )
+            if decision.allowed:
+                bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+            else:
+                bapi_log.debug(f"{line}（已在窗口内聚合）")
             _log_captcha_stats_if_due()
             return False
         tried = _voucher_attempts(v_voucher)
         if tried >= max_attempts:
             # 网络层失败允许重试一次，但不能无限重放同一张 voucher
-            bapi_log.warning(
+            decision = _aggregated("gaia_register_skip", "voucher_attempts_exhausted")
+            line = (
                 f"event=gaia_register_skip reason=voucher_attempts_exhausted "
                 f"voucher={_log_prefix(v_voucher)} tried={tried}/{max_attempts} "
                 f"version={resolved.version or '-'} exit={mask_text(exit_key)}"
             )
+            if decision.allowed:
+                bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+            else:
+                bapi_log.debug(f"{line}（已在窗口内聚合）")
             _log_captcha_stats_if_due()
             return False
         _note_voucher_attempt(v_voucher)
@@ -542,12 +571,17 @@ async def get_geetest_reg_info(
         # 不标记 used，下一次尝试（受 voucher_max_attempts 约束）可以重发同一张。
         exit_stats.network_error += 1
         device_stats.unavailable += 1
-        bapi_log.warning(
+        decision = _aggregated("gaia_register", "network_error", type(net_err).__name__)
+        line = (
             f"event=gaia_register_network_error voucher={_log_prefix(v_voucher)} "
             f"exit={mask_text(exit_key)} attempts={_voucher_attempts(v_voucher)}/{max_attempts} "
             f"err={type(net_err).__name__}: {net_err}"
             f"（未收到响应，允许重试同一 voucher）"
         )
+        if decision.allowed:
+            bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+        else:
+            bapi_log.debug(f"{line}（已在窗口内聚合）")
         _log_captcha_stats_if_due()
         raise
     # 收到响应 = voucher 已被服务端消费，之后同 voucher 不再发送
@@ -575,7 +609,8 @@ async def get_geetest_reg_info(
         # 统计单独归类为 captcha_unresolvable，并且**不重试同一 voucher**（已按响应消费）。
         exit_stats.unresolvable += 1
         device_stats.unresolvable += 1
-        bapi_log.warning(
+        decision = _aggregated("gaia_register", "no_geetest")
+        line = (
             f"event=gaia_register_no_geetest captcha_unresolvable=True "
             f"该风控无法通过 captcha 解除：voucher={_log_prefix(v_voucher)} "
             f"code={code} msg={message} exit={mask_text(exit_key)} "
@@ -583,16 +618,25 @@ async def get_geetest_reg_info(
             f"exit_unresolvable_total={exit_stats.unresolvable} "
             f"device_unresolvable_total={device_stats.unresolvable}"
         )
+        if decision.allowed:
+            bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+        else:
+            bapi_log.debug(f"{line}（已在窗口内聚合）")
         if on_exit_unavailable is not None:
             try:
                 # 只冷却出口（阶梯）；设备是否剔除由调用方按「多出口前缀命中」判定
                 await on_exit_unavailable(request_conf.pinned_proxy or "")
             except Exception as hook_err:  # noqa: BLE001 冷却失败不能挡住硬拒绝
-                bapi_log.warning(
+                hook_decision = _aggregated("gaia_register", "no_geetest_hook_failed")
+                hook_line = (
                     f"event=gaia_register_no_geetest_hook_failed "
                     f"exit={mask_text(exit_key)} "
                     f"err={type(hook_err).__name__}: {hook_err}"
                 )
+                if hook_decision.allowed:
+                    bapi_log.warning(f"{hook_line} suppressed={hook_decision.suppressed}")
+                else:
+                    bapi_log.debug(f"{hook_line}（已在窗口内聚合）")
         _log_captcha_stats_if_due()
         raise CaptchaUnresolvableError(
             f"gaia register 硬拒绝（code=0 但无 geetest）："

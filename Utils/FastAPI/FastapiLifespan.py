@@ -4,6 +4,7 @@ import gc
 import re
 import socket
 import time
+from dataclasses import dataclass
 
 from fastapi import FastAPI
 import httpx
@@ -57,6 +58,89 @@ class _StageMarker:
         self._last = now
 
 
+@dataclass(frozen=True, slots=True)
+class _GcMaintenanceStats:
+    """一次低频 GC 维护的结果（仅供日志观测）。"""
+
+    collect_generation: int
+    collect_elapsed: float
+    freeze_elapsed: float
+    frozen_objects: int
+    total_frozen: int
+    threshold: tuple[int, int, int]
+    gen2_collections: int
+
+
+def _gc_maintenance_once(
+    *, collect_generation: int, do_freeze: bool = True
+) -> _GcMaintenanceStats:
+    """执行一次低频 GC 维护：先手动 collect，再 freeze，并测量各阶段耗时。
+
+    - 先 collect 再 freeze：避免把本轮新产生的循环垃圾一起挪进永久代；
+    - freeze 把当前仍然存活的对象移到永久代，后续全量回收只扫描「上次 freeze 之后」
+      新分配且存活的对象，单次 gen2 停顿不再随运行时长线性增长；
+    - 不能简单关闭 GC：关闭后循环引用永远不回收，内存会持续上涨。
+    """
+    collect_elapsed = 0.0
+    if collect_generation >= 0:
+        started = time.monotonic()
+        gc.collect(collect_generation)
+        collect_elapsed = time.monotonic() - started
+    freeze_elapsed = 0.0
+    before_frozen = gc.get_freeze_count()
+    if do_freeze:
+        started = time.monotonic()
+        gc.freeze()
+        freeze_elapsed = time.monotonic() - started
+    after_frozen = gc.get_freeze_count()
+    stats = gc.get_stats()
+    gen2_collections = (
+        int(stats[2].get("collections", 0)) if len(stats) > 2 else -1
+    )
+    return _GcMaintenanceStats(
+        collect_generation=collect_generation,
+        collect_elapsed=collect_elapsed,
+        freeze_elapsed=freeze_elapsed,
+        frozen_objects=after_frozen - before_frozen,
+        total_frozen=after_frozen,
+        threshold=gc.get_threshold(),
+        gen2_collections=gen2_collections,
+    )
+
+
+async def _gc_maintenance_loop() -> None:
+    """低频 GC 维护协程：周期性 collect + freeze（见 ``CONFIG.loop_monitor``）。"""
+    cfg = CONFIG.loop_monitor
+    interval = max(10.0, float(cfg.gc_maintenance_interval_seconds))
+    collect_generation = int(cfg.gc_maintenance_collect_generation)
+    while True:
+        await asyncio.sleep(interval)
+        stats = _gc_maintenance_once(
+            collect_generation=collect_generation,
+            do_freeze=True,
+        )
+        line = (
+            f"event=gc_maintenance collect_gen={stats.collect_generation} "
+            f"collect_elapsed={stats.collect_elapsed:.3f}s "
+            f"freeze_elapsed={stats.freeze_elapsed:.3f}s "
+            f"frozen_objects={stats.frozen_objects} "
+            f"total_frozen={stats.total_frozen} "
+            f"threshold={stats.threshold} "
+            f"gen2_collections={stats.gen2_collections}"
+        )
+        if (
+            stats.collect_elapsed >= cfg.gc_pause_threshold
+            or stats.freeze_elapsed >= cfg.gc_pause_threshold
+        ):
+            # 低频维护但必须 WARNING 可见（线上 LOG_LEVEL=WARNING，INFO 不落盘）：
+            # 用于确认 gen2 单次停顿是否仍在 0.2s 目标内。
+            myfastapi_logger.warning(
+                f"{line} （本轮维护耗时达到 gc_pause_threshold）"
+            )
+        else:
+            myfastapi_logger.warning(line)
+
+
 def _apply_gc_tuning() -> None:
     """启动完成后的 GC 调优（``CONFIG.loop_monitor``），并落一行改前/改后对照。
 
@@ -65,8 +149,11 @@ def _apply_gc_tuning() -> None:
     移到「永久代」后，后续 gen2 只扫运行期动态对象，单次回收耗时显著下降。
     代价：启动期已经形成的循环垃圾会被永久保留（一次性、可接受）。
 
-    gen2 阈值默认从解释器的 10 调到 50（由 ``LOOP_MONITOR__GC_GEN2_THRESHOLD`` 覆盖），
-    把全量回收频率降到 1/5；gen0 / gen1 不传时保持解释器默认。
+    gen2 阈值默认从解释器的 10 调到 200（由 ``LOOP_MONITOR__GC_GEN2_THRESHOLD`` 覆盖），
+    把全量回收频率进一步降低；启动期之后由 :func:`_gc_maintenance_loop` 每隔
+    ``LOOP_MONITOR__GC_MAINTENANCE_INTERVAL_SECONDS`` 秒做一次
+    ``gc.collect + gc.freeze``，把运行期长期存活对象移出扫描集合，控制单次 gen2 停顿。
+    gen0 / gen1 不传时保持解释器默认。
     """
     cfg = CONFIG.loop_monitor
     before_threshold = gc.get_threshold()
@@ -228,6 +315,8 @@ async def life_span(app: FastAPI):
     # 启动完成、模块 / 类 / 函数等对象已经稳定：把它们移出 GC 扫描集合，
     # 并（按需）放缓 gen2 全量回收，降低「分配内存时触发 gen2 GC」造成的事件循环停顿。
     _apply_gc_tuning()
+    if CONFIG.loop_monitor.gc_periodic_maintenance_enabled:
+        back_ground_tasks.append(asyncio.create_task(_gc_maintenance_loop()))
     yield
     myfastapi_logger.info("正在取消其他服务")
     # 这里 elapsed 就是「服务已运行多久」（上一个里程碑是 startup_done），不是卡顿

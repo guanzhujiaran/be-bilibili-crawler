@@ -22,19 +22,14 @@ else:
 
     uvloop.install()
 from CONFIG import settings
+from log.base_log import add_stdout_sink
 
 # 与 main.py 对齐：SHOW_LOG=0 时把 stdout sink 的级别交给 LOG_LEVEL，业务文件 sink 保持不变。
 # （原先这里依赖已被删除的 Utils.argParse.parse()，导致该入口一启动就 ModuleNotFoundError）
 if not settings.SHOW_LOG:
     # 只移除 loguru 默认的 stderr sink（id=0），其余 sink（含业务文件 sink）保持不动
     logger.remove(0)
-    logger.add(
-        sink=sys.stdout,
-        level=settings.LOG_LEVEL,
-        colorize=True,
-        backtrace=False,
-        diagnose=False,
-    )
+    add_stdout_sink(level=settings.LOG_LEVEL)
     print(f"日志输出：stdout sink 级别={settings.LOG_LEVEL}（本地文件 sink 保持不变）")
 print(
     f"MQ / RPC 消费服务启动：SERVICE_ROLE={settings.SERVICE_ROLE.value}（端口 23334）"

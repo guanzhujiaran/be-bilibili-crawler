@@ -25,7 +25,8 @@ from Service.GetOthersLotDyn.Sql.sql_helper import SqlHelper
 from Service.GrpcModule.Grpc.Bapi.BiliApi import get_space_dynamic_req_with_proxy
 from Utils.通用.Common import asyncio_gather
 from Utils.通用.Tool import format_duration
-from Utils.推送.PushMe import a_push_error
+from Utils.推送.PushMe import PushSubject, a_push_error
+from Utils.通用.LogAggregator import LogAggregator
 from Utils.代理.mdoel.RequestConf import RequestConf
 from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
@@ -41,6 +42,9 @@ BAPI = methods()
 
 # 默认是否使用可用代理
 _is_use_available_proxy = True
+
+#: 接口响应异常（如缺少 offset）告警推送的窗口节流：降级为 [w] 后不再走失败聚合。
+_space_response_alert_agg = LogAggregator(interval=60.0)
 
 
 def _is_pinned_dynamic(card_dict: dict) -> bool:
@@ -273,21 +277,30 @@ class BiliSpaceUserItem:
                 code = dyreq_dict.get("code")
                 msg = dyreq_dict.get("message")
                 if code != 0:
-                    get_others_lot_log.error(
-                        f"获取用户uid={self.uid}空间动态失败，offset={cur_offset}，code={code}，msg={msg}"
-                    )
-                    await a_push_error(
-                        subject="运行异常",
-                        content=f"GetOthersLotDyn\n获取用户uid={self.uid}空间动态失败，offset={cur_offset}，code={code}，msg={msg}",
-                    )
-                    if code == 4101128:
+                    # 账号被封禁 / 隐私设置 / 拒绝访问属「调用方不可修正」的预期响应，
+                    # 按 WARNING 记录且不推「运行异常」；其余业务码仍按 ERROR + 推送。
+                    expected = code in (4101128, 4101129)
+                    if expected:
+                        get_others_lot_log.warning(
+                            f"获取用户uid={self.uid}空间动态未获取（预期业务码），"
+                            f"offset={cur_offset}，code={code}，msg={msg}"
+                        )
+                    else:
                         get_others_lot_log.error(
+                            f"获取用户uid={self.uid}空间动态失败，offset={cur_offset}，code={code}，msg={msg}"
+                        )
+                        await a_push_error(
+                            subject="运行异常",
+                            content=f"GetOthersLotDyn\n获取用户uid={self.uid}空间动态失败，offset={cur_offset}，code={code}，msg={msg}",
+                        )
+                    if code == 4101128:
+                        get_others_lot_log.warning(
                             f"用户uid={self.uid}空间动态异常（可能账号被封禁或隐私设置），等待30秒后重试，msg={msg}"
                         )
                         await asyncio.sleep(30)
                         continue
                     if code == 4101129:
-                        get_others_lot_log.error(
+                        get_others_lot_log.warning(
                             f"用户uid={self.uid}空间动态请求被拒绝（code=4101129），停止获取，msg={msg}"
                         )
                         break
@@ -348,7 +361,7 @@ class BiliSpaceUserItem:
                 offset_str = dyreq_data.get("offset")
                 cur_offset = int(offset_str if offset_str else "0")
             else:
-                get_others_lot_log.error(
+                get_others_lot_log.warning(
                     f"获取用户uid={self.uid}空间动态失败：响应中缺少offset字段，"
                     f"offset={cur_offset} resp={response_brief(dyreq_dict)}"
                 )
@@ -356,13 +369,23 @@ class BiliSpaceUserItem:
                     get_others_lot_log.debug(
                         f"uid={self.uid} 空间动态完整响应：{format_full_response(dyreq_dict)}"
                     )
-                await a_push_error(
-                    subject="运行异常",
-                    content=(
-                        f"GetOthersLotDyn\n获取用户uid={self.uid}空间动态失败：响应中缺少offset字段，"
-                        f"offset={cur_offset}\n响应摘要：{response_brief(dyreq_dict)}"
-                    ),
+                alert_decision = _space_response_alert_agg.hit(
+                    "space_dynamic_missing_offset", "响应缺少offset字段"
                 )
+                if alert_decision.allowed:
+                    await a_push_error(
+                        subject="接口告警",
+                        content=(
+                            f"GetOthersLotDyn（等级=WARNING）\n获取用户uid={self.uid}空间动态失败：响应中缺少offset字段，"
+                            f"offset={cur_offset}\n响应摘要：{response_brief(dyreq_dict)}"
+                            f"\nsuppressed={alert_decision.suppressed}"
+                        ),
+                        topic=PushSubject.WARNING,
+                    )
+                else:
+                    get_others_lot_log.debug(
+                        f"空间动态缺 offset 告警推送已聚合（窗口内 suppressed={alert_decision.suppressed}）"
+                    )
                 break
             self.offset = cur_offset
             if not secondRound:  # 第二轮获取动态，不更新数据库

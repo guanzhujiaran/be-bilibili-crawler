@@ -91,6 +91,21 @@ class CrawlerRuntimeConfig(BaseModel):
     # 是否打印超时 / 抓取异常日志（默认只记超时以外的异常，减少噪音）
     log_timeout_error: bool = False
     log_error: bool = True
+    # ===== 接口报错日志分级 / 聚合（避免频繁报错不重要内容）=====
+    # 抓取失败按原因（no_proxy / budget_exhausted / risk_control / network /
+    # timeout / unknown）分级：默认只有 unknown 按 ERROR + 堆栈记录；其余属
+    # 可恢复的外部/通道失败，按 WARNING 单行记录，并在窗口内去重聚合。
+    # env 覆盖：CRAWLER_RUNTIME__FAILURE_LOG_ERROR_REASONS='["unknown"]'
+    failure_log_error_reasons: list[str] = Field(
+        default_factory=lambda: ["unknown"],
+        description="抓取失败哪些 reason 按 ERROR + 堆栈记录（其余 reason 按 WARNING 单行聚合）："
+        "默认仅 unknown（疑似代码/未知异常）；可加入 risk_control 等调整口径",
+    )
+    failure_log_aggregate_interval_seconds: float = Field(
+        default=60.0,
+        description="同一爬虫同一失败原因 + 异常类型的日志聚合间隔（秒）：窗口内只打 1 条，"
+        "其余降 debug 并带 suppressed；0 = 不聚合（每条都按对应等级记录）",
+    )
     # 任务失败后的等待时间（秒）
     worker_error_delay: int = 300
     # ===== 失败任务的「延迟重入队」=====
@@ -478,6 +493,11 @@ class LiveLotteryConfig(BaseModel):
         default=120,
         ge=30,
         description="开奖后记录在「进行中」视图保留的秒数，供前端展示结果（前端 30 秒后移除卡片）。",
+    )
+    log_aggregate_interval_seconds: float = Field(
+        default=60.0,
+        description="直播抽奖同类事件（-352 换出口 / slow 重试 / 房间采集失败）的日志聚合间隔（秒）："
+        "同一事件每个窗口只打 1 条 WARNING 并带 suppressed，明细降 debug",
     )
 
 
@@ -1201,6 +1221,12 @@ class GaiaRegisterConfig(BaseModel):
         description="按出口的 captcha 统计（no_geetest / register / token 成功失败）"
         "输出 WARNING 汇总的最小间隔（秒，0 = 每个事件都输出）",
     )
+    log_aggregate_interval_seconds: float = Field(
+        default=60.0,
+        description="gaia register / validate 同类告警的日志聚合间隔（秒）："
+        "验证码风暴期间同一事件每个窗口只打 1 条 WARNING，被抑制条数带 suppressed 输出，"
+        "明细降 debug（与 grpc 侧 log_aggregate_interval_seconds 同口径）",
+    )
     voucher_log_prefix_len: int = Field(
         default=12, description="日志里 voucher 保留的前缀长度（完整值不落盘）"
     )
@@ -1267,9 +1293,27 @@ class LoopMonitorConfig(BaseModel):
         default=0, description="GC gen1 阈值；<=0 保持解释器默认（10）"
     )
     gc_gen2_threshold: int = Field(
-        default=50,
-        description="GC gen2 阈值（默认 10 → 50，gen2 全量回收频率降为 1/5）；"
-        "<=0 保持解释器默认。配合 gc.freeze 使用，避免每次全量回收扫描启动期对象",
+        default=200,
+        description="GC gen2 阈值（默认 10 → 200，gen2 全量回收频率进一步降低）；"
+        "<=0 保持解释器默认。配合启动 / 周期性 gc.freeze 使用，"
+        "避免每次全量回收扫描长期存活对象（2026-12 治理：单次 gen2 停顿目标 <=0.2s）",
+    )
+    gc_periodic_maintenance_enabled: bool = Field(
+        default=True,
+        description="是否启动低频 GC 维护任务（见 FastapiLifespan._gc_maintenance_loop）："
+        "周期性执行 gc.collect + gc.freeze，把运行期长期存活对象移出扫描集合，"
+        "避免 gen2 停顿随进程运行时长增长；0 / false 可关闭回滚",
+    )
+    gc_maintenance_interval_seconds: float = Field(
+        default=300.0,
+        description="低频 GC 维护任务的间隔（秒）：默认 300s 一次；"
+        "间隔太小会频繁 freeze，太大则单次 gen2 扫描集合变大",
+    )
+    gc_maintenance_collect_generation: int = Field(
+        default=2,
+        description="GC 维护任务 freeze 前手动 collect 的世代（2=全量回收，"
+        "0/1=只回收年轻代；-1=不手动 collect 只 freeze）。先回收再 freeze 可避免把"
+        "本轮新产生的循环垃圾永久保留",
     )
     faulthandler_enabled: bool = Field(
         default=False,

@@ -22,7 +22,7 @@ import fastapi_cdn_host
 import traceback
 import time
 from CONFIG import settings
-from log.base_log import myfastapi_logger
+from log.base_log import add_stdout_sink, myfastapi_logger
 from Utils.推送.PushMe import a_push_error
 from Utils.通用.Common import mask_settings_for_log
 from Utils.FastAPI.FastapiLifespan import life_span
@@ -54,13 +54,7 @@ if not settings.SHOW_LOG:
     logger.remove(0)
     # backtrace/diagnose 关闭：堆栈只保留「调用链 + 异常本身」，
     # 不再打印每一帧的局部变量值（loguru 默认开启会产生大量冗余信息）。
-    logger.add(
-        sink=sys.stdout,
-        level=settings.LOG_LEVEL,
-        colorize=True,
-        backtrace=False,
-        diagnose=False,
-    )
+    add_stdout_sink(level=settings.LOG_LEVEL)
     # 用 print 而非 logger：该自述信息需要在任何 LOG_LEVEL 下都可见（与 dev_env_main.py 一致）
     print(f"日志输出：stdout sink 级别={settings.LOG_LEVEL}（本地文件 sink 保持不变）")
 

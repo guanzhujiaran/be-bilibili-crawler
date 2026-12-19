@@ -164,7 +164,11 @@ def test_monitor_reads_config_defaults():
     assert cfg.gc_observe is True
     assert cfg.gc_pause_threshold == 0.1
     assert cfg.gc_freeze_on_startup is True
-    assert cfg.gc_gen2_threshold == 50
+    # 2026-12 事件循环卡顿治理：gen2 阈值由 50 调到 200，并新增低频 GC 维护任务
+    assert cfg.gc_gen2_threshold == 200
+    assert cfg.gc_periodic_maintenance_enabled is True
+    assert cfg.gc_maintenance_interval_seconds == 300.0
+    assert cfg.gc_maintenance_collect_generation == 2
 
 
 @pytest.mark.asyncio

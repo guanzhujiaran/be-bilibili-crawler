@@ -122,7 +122,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
             await self._advance_cursor(self.redis_helper.RedisMap.dyn_rid, rid)
             return WorkerStatus.complete
         else:
-            self.log.error(f"origin dyn data: {data} \n获取动态时间失败！")
+            self.log.warning(f"origin dyn data: {data} \n获取动态时间失败！")
             return WorkerStatus.nullData
 
     async def solve_reserve_data(
@@ -139,13 +139,15 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                     self._cur_stop_times += 1
                     self.latest_ts = stime
             else:
-                self.log.error(f"business_id：{data} 获取预约时间失败：{reserve_resp}")
+                self.log.warning(
+                    f"business_id：{data} 获取预约时间失败：{reserve_resp}"
+                )
             await self._advance_cursor(
                 self.redis_helper.RedisMap.reserve_sid, reserve_sid_int
             )
             return WorkerStatus.complete
         else:
-            self.log.error(
+            self.log.warning(
                 f"origin lottery_notice data：{data}"
                 f"\nlottery notice api data: {reserve_resp}"
                 f"\ninput params: {reserve_sid}"

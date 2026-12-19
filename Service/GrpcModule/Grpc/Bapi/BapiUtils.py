@@ -18,6 +18,7 @@ from Service.GrpcModule.Models.CustomRequestErrorModel import (
     RequestProxyUnavailableError,
 )
 from Service.GrpcModule.Grpc.Bapi.Constants import APP_KEY, APP_SEC
+from Utils.通用.LogAggregator import LogAggregator, LogDecision
 from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.RequestConf import RequestConf, RequestRetryPolicy
 from Utils.代理.mdoel.request_context import (
@@ -70,6 +71,16 @@ _KNOWN_ERRORS = (
 
 #: 普通异常（接口 -500 等业务错误）的重试次数
 _DEFAULT_MAX_ERROR_RETRIES = 3
+
+#: 故障态日志聚合：代理池抖动 / 死代理 / 验证码不可用时同一原因每个窗口只打 1 条，
+#: 被抑制条数带 suppressed 输出，明细降 debug（与 grpc_api._aggregated 同口径）。
+_LOG_AGG = LogAggregator()
+
+
+def _aggregated(*parts: str) -> LogDecision:
+    """按 ``(scope, reason...)`` 聚合的一次判定（间隔取 ``CONFIG.grpc_device``）。"""
+    _LOG_AGG.interval = max(1.0, float(CONFIG.grpc_device.log_aggregate_interval_seconds))
+    return _LOG_AGG.hit(*parts)
 
 
 def _extract_request_conf(*args, **kwargs) -> RequestConf | None:
@@ -160,7 +171,11 @@ def request_wrapper(
                         attempts=known_error_retry_count,
                     )
                     await report_pool_failure("墙钟预算耗尽（尝试前）", exhausted)
-                    bapi_log.error(str(exhausted))
+                    decision = _aggregated("bapi_budget", "exhausted_before_attempt", fn.__name__)
+                    if decision.allowed:
+                        bapi_log.warning(f"{exhausted} suppressed={decision.suppressed}")
+                    else:
+                        bapi_log.debug(f"{exhausted}（已在窗口内聚合）")
                     raise exhausted
                 # 把本次尝试的剩余预算传给请求层：单次请求超时按它封顶，
                 # 避免 15s 的 curl 超时把 10s 的总预算整个吃掉。
@@ -173,10 +188,15 @@ def request_wrapper(
                 try:
                     resp_dict = await fn(*args, **kwargs)
                     if known_error_retry_count:
-                        bapi_log.warning(
+                        decision = _aggregated("bapi_retry", "success_after_retry", fn.__name__)
+                        line = (
                             f"方法：【{fn.__name__}】 在 {known_error_retry_count} 次可忽略错误重试后成功"
                             f"（tier={effective_tier.value}，累计等待 {waited_seconds:.1f}s）"
                         )
+                        if decision.allowed:
+                            bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                        else:
+                            bapi_log.debug(f"{line}（已在窗口内聚合）")
                     return resp_dict
                 except CaptchaUnresolvableError:
                     # captcha 硬拒绝（code=0 但不下发 geetest）：重试同一 voucher /
@@ -196,11 +216,16 @@ def request_wrapper(
                     # 这类失败不是「等一等就好」，让慢档预算去等纯属浪费 180~250s。
                     dead_switch_count += 1
                     if dead_switch_count % log_interval == 1:
-                        bapi_log.warning(
+                        decision = _aggregated("bapi_retry", "dead_proxy", fn.__name__)
+                        line = (
                             f"方法：【{fn.__name__}】 代理返回不可用响应体，已摘除并换代理"
                             f"（第 {dead_switch_count}/{max_dead_switches} 次，"
                             f"tier={effective_tier.value}）：{_describe(dead_err)}"
                         )
+                        if decision.allowed:
+                            bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                        else:
+                            bapi_log.debug(f"{line}（已在窗口内聚合）")
                     if dead_switch_count > max_dead_switches:
                         # 连续换满 N 条都是非 JSON：不是个别坏代理，而是池子整体不可用，
                         # 按池级失败收敛（触发熔断计数），避免继续空转
@@ -213,7 +238,13 @@ def request_wrapper(
                         await report_pool_failure(
                             f"连续 {dead_switch_count} 条死代理", exhausted
                         )
-                        bapi_log.error(str(exhausted))
+                        decision = _aggregated(
+                            "bapi_budget", "dead_proxy_exhausted", fn.__name__
+                        )
+                        if decision.allowed:
+                            bapi_log.warning(f"{exhausted} suppressed={decision.suppressed}")
+                        else:
+                            bapi_log.debug(f"{exhausted}（已在窗口内聚合）")
                         raise exhausted from dead_err
                     continue
                 except _KNOWN_ERRORS as known_err:
@@ -235,13 +266,25 @@ def request_wrapper(
                         await report_pool_failure(
                             f"fail-fast：通道冷却中（剩余 {remain}s）", exhausted
                         )
-                        bapi_log.warning(str(exhausted))
+                        decision = _aggregated(
+                            "bapi_retry", "fail_fast", fn.__name__
+                        )
+                        if decision.allowed:
+                            bapi_log.warning(f"{exhausted} suppressed={decision.suppressed}")
+                        else:
+                            bapi_log.debug(f"{exhausted}（已在窗口内聚合）")
                         raise exhausted from known_err
                     known_error_retry_count += 1
                     delay = policy.delay_for(known_error_retry_count)
                     elapsed_seconds = time.monotonic() - started_monotonic
                     if known_error_retry_count % log_interval == 1:
-                        bapi_log.warning(
+                        decision = _aggregated(
+                            "bapi_retry",
+                            "known_error",
+                            fn.__name__,
+                            type(known_err).__name__,
+                        )
+                        line = (
                             f"方法：【{fn.__name__}】 遇到可忽略错误"
                             f"（{_describe(known_err)}），tier={effective_tier.value}，"
                             f"已重试 {known_error_retry_count} 次"
@@ -251,6 +294,10 @@ def request_wrapper(
                             f"墙钟 {policy.max_elapsed_seconds or '不限'}s，"
                             f"已等待 {waited_seconds:.1f}s / 已耗时 {elapsed_seconds:.1f}s）"
                         )
+                        if decision.allowed:
+                            bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                        else:
+                            bapi_log.debug(f"{line}（已在窗口内聚合）")
                     # 三条预算：次数（fast 2 轮 × 3 次 / slow 总次数上限）、
                     # 累计等待、以及从进入 wrapper 起算的墙钟
                     if policy.is_exhausted(
@@ -260,12 +307,19 @@ def request_wrapper(
                             # fast 预算耗尽 → slow 兜底：让同一请求继续等代理池恢复。
                             # 只降一次（effective_tier 置 slow 后不会再进本分支），
                             # 禁止 fast↔slow 来回切。
-                            bapi_log.warning(
+                            decision = _aggregated(
+                                "bapi_retry", "downgrade_slow", fn.__name__
+                            )
+                            line = (
                                 f"方法：【{fn.__name__}】 fast 档重试预算耗尽"
                                 f"（共 {known_error_retry_count} 次、累计等待 "
                                 f"{waited_seconds:.1f}s，最后一次错误：{_describe(known_err)}），"
                                 f"降档到 slow 继续重试（fast→slow）"
                             )
+                            if decision.allowed:
+                                bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                            else:
+                                bapi_log.debug(f"{line}（已在窗口内聚合）")
                             effective_tier = ProxyTier.SLOW
                             policy = CONFIG.proxy_retry.policy_for(ProxyTier.SLOW)
                             log_interval = max(1, policy.log_interval)
@@ -281,13 +335,24 @@ def request_wrapper(
                             waited_seconds = 0.0
                             begin_retry_round()
                             continue
-                        bapi_log.error(
+                        decision = _aggregated(
+                            "bapi_budget",
+                            "exhausted",
+                            fn.__name__,
+                            type(known_err).__name__,
+                        )
+                        line = (
+                            f"接口请求失败(可恢复/外部通道) "
                             f"方法：【{fn.__name__}】 重试预算耗尽"
                             f"（tier={effective_tier.value}，共 {known_error_retry_count} 次、"
                             f"累计等待 {waited_seconds:.1f}s、墙钟 "
                             f"{time.monotonic() - started_monotonic:.1f}s），"
                             f"交回队列延迟重入队。最后一次错误：{_describe(known_err)}"
                         )
+                        if decision.allowed:
+                            bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                        else:
+                            bapi_log.debug(f"{line}（已在窗口内聚合）")
                         exhausted_note = "（fast→slow 均耗尽）" if downgraded_from_fast else ""
                         exhausted = ProxyRetryBudgetExhausted(
                             f"{fn.__name__} 重试预算耗尽{exhausted_note}："
@@ -314,14 +379,31 @@ def request_wrapper(
                     error_retry_count += 1
                     # 统一成「函数 + 第几次 + 异常类型 + 异常内容」，避免 e 和 type(e) 重复打印。
                     err_desc = _describe(e)
-                    bapi_log.exception(
-                        f"方法：【{fn.__name__}】 请求失败！(第{error_retry_count}/{max_error_retries}次) {err_desc}"
+                    decision = _aggregated(
+                        "bapi_request", "exception", fn.__name__, type(e).__name__
                     )
+                    line = (
+                        f"方法：【{fn.__name__}】 请求失败！"
+                        f"(第{error_retry_count}/{max_error_retries}次) {err_desc}"
+                    )
+                    if decision.allowed:
+                        bapi_log.exception(f"{line} suppressed={decision.suppressed}")
+                    else:
+                        bapi_log.debug(f"{line}（已在窗口内聚合）")
                     if error_retry_count >= max_error_retries:
-                        bapi_log.error(
+                        fail_decision = _aggregated(
+                            "bapi_request", "failed", fn.__name__, type(e).__name__
+                        )
+                        fail_line = (
                             f"方法：【{fn.__name__}】 连续失败 {max_error_retries} 次，跳过该任务！"
                             f"最后一次错误：{err_desc}"
                         )
+                        if fail_decision.allowed:
+                            bapi_log.error(
+                                f"{fail_line} suppressed={fail_decision.suppressed}"
+                            )
+                        else:
+                            bapi_log.debug(f"{fail_line}（已在窗口内聚合）")
                         raise
                     # 同样让出并发额度，避免普通重试也把 worker 挂住
                     await retry_sleep(10)

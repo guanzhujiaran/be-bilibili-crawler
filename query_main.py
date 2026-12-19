@@ -45,7 +45,7 @@ import fastapi_cdn_host
 import traceback
 
 from CONFIG import settings
-from log.base_log import myfastapi_logger
+from log.base_log import add_stdout_sink, myfastapi_logger
 from Utils.FastAPI.QueryFastapiLifespan import query_life_span
 from Utils.推送.PushMe import a_push_error
 from bili_common.exceptions import register_http_exception_handlers
@@ -82,13 +82,7 @@ if not settings.is_query_only:
 if not settings.SHOW_LOG:
     # 与 main.py 一致：只移除 loguru 默认 stderr sink，保留 log/base_log 注册的文件 sink
     logger.remove(0)
-    logger.add(
-        sink=sys.stdout,
-        level=settings.LOG_LEVEL,
-        colorize=True,
-        backtrace=False,
-        diagnose=False,
-    )
+    add_stdout_sink(level=settings.LOG_LEVEL)
     print(f"日志输出：stdout sink 级别={settings.LOG_LEVEL}（本地文件 sink 保持不变）")
 
 

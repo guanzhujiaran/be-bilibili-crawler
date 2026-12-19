@@ -425,10 +425,12 @@ def test_alert_throttle_disabled_pushes_every_time():
 
 async def test_execute_fetch_aggregates_failure_alerts(monkeypatch):
     """_execute_fetch 的失败推送必须按窗口聚合，不能每个任务一条。"""
-    pushed: list[str] = []
+    pushed: list[tuple[str, str, str]] = []
 
-    async def _fake_push(*, subject: str, content: str) -> None:
-        pushed.append(content)
+    async def _fake_push(
+        *, subject: str, content: str, topic: str = "[f]"
+    ) -> None:
+        pushed.append((subject, content, topic))
 
     monkeypatch.setattr(crawler_type_module, "a_push_error", _fake_push)
     crawler = _RaisingCrawler(RuntimeError("boom"))
@@ -439,10 +441,91 @@ async def test_execute_fetch_aggregates_failure_alerts(monkeypatch):
         assert status is WorkerStatus.fail
 
     assert len(pushed) == 1, f"失败风暴必须聚合成一条，实际 {len(pushed)} 条"
-    assert "失败首次告警" in pushed[0]
-    assert "RuntimeError" in pushed[0]
+    subject, content, topic = pushed[0]
+    assert "失败首次告警" in content
+    assert "RuntimeError" in content
+    # 未知异常属真报错：仍用失败主题 [f]
+    assert topic == "[f]"
+    assert subject == "运行异常"
     # 窗口内其余 4 次只累加，不产生新的推送
     assert crawler._alert_throttle.snapshot().suppressed == 4
+
+
+class _RecordLog:
+    """按等级分别收集日志，用于验证接口报错分级。"""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+        self.errors: list[str] = []
+        self.exceptions: list[str] = []
+        self.debugs: list[str] = []
+
+    def warning(self, msg: str, *args, **kwargs) -> None:
+        self.warnings.append(str(msg))
+
+    def error(self, msg: str, *args, **kwargs) -> None:
+        self.errors.append(str(msg))
+
+    def exception(self, msg: str, *args, **kwargs) -> None:
+        self.exceptions.append(str(msg))
+
+    def debug(self, msg: str, *args, **kwargs) -> None:
+        self.debugs.append(str(msg))
+
+    def info(self, msg: str, *args, **kwargs) -> None:
+        pass
+
+
+async def test_execute_fetch_classifies_failure_log_levels(monkeypatch):
+    """接口报错分级：外部/通道失败 WARNING 聚合，未知异常才 ERROR + 堆栈。"""
+    from Service.GrpcModule.Models.CustomRequestErrorModel import (
+        RequestProxyUnavailableError,
+    )
+
+    pushed: list[tuple[str, str, str]] = []
+
+    async def _fake_push(
+        *, subject: str, content: str, topic: str = "[f]"
+    ) -> None:
+        pushed.append((subject, content, topic))
+
+    monkeypatch.setattr(crawler_type_module, "a_push_error", _fake_push)
+
+    # 1) 代理池不可用（no_proxy）：WARNING 日志 + 警告主题 [w] 推送
+    recoverable = _RaisingCrawler(
+        RequestProxyUnavailableError("no exit", reason="pool_empty")
+    )
+    rec = _RecordLog()
+    recoverable.log = rec
+    worker_model = WorkerModel(params=_Params(rid=1), seqId=0)
+    for _ in range(3):
+        assert await recoverable._execute_fetch(worker_model) is WorkerStatus.fail
+    assert len(rec.warnings) == 1, rec.warnings
+    assert "level=WARNING" in rec.warnings[0]
+    assert "reason=no_proxy" in rec.warnings[0]
+    assert "suppressed=0" in rec.warnings[0]
+    assert rec.errors == [] and rec.exceptions == []
+    assert rec.debugs, "窗口内重复日志应降为 debug"
+    assert len(pushed) == 1
+    subject, content, topic = pushed[0]
+    assert topic == "[w]"
+    assert subject == "接口告警"
+    assert "等级=WARNING" in content
+
+    # 2) 未知异常（unknown）：仍按 ERROR + 堆栈日志 + 失败主题 [f] 推送
+    unknown = _RaisingCrawler(RuntimeError("boom"))
+    rec2 = _RecordLog()
+    unknown.log = rec2
+    assert await unknown._execute_fetch(worker_model) is WorkerStatus.fail
+    assert len(rec2.exceptions) == 1, rec2.exceptions
+    assert "level=ERROR" in rec2.exceptions[0]
+    assert "reason=unknown" in rec2.exceptions[0]
+    assert rec2.warnings == [] and rec2.errors == []
+    assert len(pushed) == 2
+    subject2, content2, topic2 = pushed[1]
+    assert topic2 == "[f]"
+    assert subject2 == "运行异常"
+    assert "等级=ERROR" in content2
 
 
 # ---------------------------------------------------------------------------

@@ -35,7 +35,8 @@ from Service.GrpcModule.Models.CustomRequestErrorModel import (
     RequestProxyUnavailableError,
 )
 from Utils.通用.Common import ConcurrencyLimit, asyncio_gather
-from Utils.推送.PushMe import a_push_error
+from Utils.通用.LogAggregator import LogAggregator
+from Utils.推送.PushMe import PushSubject, a_push_error
 from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.request_context import (
     ProxyAttemptState,
@@ -276,6 +277,13 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             log=self.log,
         )
         self._alert_throttle = FailureAlertThrottle(config=CONFIG.crawler_alert)
+        # 接口报错日志分级 / 聚合：ERROR 只留给 failure_log_error_reasons（默认 unknown），
+        # 其余外部/通道失败按 WARNING 单行并限频，避免失败风暴刷屏。
+        self._failure_log_agg = LogAggregator()
+        self._failure_error_reasons = frozenset(
+            str(reason)
+            for reason in (CONFIG.crawler_runtime.failure_log_error_reasons or ())
+        )
         # 本轮「达到重入队上限」的最终失败计数（run 开始时重置）
         self._final_fail_tally = FinalFailTally()
         # 失败推送辅助：按原因计数 + 最近 N 个业务 id（run 开始时重置）
@@ -1062,6 +1070,43 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
 
         return _yield
 
+    def _log_fetch_failure(
+        self,
+        worker_model: WorkerModel,
+        err: BaseException,
+        reason_key: str,
+    ) -> None:
+        """按失败原因分级记录接口/抓取报错，并对重复同类日志做窗口聚合。
+
+        - ``unknown``（默认）→ ERROR + 堆栈，保留排查代码/未知异常的完整现场；
+        - ``no_proxy`` / ``budget_exhausted`` / ``risk_control`` / ``network`` /
+          ``timeout`` → 外部/通道可恢复失败，只记 WARNING 单行（不带堆栈）；
+        - 同一 ``(reason, 异常类型)`` 在窗口内重复出现只保留首条，其余降 debug，
+          放行时会带 ``suppressed`` 计数（不丢累计次数）。
+        """
+        interval = max(
+            0.0,
+            float(CONFIG.crawler_runtime.failure_log_aggregate_interval_seconds),
+        )
+        self._failure_log_agg.interval = interval
+        decision = self._failure_log_agg.hit(
+            "fetch_failure", reason_key, type(err).__name__
+        )
+        is_error = reason_key in self._failure_error_reasons
+        level = "ERROR" if is_error else "WARNING"
+        line = self.format_log(
+            f"接口报错 level={level} reason={reason_key} "
+            f"type={type(err).__name__}：{err}"
+        )
+        if decision.allowed:
+            text = f"{line} suppressed={decision.suppressed}"
+            if is_error:
+                self.log.exception(text)
+            else:
+                self.log.warning(text)
+        else:
+            self.log.debug(f"{line}（窗口内已聚合）")
+
     async def _execute_fetch(self, worker_model: WorkerModel) -> WorkerStatus:
         """执行 fetch 操作，处理超时和异常，返回任务状态。
 
@@ -1104,6 +1149,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         except Exception as e:
             pool_level = is_pool_level_error(e)
             reason = f"{type(e).__name__}: {e}"
+            reason_key = classify_failure_reason(e)
             if pool_level:
                 # 请求层（request_wrapper）已经上报过的异常不会重复计数
                 # （report_pool_failure 用 ``_pool_event_reported`` 去重）；
@@ -1115,7 +1161,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             else:
                 await self._breaker.record_failure(reason, pool_level=False)
             if self.log_error:
-                self.log.exception(self.format_log(f"爬取异常：{e}"))
+                self._log_fetch_failure(worker_model, e, reason_key)
                 await self._push_failure_alert(worker_model, e)
             # 熔断已开启 / 池级失败时不再叠加 worker_error_delay：
             # 退避等待本身就是冷却，双重等待会让任务时长无谓翻倍。
@@ -1198,16 +1244,22 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             f"，其中 {decision.suppressed} 次已聚合省略" if decision.suppressed else ""
         )
         tag = "窗口汇总" if decision.aggregated else "首次告警"
+        is_error = reason in self._failure_error_reasons
+        topic = PushSubject.FAILURE if is_error else PushSubject.WARNING
+        subject = "运行异常" if is_error else "接口告警"
         await a_push_error(
-            subject="运行异常",
+            subject=subject,
             content=(
-                f"爬虫[{self.crawler_name}] 失败{tag}：窗口 {decision.window_seconds:.0f}s 内 "
+                f"爬虫[{self.crawler_name}] 失败{tag}（等级="
+                f"{'ERROR' if is_error else 'WARNING'}）：窗口 "
+                f"{decision.window_seconds:.0f}s 内 "
                 f"{decision.count} 次失败{aggregated}；最近一次异常类型 "
                 f"{type(err).__name__}；失败原因 {reason}；"
                 f"proxy_tier={self.proxy_tier.value}；requeue_strategy={self.requeue_strategy}；"
                 f"business_id={business_id or '<无>'}；熔断状态 {self._breaker.state.value}"
                 f"（明细见本地日志）"
             ),
+            topic=topic,
         )
 
     def _requeue_limit_reason(
@@ -1342,28 +1394,39 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         kinds = "、".join(
             f"{name}={count}" for name, count in self._failure_kind_counts.most_common()
         ) or "无"
+        # 汇总里只要包含 unknown 等 ERROR 级原因就按 FAILURE 推送；否则整轮是
+        # 可恢复外部/通道失败，按 WARNING 推送。
+        has_error_reason = (
+            any(reason in self._failure_error_reasons for reason in self._failure_kind_counts)
+            or not self._failure_kind_counts
+        )
+        topic = PushSubject.FAILURE if has_error_reason else PushSubject.WARNING
+        subject = "运行异常" if has_error_reason else "接口告警"
         await a_push_error(
-            subject="运行异常",
+            subject=subject,
             content=(
-                f"爬虫[{self.crawler_name}] 失败窗口汇总：窗口 "
+                f"爬虫[{self.crawler_name}] 失败窗口汇总（等级="
+                f"{'ERROR' if has_error_reason else 'WARNING'}）：窗口 "
                 f"{decision.window_seconds:.0f}s 内共 {decision.count} 次失败"
                 f"（{decision.suppressed} 次已聚合省略）；本轮最终失败 "
                 f"{self._final_fail_tally.total} 个；失败原因分类 {kinds}；"
                 f"proxy_tier={self.proxy_tier.value}；requeue_strategy={self.requeue_strategy}；"
                 f"熔断状态 {self._breaker.state.value}（明细见本地日志）"
             ),
+            topic=topic,
         )
         # 最近失败 id 单独一条 subject：不塞进上面的聚合 content，避免破坏 message-service
         # 的「稳定可去重」口径（CrawlerType.py:810-811 的约束）。
         if self._recent_fail_ids:
             await a_push_error(
-                subject="失败明细",
+                subject="失败明细" if has_error_reason else "接口告警明细",
                 content=(
                     f"爬虫[{self.crawler_name}] 最近 {len(self._recent_fail_ids)} 个失败业务 id"
                     f"（proxy_tier={self.proxy_tier.value}，"
                     f"requeue_strategy={self.requeue_strategy}）："
                     + "、".join(self._recent_fail_ids)
                 ),
+                topic=topic,
             )
 
     async def _log_final_fail_summary(self) -> None:

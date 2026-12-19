@@ -798,7 +798,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             sid_str = str(sid)
             list_data = dydata.get("list", {})
             if sid_str not in [str(x) for x in list_data.keys()]:
-                reserve_lot_logger.error(
+                reserve_lot_logger.warning(
                     f"\n第{self.stats_plugin.processed_items_count}次获取直播预约\t"
                     f"{time.strftime('%Y-%m-%d %H:%M:%S')}\trid:{sid}\n"
                     f"直播预约[{sid}]获取失败，响应不匹配！{req1_dict}"

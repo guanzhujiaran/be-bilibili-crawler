@@ -7,6 +7,7 @@ import urllib.parse
 from curl_cffi import requests
 from curl_cffi.requests import BrowserType
 
+from CONFIG import CONFIG
 from log.base_log import bapi_log
 from Service.GrpcModule.Grpc.Bapi.Constants import (
     URL_GAIA_GET_AXE,
@@ -31,6 +32,7 @@ from Service.GrpcModule.Grpc.Bapi.BapiUtils import (
 )
 from Service.GrpcModule.Grpc.Bapi.models import LatestVersionBuild
 from Utils.推送.PushMe import a_push_error
+from Utils.通用.LogAggregator import LogAggregator
 from Utils.代理.mdoel.RequestConf import RequestConf
 from Utils.代理.redisProxyRequest.RedisRequestProxy import request_with_proxy_internal
 from Utils.加密.wbi加密 import (
@@ -54,6 +56,9 @@ LOT_NOTICE_CODE_TIMEOUT = -22
 LOT_NOTICE_TIMEOUT_BACKOFF: tuple[float, ...] = (5.0, 15.0, 45.0)
 # 退避等待的随机抖动比例（0~20%），避免多个任务在同一刻齐步重试
 LOT_NOTICE_TIMEOUT_JITTER_RATIO = 0.2
+# 可预期的上游业务/风控响应码：属外部可恢复/调用方可修正，按 WARNING 聚合，
+# 不刷 ERROR、不推「运行异常」；其余非 0 码（如 -500 等异常响应）仍按 ERROR + 推送。
+LOT_NOTICE_EXPECTED_ERROR_CODES = frozenset({-352, -412, -404, 404})
 
 
 def get_latest_version_builds() -> list[LatestVersionBuild]:
@@ -166,6 +171,17 @@ async def get_web_topic(
     return await _bili_get(url, request_conf, params=params)
 
 
+#: get_lot_notice -22 重试告警聚合：上游超时风暴时同一尝试序号每个窗口只打 1 条。
+_LOG_AGG = LogAggregator()
+
+
+def _aggregated(*parts: str):
+    _LOG_AGG.interval = max(
+        1.0, float(CONFIG.grpc_device.log_aggregate_interval_seconds)
+    )
+    return _LOG_AGG.hit(*parts)
+
+
 @request_wrapper
 async def get_lot_notice(
     business_type: str | int,
@@ -227,28 +243,67 @@ async def get_lot_notice(
                         1 + random.uniform(0, LOT_NOTICE_TIMEOUT_JITTER_RATIO)
                     )
                     timeout_retry_count += 1
-                    bapi_log.warning(
+                    decision = _aggregated(
+                        "lot_notice",
+                        "-22_retry",
+                        str(business_type),
+                        str(timeout_retry_count),
+                    )
+                    line = (
                         f"get_lot_notice 上游返回-22（服务系统超时），"
                         f"第{timeout_retry_count}/{len(LOT_NOTICE_TIMEOUT_BACKOFF)}次重试，"
                         f"等待{wait:.1f}s：\t{resp}\t{params}\torigin_dynamic_id:{origin_dynamic_id}"
                     )
+                    if decision.allowed:
+                        bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                    else:
+                        bapi_log.debug(f"{line}（已在窗口内聚合）")
                     await asyncio.sleep(wait)
                     continue
-                bapi_log.warning(
+                decision = _aggregated(
+                    "lot_notice", "-22_give_up", str(business_type)
+                )
+                line = (
                     f"get_lot_notice 上游连续{timeout_retry_count + 1}次返回-22（服务系统超时），"
                     f"放弃本轮并返回空 data（按未取到抽奖信息跳过）："
                     f"\t{resp}\t{params}\torigin_dynamic_id:{origin_dynamic_id}"
                 )
+                if decision.allowed:
+                    bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                else:
+                    bapi_log.debug(f"{line}（已在窗口内聚合）")
                 # 契约：-22 一定返回 dict 且 data 一定是 dict，调用方无需判 None
                 return {**resp, "data": resp.get("data") or {}}
-            bapi_log.error(
-                f"get_lot_notice响应代码错误:\t{resp}\t{params}\torigin_dynamic_id:{origin_dynamic_id}"
-            )
-            await a_push_error(
-                subject="运行异常",
-                content=f"get_lot_notice响应代码错误！\nhttps://api.vc.bilibili.com/lottery_svr/v1/lottery_svr/lottery_notice?business_type="
-                f"{business_type}&business_id={business_id}\nget_lot_notice Error:\t{resp}\t{params}\torigin_dynamic_id:{origin_dynamic_id}",
-            )
+            code = resp.get("code")
+            if code in LOT_NOTICE_EXPECTED_ERROR_CODES:
+                decision = _aggregated(
+                    "lot_notice", "response_code", str(business_type), str(code)
+                )
+                line = (
+                    f"get_lot_notice响应代码错误(WARNING 可预期上游响应): "
+                    f"\t{resp}\t{params}\torigin_dynamic_id:{origin_dynamic_id}"
+                )
+                if decision.allowed:
+                    bapi_log.warning(f"{line} suppressed={decision.suppressed}")
+                else:
+                    bapi_log.debug(f"{line}（已在窗口内聚合）")
+            else:
+                decision = _aggregated(
+                    "lot_notice", "response_code_error", str(business_type), str(code)
+                )
+                line = (
+                    f"get_lot_notice响应代码错误:\t{resp}\t{params}"
+                    f"\torigin_dynamic_id:{origin_dynamic_id}"
+                )
+                if decision.allowed:
+                    bapi_log.error(f"{line} suppressed={decision.suppressed}")
+                    await a_push_error(
+                        subject="运行异常",
+                        content=f"get_lot_notice响应代码错误！\nhttps://api.vc.bilibili.com/lottery_svr/v1/lottery_svr/lottery_notice?business_type="
+                        f"{business_type}&business_id={business_id}\nget_lot_notice Error:\t{resp}\t{params}\torigin_dynamic_id:{origin_dynamic_id}",
+                    )
+                else:
+                    bapi_log.debug(f"{line}（窗口内已聚合，不重复推送）")
             await asyncio.sleep(100)
             continue
         # resp_business_id = resp.get("data", {}).get("business_id")

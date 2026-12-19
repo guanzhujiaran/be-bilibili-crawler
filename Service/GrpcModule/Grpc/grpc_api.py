@@ -39,7 +39,7 @@ from socksio import ProtocolError
 from CONFIG import CONFIG
 from Utils.GrpcUtils.CONST import AppChannels
 from Utils.GrpcUtils.GrpcMsgTools import raw_resp_content_2_dict
-from Utils.推送.PushMe import a_push_error
+from Utils.推送.PushMe import PushSubject, a_push_error
 from log.base_log import BiliGrpcApi_logger, Voucher352_logger
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     CaptchaServiceUnavailableError,
@@ -576,9 +576,17 @@ class BiliGrpc:
                     timeout=10,
                 )
             except Exception as pool_err:
-                self.grpc_api_any_log.error(
-                    f"设备池取设备失败（降级为新建）：{type(pool_err).__name__} {pool_err}"
+                decision = _aggregated("metadata_pool", "acquire_failed")
+                line = (
+                    f"设备池取设备失败（降级为新建）："
+                    f"{type(pool_err).__name__} {pool_err}"
                 )
+                if decision.allowed:
+                    self.grpc_api_any_log.warning(
+                        f"{line} suppressed={decision.suppressed}"
+                    )
+                else:
+                    self.grpc_api_any_log.debug(f"{line}（已在窗口内聚合）")
                 device = None
             try:
                 # 建链本身也必须受预算约束：make_metadata 内部是多段网络往返
@@ -653,8 +661,18 @@ class BiliGrpc:
                 self.grpc_api_any_log.debug(
                     f"激活metadata成功！buvid={metadat_basic_info.buvid}"
                 )
-            except Exception:
-                self.grpc_api_any_log.exception("激活metadata失败！")
+            except Exception as activate_err:
+                decision = _aggregated("metadata_build", "activate_abserver_error")
+                line = (
+                    f"激活metadata失败："
+                    f"{type(activate_err).__name__}: {activate_err}"
+                )
+                if decision.allowed:
+                    self.grpc_api_any_log.warning(
+                        f"{line} suppressed={decision.suppressed}"
+                    )
+                else:
+                    self.grpc_api_any_log.debug(f"{line}（已在窗口内聚合）")
             metadata = MetaDataWrapper(
                 md=md,
                 buvid=metadat_basic_info.buvid,
@@ -676,9 +694,14 @@ class BiliGrpc:
                         get_pool().save(write_back_device), timeout=10
                     )
                 except Exception as pool_err:
-                    self.grpc_api_any_log.error(
-                        f"设备池回写失败：{type(pool_err).__name__} {pool_err}"
-                    )
+                    decision = _aggregated("metadata_pool", "save_failed")
+                    line = f"设备池回写失败：{type(pool_err).__name__} {pool_err}"
+                    if decision.allowed:
+                        self.grpc_api_any_log.warning(
+                            f"{line} suppressed={decision.suppressed}"
+                        )
+                    else:
+                        self.grpc_api_any_log.debug(f"{line}（已在窗口内聚合）")
             return metadata
         raise MetadataUnavailableError(
             f"新建 metadata 失败（{attempt}/{max_attempts} 次，预算 {budget:.0f}s）：{last_error}",
@@ -1548,24 +1571,35 @@ class BiliGrpc:
                 )
                 await asyncio.sleep(3)
                 if type(err) is DecodeError or type(err) is EncodeError:
-                    self.grpc_api_any_log.error(
-                        f"{func_name}\t"
-                        f"解析grpc消息失败！url={url} {req_ident} "
-                        f"err={type(err).__name__}: {err} "
-                        f"resp_status={resp.status_code} resp_len={len(resp.content)}"
+                    parse_decision = _aggregated(
+                        "grpc_parse", "response_decode_failed", func_name or "grpc"
                     )
+                    if parse_decision.allowed:
+                        self.grpc_api_any_log.warning(
+                            f"{func_name}\t解析grpc消息失败（等级=WARNING）！url={url} {req_ident} "
+                            f"err={type(err).__name__}: {err} "
+                            f"resp_status={resp.status_code} resp_len={len(resp.content)} "
+                            f"suppressed={parse_decision.suppressed}"
+                        )
+                    else:
+                        self.grpc_api_any_log.debug(
+                            f"{func_name}\t解析grpc消息失败（已在窗口内聚合）"
+                        )
                     self.grpc_api_any_log.debug(
                         f"解析grpc消息失败明细：\n{resp.headers}\n"
                         f"{grpc_req_message}\n{resp.text}\n{resp.content.hex()}"
                     )
-                    await a_push_error(
-                        subject="运行异常",
-                        content=(
-                            f"[Bili]解析grpc消息失败，解析结果为空\n"
-                            f"url={url} {req_ident} err={type(err).__name__}: {err} "
-                            f"resp_len={len(resp.content)}"
-                        ),
-                    )
+                    if parse_decision.allowed:
+                        await a_push_error(
+                            subject="接口告警",
+                            content=(
+                                f"[Bili]解析grpc消息失败，解析结果为空（等级=WARNING）\n"
+                                f"url={url} {req_ident} err={type(err).__name__}: {err} "
+                                f"resp_len={len(resp.content)}"
+                                f"\nsuppressed={parse_decision.suppressed}"
+                            ),
+                            topic=PushSubject.WARNING,
+                        )
                     if proxy:
                         await handle_proxy_succ(
                             proxy_tab=proxy,
