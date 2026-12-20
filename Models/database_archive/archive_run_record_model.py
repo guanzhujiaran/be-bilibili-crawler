@@ -33,6 +33,8 @@ class ArchiveRunStatus:
     SUCCESS = "success"
     SKIPPED = "skipped"
     FAILED = "failed"
+    # 归档文件超期清理记录（status=pruned），避免「文件消失但无任何记录」
+    PRUNED = "pruned"
 
 
 class ColdArchiveRunRecord(ArchiveRecordBase):

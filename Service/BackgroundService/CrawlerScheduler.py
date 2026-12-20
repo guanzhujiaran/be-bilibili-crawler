@@ -91,6 +91,7 @@ async def get_dyn_retry_sweep() -> None:
 class BackgroundService:
     STUCK_CHECK_SCHEDULER: BaseScheduler | None = None
     DYN_DETAIL_DATABASE_CLEANER: BaseScheduler | None = None
+    LOT_DYN_INFO_EXPORT: BaseScheduler | None = None
     TABLESPACE_MAINTENANCE: BaseScheduler | None = None
     PROXY_POOL_CLEANER: BaseScheduler | None = None
     GET_PROXY_METHODS_SCHEDULER: GenericCrawlerScheduler | None = None
@@ -129,32 +130,37 @@ class BackgroundService:
             crawler_name=BackgroundServiceName.STUCK_CHECK_SCHEDULER.value,
         )
         self.DYN_DETAIL_DATABASE_CLEANER = BaseScheduler(
-            # **月度**（每月 1 号 05:00）：先导出抽奖信息 csv.gz，再归档冷数据
-            # csv.gz 并删库。产物本来就是按月分片（csv_gz_io.iter_month_ranges +
-            # YYYY_MM 文件），按天调度只会让同一批月份反复空跑：
-            # 2026-12-03 那轮 0 点起跑了 73 分钟，遍历完从 2017 年开始的上百个空月，
-            # 一个文件都没写出来。改为月度后，一次调度覆盖「上月 + 历史补齐」。
+            # **每日检查**（cron 可用 COLD_ARCHIVE_CRON 覆盖）：只处理已过完、且整月
+            # 早于 now-keep_days 的月份；配合 coldarchiverunrecord 的每表 watermark
+            # 确定扫描起点，不再从 2017 年空月重扫（2026-12-03 空跑 73 分钟）。
+            # 抽奖信息导出已拆到独立调度 LOT_DYN_INFO_EXPORT，导出失败不再阻塞删库。
             # 不许「启动即跑」：2026-11-15 每次重启都被抖动提前触发，归档读回
             # 大 gzip 包同步占住事件循环 238.97s，HTTP 全部超时。
-            func=cleaner.run_monthly_backup,
-            cron_expr="0 5 1 * *",
+            func=cleaner.run_daily_archive_job,
+            cron_expr=settings.COLD_ARCHIVE_CRON,
             crawler_name=BackgroundServiceName.DYN_DETAIL_DATABASE_CLEANER.value,
-            # 月度周期（28 天）留足余量，避免「上轮刚结束 → 下轮判定间隔不足」
-            default_interval_seconds=28 * 86400,
+            default_interval_seconds=20 * 3600,
+            run_on_startup=False,
+        )
+        self.LOT_DYN_INFO_EXPORT = BaseScheduler(
+            # 抽奖信息导出（月度，只读不删库）：与归档各自独立调度、互不阻塞；
+            # 默认每月 1 号 04:00（COLD_ARCHIVE_EXPORT_CRON 覆盖），不启动即跑。
+            func=cleaner.run_lot_dyn_info_export_job,
+            cron_expr=settings.COLD_ARCHIVE_EXPORT_CRON,
+            crawler_name=BackgroundServiceName.LOT_DYN_INFO_EXPORT.value,
+            default_interval_seconds=27 * 86400,
             run_on_startup=False,
         )
         self.TABLESPACE_MAINTENANCE = BaseScheduler(
-            # 每月 1 号 08:00：把本轮归档删库后残留的 InnoDB 空洞还给操作系统。
-            # **必须与归档错开（归档 05:00 起）**：整表重建（ALTER TABLE ... FORCE）
-            # 需要接近表大小的临时磁盘，和归档写 csv.gz 抢同一块盘的临时空间，
-            # 首次补齐 15 个月历史时会把 DYN_BACKUP_DIR 直接写满。
-            # 另外 tablespace_maintenance 自身会检查「本轮归档是否已成功结束」，
-            # 归档仍在跑 / 失败时直接跳过本次重建（见 run_monthly_maintenance）。
-            # 同样是月级重活，只在 cron 的下一次触发时间跑，不跟启动抢资源。
+            # 每日检查（cron 可用 TABLESPACE_MAINTENANCE_CRON 覆盖）：判据不再是
+            # 「同一天归档成功」，而是「最近一次归档成功时间 > 上一次维护/重建时间」
+            # （见 run_monthly_maintenance / is_archive_finished_today）。
+            # 整表重建（ALTER TABLE ... FORCE）需要接近表大小的临时磁盘，归档仍在跑
+            # / 失败时 tablespace_maintenance 会跳过，避免与归档抢盘。
             func=run_monthly_maintenance,
-            cron_expr="0 8 1 * *",
+            cron_expr=settings.TABLESPACE_MAINTENANCE_CRON,
             crawler_name=BackgroundServiceName.TABLESPACE_MAINTENANCE.value,
-            default_interval_seconds=25 * 86400,
+            default_interval_seconds=20 * 3600,
             run_on_startup=False,
         )
         self.PROXY_POOL_CLEANER = BaseScheduler(

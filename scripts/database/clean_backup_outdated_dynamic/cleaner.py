@@ -51,7 +51,10 @@ from Service.DataArchive.archive_run_record import (
     ArchiveRunRecordData,
     ArchiveRunRecorder,
 )
-from Service.DataArchive.cold_data_archiver import ColdDataArchiver
+from Service.DataArchive.cold_data_archiver import (
+    ColdDataArchiver,
+    prune_expired_archive_files,
+)
 from Service.DataArchive.csv_gz_io import count_csv_gz_rows_async
 from Service.DataArchive.lot_dyn_info_export import LotDynInfoExportJob
 from Utils.推送.PushMe import a_push_error
@@ -101,7 +104,12 @@ def _check_disk_free(root_dir: str, is_dry_run: bool) -> str | None:
 
 
 async def do_clean(conf: ColdArchiveConf | None = None) -> list[TableArchiveResult]:
-    """只跑冷数据归档（保留原入口，便于单独调用 / 手测）。"""
+    """只跑冷数据归档（保留原入口，便于单独调用 / 手测）。
+
+    单独调用（CLI `--jobs archive` / 脚本）时同样补齐 watermark 起点，
+    避免绕过每日入口后从历史空月重扫。
+    """
+    conf = await _with_watermarks(conf or ColdArchiveConf())
     archiver = ColdDataArchiver(conf)
     return await archiver.archive_all()
 
@@ -113,38 +121,92 @@ async def do_export_lot_dyn_info(
     return await LotDynInfoExportJob().export_all(conf)
 
 
-async def run_monthly_backup(
-    archive_conf: ColdArchiveConf | None = None,
+async def run_lot_dyn_info_export(
     lot_dyn_info_conf: LotDynInfoExportConf | None = None,
 ) -> MonthlyBackupResult:
-    """定时任务主入口：先导出抽奖信息，再做冷数据归档 + 删库，最后校验并落记录。
+    """独立执行「抽奖信息导出」（月度调度，只读不删库、自校验落记录）。"""
+    started_at = datetime.datetime.now()
+    started_perf = time.monotonic()
+    run_id = f"{started_at:%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
+    conf = lot_dyn_info_conf or LotDynInfoExportConf()
+    myfastapi_logger.warning(
+        f"event=lot_dyn_info_export stage=start run_id={run_id} "
+        f"root_dir={os.path.abspath(conf.root_dir)} months={conf.months} "
+        f"dry_run={conf.is_dry_run}"
+    )
 
-    这里**不能**整体丢进线程池：两个阶段都要用 async ORM session 分页读库，
-    session / asyncio 对象不能跨线程用。改为在阶段内部把一切同步 gzip 读写、
-    回读校验、JSON 解析逐块 ``asyncio.to_thread``（见 ``csv_gz_io`` /
-    ``cold_data_archiver`` / ``lot_dyn_info_export``），事件循环全程可服务 HTTP。
+    problems: list[str] = []
+    lot_dyn_info_result = LotDynInfoExportResult()
+    records: list[ArchiveRunRecordData] = []
+    try:
+        lot_dyn_info_result = await do_export_lot_dyn_info(conf)
+        problems.extend(
+            _validate_lot_dyn_info(lot_dyn_info_result, is_dry_run=conf.is_dry_run)
+        )
+        records = _build_run_records([], lot_dyn_info_result)
+    except Exception as e:  # noqa: BLE001 导出失败独立收口，不阻塞归档
+        error = f"抽奖信息导出异常：{e.__class__.__name__}: {e}"
+        myfastapi_logger.error(
+            f"event=lot_dyn_info_export stage=exception run_id={run_id} {error}"
+        )
+        problems.append(error)
+        records = [
+            ArchiveRunRecordData(
+                _LOT_DYN_INFO_JOB_NAME,
+                status=ArchiveRunStatus.FAILED,
+                error=error,
+            )
+        ]
 
-    阶段耗时用 WARNING 打点、失败用 ERROR 打点：生产默认 ``LOG_LEVEL=WARNING``，
-    只有这样才看得出「归档慢」和「事件循环被卡死」是两回事。
-    """
+    finished_at = datetime.datetime.now()
+    recorded_rows = await ArchiveRunRecorder().record(
+        records, run_id=run_id, started_at=started_at, finished_at=finished_at
+    )
+    if records and recorded_rows == 0:
+        problems.append(
+            f"执行记录落库失败（应有 {len(records)} 行，"
+            "BiliRPADB.coldarchiverunrecord 写入 0 行）"
+        )
+    result = MonthlyBackupResult(
+        run_id=run_id,
+        lot_dyn_info=lot_dyn_info_result,
+        problems=problems,
+        recorded_rows=recorded_rows,
+        elapsed_seconds=round(time.monotonic() - started_perf, 2),
+    )
+    await _report(result)
+    return result
+
+
+async def run_daily_archive(
+    archive_conf: ColdArchiveConf | None = None,
+) -> MonthlyBackupResult:
+    """每日冷数据归档入口：watermark 起点 → 导出校验 → 删库 → 落记录。"""
     started_at = datetime.datetime.now()
     started_perf = time.monotonic()
     run_id = f"{started_at:%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
     archive_conf = archive_conf or ColdArchiveConf()
+    # 归档文件生命周期：每日扫描删除超期 csv.gz（dry_run 时内部跳过）
+    try:
+        await prune_expired_archive_files(is_dry_run=archive_conf.is_dry_run)
+    except Exception as e:  # noqa: BLE001 文件清理失败不阻塞归档
+        myfastapi_logger.error(
+            f"event=daily_archive stage=prune_failed run_id={run_id} error={e!r}"
+        )
+    archive_conf = await _with_watermarks(archive_conf)
     root_dir = os.path.abspath(archive_conf.root_dir)
     myfastapi_logger.warning(
-        f"event=monthly_backup stage=start run_id={run_id} "
+        f"event=daily_archive stage=start run_id={run_id} "
         f"root_dir={root_dir} "
         f"tables={archive_conf.tables} delete={not archive_conf.is_dry_run} "
         f"dry_run={archive_conf.is_dry_run}（归档 IO 已全部下沉线程池）"
     )
 
-    # 开跑前先看盘：首次补齐十几个月时产物有好几个 GB，
-    # 空间不够就整轮不跑（ERROR + 告警），绝不写出半截大包把盘写满。
+    # 开跑前先看盘：空间不够就整轮不跑（ERROR + 告警），绝不写出半截大包。
     disk_problem = _check_disk_free(root_dir, archive_conf.is_dry_run)
     if disk_problem:
         myfastapi_logger.error(
-            f"event=monthly_backup stage=preflight_failed run_id={run_id} "
+            f"event=daily_archive stage=preflight_failed run_id={run_id} "
             f"{disk_problem}"
         )
         try:
@@ -154,7 +216,7 @@ async def run_monthly_backup(
             )
         except Exception as e:  # noqa: BLE001 推送失败不能掩盖预检结论
             myfastapi_logger.error(
-                f"event=monthly_backup stage=push_failed run_id={run_id} error={e!r}"
+                f"event=daily_archive stage=push_failed run_id={run_id} error={e!r}"
             )
         recorded = await ArchiveRunRecorder().record(
             [
@@ -175,30 +237,40 @@ async def run_monthly_backup(
             elapsed_seconds=round(time.monotonic() - started_perf, 2),
         )
 
-    lot_dyn_info_result = await do_export_lot_dyn_info(lot_dyn_info_conf)
-    myfastapi_logger.warning(
-        f"event=monthly_backup stage=lot_dyn_info_export_done run_id={run_id} "
-        f"elapsed={time.monotonic() - started_perf:.2f}s "
-        f"rows={lot_dyn_info_result.total_rows}"
-    )
-
-    archive_results = await do_clean(archive_conf)
-    myfastapi_logger.warning(
-        f"event=monthly_backup stage=cold_archive_done run_id={run_id} "
-        f"elapsed={time.monotonic() - started_perf:.2f}s "
-        f"rows={sum(r.total_rows for r in archive_results)} "
-        f"deleted={sum(r.deleted_rows for r in archive_results)}"
-    )
-
-    problems = await _validate_archive_results(
-        archive_results,
-        is_delete=not archive_conf.is_dry_run,
-        is_dry_run=archive_conf.is_dry_run,
-    )
-    problems.extend(_validate_lot_dyn_info(lot_dyn_info_result))
+    problems: list[str] = []
+    archive_results: list[TableArchiveResult] = []
+    records: list[ArchiveRunRecordData] = []
+    try:
+        archive_results = await do_clean(archive_conf)
+        myfastapi_logger.warning(
+            f"event=daily_archive stage=cold_archive_done run_id={run_id} "
+            f"elapsed={time.monotonic() - started_perf:.2f}s "
+            f"rows={sum(r.total_rows for r in archive_results)} "
+            f"deleted={sum(r.deleted_rows for r in archive_results)}"
+        )
+        problems.extend(
+            await _validate_archive_results(
+                archive_results,
+                is_delete=not archive_conf.is_dry_run,
+                is_dry_run=archive_conf.is_dry_run,
+            )
+        )
+        records = _build_run_records(archive_results, LotDynInfoExportResult())
+    except Exception as e:  # noqa: BLE001 归档异常落记录 + 告警，不向上抛
+        error = f"冷数据归档异常：{e.__class__.__name__}: {e}"
+        myfastapi_logger.error(
+            f"event=daily_archive stage=exception run_id={run_id} {error}"
+        )
+        problems.append(error)
+        records = [
+            ArchiveRunRecordData(
+                "cold_archive",
+                status=ArchiveRunStatus.FAILED,
+                error=error,
+            )
+        ]
 
     finished_at = datetime.datetime.now()
-    records = _build_run_records(archive_results, lot_dyn_info_result)
     recorded_rows = await ArchiveRunRecorder().record(
         records, run_id=run_id, started_at=started_at, finished_at=finished_at
     )
@@ -208,20 +280,86 @@ async def run_monthly_backup(
             "BiliRPADB.coldarchiverunrecord 写入 0 行）"
         )
 
-    elapsed = time.monotonic() - started_perf
     result = MonthlyBackupResult(
         run_id=run_id,
-        lot_dyn_info=lot_dyn_info_result,
         archive=archive_results,
         problems=problems,
         recorded_rows=recorded_rows,
-        elapsed_seconds=round(elapsed, 2),
+        elapsed_seconds=round(time.monotonic() - started_perf, 2),
     )
     await _report(result)
     return result
 
 
-#: 兼容旧调用名（调度器已改用 run_monthly_backup，脚本 / 手工调用可能仍用旧名）
+async def run_daily_archive_job() -> MonthlyBackupResult | None:
+    """调度器入口：按 COLD_ARCHIVE_SCHEDULE_ENABLED 启停每日归档。"""
+    if not settings.COLD_ARCHIVE_SCHEDULE_ENABLED:
+        myfastapi_logger.warning(
+            "event=daily_archive stage=skipped reason=COLD_ARCHIVE_SCHEDULE_ENABLED=false"
+        )
+        return None
+    result = await run_daily_archive()
+    if not result.is_ok:
+        # 校验/删库失败时不能让调度器把 last_exec_time 记为成功：
+        # 表空间维护判据依赖「最近一次归档成功时间」。
+        raise RuntimeError(
+            f"冷数据归档存在 {len(result.problems)} 项失败："
+            + "；".join(result.problems[:3])
+        )
+    return result
+
+
+async def run_lot_dyn_info_export_job() -> MonthlyBackupResult | None:
+    """调度器入口：按 COLD_ARCHIVE_SCHEDULE_ENABLED 启停月度抽奖信息导出。"""
+    if not settings.COLD_ARCHIVE_SCHEDULE_ENABLED:
+        myfastapi_logger.warning(
+            "event=lot_dyn_info_export stage=skipped "
+            "reason=COLD_ARCHIVE_SCHEDULE_ENABLED=false"
+        )
+        return None
+    return await run_lot_dyn_info_export()
+
+
+async def _with_watermarks(archive_conf: ColdArchiveConf) -> ColdArchiveConf:
+    """为归档配置补上每表 watermark（最近一次 success 的 period）。"""
+    if archive_conf.watermarks:
+        return archive_conf
+    watermarks = await ArchiveRunRecorder().latest_success_periods(
+        archive_conf.tables
+    )
+    if not watermarks:
+        return archive_conf
+    myfastapi_logger.warning(
+        "event=archive_watermarks "
+        + ",".join(f"{w.table}={w.period}" for w in watermarks)
+    )
+    return archive_conf.model_copy(update={"watermarks": watermarks})
+
+
+async def run_monthly_backup(
+    archive_conf: ColdArchiveConf | None = None,
+    lot_dyn_info_conf: LotDynInfoExportConf | None = None,
+) -> MonthlyBackupResult:
+    """手工串联入口：依次执行抽奖信息导出与冷数据归档，互不阻塞。
+
+    定时调度已拆成两个独立任务（`DYN_DETAIL_DATABASE_CLEANER` 每日归档、
+    `LOT_DYN_INFO_EXPORT` 月度导出）；本函数保留给脚本 / 人工调用。
+    """
+    export_result = await run_lot_dyn_info_export(lot_dyn_info_conf)
+    archive_result = await run_daily_archive(archive_conf)
+    return MonthlyBackupResult(
+        run_id=f"{export_result.run_id}+{archive_result.run_id}",
+        lot_dyn_info=export_result.lot_dyn_info,
+        archive=archive_result.archive,
+        problems=export_result.problems + archive_result.problems,
+        recorded_rows=export_result.recorded_rows + archive_result.recorded_rows,
+        elapsed_seconds=round(
+            export_result.elapsed_seconds + archive_result.elapsed_seconds, 2
+        ),
+    )
+
+
+#: 兼容旧调用名（调度器已改用 run_daily_archive / run_lot_dyn_info_export）
 run_daily_backup = run_monthly_backup
 
 
@@ -276,8 +414,12 @@ async def _validate_archive_results(
     return problems
 
 
-def _validate_lot_dyn_info(result: LotDynInfoExportResult) -> list[str]:
+def _validate_lot_dyn_info(
+    result: LotDynInfoExportResult, *, is_dry_run: bool = False
+) -> list[str]:
     """抽奖信息导出只读不删库，校验口径简单：有文件的月份必须回读通过。"""
+    if is_dry_run:
+        return []
     problems: list[str] = []
     for file_result in result.files:
         if file_result.is_skipped:

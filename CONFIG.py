@@ -1771,6 +1771,23 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     # 空间不足时宁可整轮不跑（ERROR + 告警），也不要写出半截大包把盘写满：
     # 盘满会连带影响 MySQL 临时文件 / 日志落盘。
     COLD_ARCHIVE_MIN_FREE_GB: float = 5.0
+    # ===== 冷归档每日化 / 文件生命周期 / 写入守卫（磁盘空间自愈）=====
+    # 归档调度总开关（False 时每日归档与抽奖信息导出入口直接跳过，便于紧急回滚）
+    COLD_ARCHIVE_SCHEDULE_ENABLED: bool = True
+    # 冷数据归档：每日检查一次（只处理已过完且整月早于 now-keep_days 的月份，
+    # 配合 coldarchiverunrecord watermark 前进，不再从 2017 年空月重扫）
+    COLD_ARCHIVE_CRON: str = "0 5 * * *"
+    # 抽奖信息导出：独立月度调度（不再与归档串在一个任务里，互不阻塞）
+    COLD_ARCHIVE_EXPORT_CRON: str = "0 4 1 * *"
+    # 归档产物 .csv.gz 保留天数：每日扫描 DYN_BACKUP_DIR 删除超期文件（<=0 关闭）
+    COLD_ARCHIVE_FILE_KEEP_DAYS: int = 365
+    # 写入侧防回灌（先默认关闭，观察一周后再开）：dynamic_id 发布时间早于
+    # now-keep_days 的动态详情直接跳过，不让已归档删除的旧动态再次回填
+    COLD_ARCHIVE_WRITE_GUARD_ENABLED: bool = False
+    # 守卫保留天数；0 = 跟随 COLD_ARCHIVE_KEEP_DAYS_DYNDETAIL
+    COLD_ARCHIVE_WRITE_GUARD_KEEP_DAYS: int = 0
+    # 表空间维护：每日检查一次（判据 = 最近一次归档成功时间 > 上一次维护时间）
+    TABLESPACE_MAINTENANCE_CRON: str = "0 8 * * *"
     # ===== 表空间维护（归档删库后的 InnoDB 空洞回收，见 Service/DataArchive/tablespace_maintenance.py）=====
     # DELETE 只把页标记可复用，.ibd 不会缩小；每月单独跑一次整表重建（ALTER TABLE ... FORCE）
     # 把空洞还给操作系统。两个阈值必须**同时**满足才重建，避免每天归档后都重写整表：

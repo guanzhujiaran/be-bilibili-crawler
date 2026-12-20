@@ -109,6 +109,43 @@ class TableArchiveResult(CustomBaseModel):
         return bool(self.failures)
 
 
+class TableWatermark(CustomBaseModel):
+    """一张表最近一次成功归档的月份水位（YYYY_MM）。"""
+
+    table: str
+    period: str
+
+
+class ArchiveFilePruneResult(CustomBaseModel):
+    """单个超期归档文件的清理结果。"""
+
+    table_name: str
+    period: str = ""
+    file_path: str
+    file_size: int = 0
+    row_count: int = 0
+    is_pruned: bool = False
+    error: str = ""
+
+
+class ArchiveFilePruneSummary(CustomBaseModel):
+    """一次归档文件生命周期清理的汇总。"""
+
+    scanned_files: int = 0
+    pruned_files: list[ArchiveFilePruneResult] = Field(default_factory=list)
+    failed_files: list[ArchiveFilePruneResult] = Field(default_factory=list)
+    skipped_reason: str = ""
+    freed_bytes: int = 0
+    recorded_rows: int = 0
+
+    @property
+    def problems(self) -> list[str]:
+        return [
+            f"[{item.table_name}] {item.period or '-'} {item.file_path}: {item.error}"
+            for item in self.failed_files
+        ]
+
+
 class ColdArchiveConf(CustomBaseModel):
     """一次冷数据归档任务的运行参数。"""
 
@@ -130,4 +167,11 @@ class ColdArchiveConf(CustomBaseModel):
     max_months_per_run: int = Field(
         default=0,
         description="单次运行最多处理多少个月，0 表示不限制；首次处理历史数据时可用来分批推进",
+    )
+    watermarks: list[TableWatermark] = Field(
+        default_factory=list,
+        description=(
+            "各表最近一次成功归档的月份水位（来自 coldarchiverunrecord）；"
+            "非空时只从 watermark 之后的整月开始扫描，避免每天从历史空月重扫"
+        ),
     )

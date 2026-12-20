@@ -29,19 +29,27 @@ import csv
 import datetime
 import os
 import time
+import uuid
 import zlib
 from collections.abc import Iterator
 
+from CONFIG import settings
+from Models.database_archive.archive_run_record_model import ArchiveRunStatus
 from log.base_log import myfastapi_logger
 from Models.database_archive.cold_data_archive_models import (
+    ArchiveFilePruneResult,
+    ArchiveFilePruneSummary,
     ArchiveFileResult,
     ColdArchiveConf,
     TableArchiveResult,
+    get_archive_root_dir,
 )
 from Service.DataArchive.csv_gz_io import (
+    CSV_SUFFIX,
     AsyncCsvGzWriter,
     build_monthly_file_path,
     count_csv_gz_rows,
+    count_csv_gz_rows_async,
     get_file_size_async,
     iter_csv_gz_rows,
     iter_month_ranges,
@@ -50,6 +58,10 @@ from Service.DataArchive.csv_gz_io import (
     replace_file_async,
     verify_csv_gz_async,
     write_csv_gz,
+)
+from Service.DataArchive.archive_run_record import (
+    ArchiveRunRecordData,
+    ArchiveRunRecorder,
 )
 from Service.DataArchive.targets import BaseColdArchiveTarget, build_default_targets
 
@@ -164,8 +176,11 @@ class ColdDataArchiver:
             f"{datetime.datetime.fromtimestamp(cutoff_ts - 1):%Y-%m-%d %H:%M:%S}）"
             f" 保留 {keep_days} 天"
         )
+        start_ts = self._resolve_scan_start_ts(
+            target.table_name, earliest_ts, cutoff_ts
+        )
         processed_months = 0
-        for month_start, month_end in iter_month_ranges(earliest_ts, cutoff_ts):
+        for month_start, month_end in iter_month_ranges(start_ts, cutoff_ts):
             # 首次上线可能要处理好几年历史，用 max_months_per_run 限制单次运行的月数，
             # 让任务可以在多次调度里分批推进，避免一次跑太久。
             if (
@@ -346,6 +361,53 @@ class ColdDataArchiver:
 
     # endregion
 
+    # region watermark 起点
+    def _resolve_scan_start_ts(
+        self, table_name: str, earliest_ts: int, cutoff_ts: int
+    ) -> int:
+        """用每表 watermark 决定扫描起点，避免每天从历史空月重扫。
+
+        语义：
+        - 无 watermark：从 ``earliest_ts`` 开始（保持旧行为）；
+        - 有 watermark（最近一次 success 的 YYYY_MM）且表内最早数据落在 watermark
+          当月或更早：说明存在回灌 / 残留，从 ``earliest_ts`` 补清（不遍历空月）；
+        - 有 watermark 且最早数据晚于 watermark 当月：从 watermark 之后的整月开始。
+        """
+        if not self.conf.watermarks:
+            return earliest_ts
+        period = next(
+            (w.period for w in self.conf.watermarks if w.table == table_name),
+            "",
+        )
+        if not period:
+            return earliest_ts
+        try:
+            wm_month = datetime.datetime.strptime(period, "%Y_%m")
+        except ValueError:
+            self.log.warning(
+                f"[{table_name}] watermark 月份格式异常：{period!r}，忽略"
+            )
+            return earliest_ts
+        wm_start_ts = int(wm_month.timestamp())
+        _, wm_end_ts = month_bounds(wm_start_ts)
+        if earliest_ts <= wm_end_ts:
+            self.log.warning(
+                f"event=archive_backfill_detected table={table_name} "
+                f"watermark={period} earliest_ts={earliest_ts} "
+                f"cutoff_ts={cutoff_ts} action=从最早数据补清（含 watermark 之前残留）"
+            )
+            return earliest_ts
+        start_ts = max(earliest_ts, wm_end_ts + 1)
+        self.log.warning(
+            f"event=archive_watermark_start table={table_name} watermark={period} "
+            f"scan_start={datetime.datetime.fromtimestamp(start_ts):%Y-%m-%d %H:%M:%S} "
+            f"cutoff={datetime.datetime.fromtimestamp(cutoff_ts):%Y-%m-%d %H:%M:%S} "
+            "已跳过 watermark 之前月份"
+        )
+        return start_ts
+
+    # endregion
+
     # region 工具
     def _merge_into_existing_archive(
         self,
@@ -408,3 +470,193 @@ class ColdDataArchiver:
         return existing_rows + appended
 
     # endregion
+
+
+# region 归档文件生命周期（超期清理）
+def _parse_archive_file_meta(root_dir: str, file_path: str) -> tuple[str, str]:
+    """从 `{root}/{任务名}/{年}/{YYYY_MM}_{任务名}.csv.gz` 解析任务名与月份。"""
+    rel = os.path.relpath(file_path, root_dir)
+    parts = rel.split(os.sep)
+    table_name = parts[0] if len(parts) >= 2 else "unknown"
+    base = os.path.basename(file_path)
+    period = base[:7] if len(base) >= 7 and base[4] == "_" else ""
+    return table_name, period
+
+
+def _collect_expired_archive_files_sync(
+    root_dir: str, cutoff_ts: float
+) -> list[tuple[str, str, str, int]]:
+    """扫描 root_dir 下 mtime 早于 cutoff_ts 的 .csv.gz（同步，在线程池运行）。"""
+    if not os.path.isdir(root_dir):
+        return []
+    expired: list[tuple[str, str, str, int]] = []
+    for dirpath, _dirnames, filenames in os.walk(root_dir):
+        for name in filenames:
+            if not name.endswith(CSV_SUFFIX):
+                continue
+            path = os.path.abspath(os.path.join(dirpath, name))
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            if stat.st_mtime >= cutoff_ts:
+                continue
+            table_name, period = _parse_archive_file_meta(root_dir, path)
+            expired.append((path, table_name, period, int(stat.st_size)))
+    expired.sort(key=lambda item: item[0])
+    return expired
+
+
+async def _push_prune_alert(subject: str, content: str) -> None:
+    try:
+        from Utils.推送.PushMe import a_push_error
+
+        await a_push_error(subject=subject, content=content)
+    except Exception as e:  # noqa: BLE001 推送失败不能掩盖清理结果
+        myfastapi_logger.error(
+            f"event=archive_file_prune stage=push_failed error={e!r}"
+        )
+
+
+async def prune_expired_archive_files(
+    *,
+    root_dir: str | None = None,
+    keep_days: int | None = None,
+    now_ts: float | None = None,
+    is_dry_run: bool = False,
+) -> ArchiveFilePruneSummary:
+    """删除超过 ``COLD_ARCHIVE_FILE_KEEP_DAYS`` 的归档 .csv.gz。
+
+    「先校验可读、再删除、删除后落 coldarchiverunrecord（status=pruned）」：
+    - 校验失败的文件保留，ERROR + 推送，防止把坏包删了却说成功；
+    - 删除成功后写执行记录，避免再出现「文件消失但无任何记录」。
+    """
+    summary = ArchiveFilePruneSummary()
+    if is_dry_run:
+        summary.skipped_reason = "dry_run，不清理归档文件"
+        return summary
+    root = os.path.abspath(root_dir or get_archive_root_dir())
+    keep = (
+        int(settings.COLD_ARCHIVE_FILE_KEEP_DAYS)
+        if keep_days is None
+        else int(keep_days)
+    )
+    if keep <= 0:
+        summary.skipped_reason = "COLD_ARCHIVE_FILE_KEEP_DAYS<=0，关闭文件清理"
+        return summary
+    cutoff_ts = float(now_ts if now_ts is not None else time.time()) - keep * 86400
+    expired = await asyncio.to_thread(
+        _collect_expired_archive_files_sync, root, cutoff_ts
+    )
+    summary.scanned_files = len(expired)
+    if not expired:
+        myfastapi_logger.warning(
+            f"event=archive_file_prune stage=done root_dir={root} "
+            f"keep_days={keep} expired=0 pruned=0 failed=0"
+        )
+        return summary
+
+    records: list[ArchiveRunRecordData] = []
+    for path, table_name, period, file_size in expired:
+        # 删除前先完整回读校验（gzip 解压 + CSV 解析），失败不删文件
+        try:
+            actual_rows = await count_csv_gz_rows_async(path)
+        except Exception as e:  # noqa: BLE001
+            error = f"删除前校验失败：{e.__class__.__name__}: {e}"
+            summary.failed_files.append(
+                ArchiveFilePruneResult(
+                    table_name=table_name,
+                    period=period,
+                    file_path=path,
+                    file_size=file_size,
+                    error=error,
+                )
+            )
+            myfastapi_logger.error(
+                f"event=archive_file_prune stage=verify_failed file={path} "
+                f"error={error}"
+            )
+            continue
+        try:
+            await remove_file_async(path)
+        except Exception as e:  # noqa: BLE001
+            error = f"删除文件失败：{e.__class__.__name__}: {e}"
+            summary.failed_files.append(
+                ArchiveFilePruneResult(
+                    table_name=table_name,
+                    period=period,
+                    file_path=path,
+                    file_size=file_size,
+                    row_count=actual_rows,
+                    error=error,
+                )
+            )
+            myfastapi_logger.error(
+                f"event=archive_file_prune stage=delete_failed file={path} "
+                f"error={error}"
+            )
+            continue
+        summary.pruned_files.append(
+            ArchiveFilePruneResult(
+                table_name=table_name,
+                period=period,
+                file_path=path,
+                file_size=file_size,
+                row_count=actual_rows,
+                is_pruned=True,
+            )
+        )
+        summary.freed_bytes += file_size
+        records.append(
+            ArchiveRunRecordData(
+                table_name,
+                period=period,
+                file_path=path,
+                row_count=actual_rows,
+                expected_rows=actual_rows,
+                file_size=file_size,
+                status=ArchiveRunStatus.PRUNED,
+                is_verified=True,
+                is_deleted=False,
+                error="",
+            )
+        )
+
+    if records:
+        now = datetime.datetime.now()
+        run_id = f"prune-{now:%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
+        recorded = await ArchiveRunRecorder().record(
+            records, run_id=run_id, started_at=now, finished_at=now
+        )
+        summary.recorded_rows = recorded
+        if recorded == 0:
+            error = (
+                f"归档文件已删除 {len(records)} 个，但 coldarchiverunrecord "
+                "写入 0 行"
+            )
+            myfastapi_logger.error(
+                f"event=archive_file_prune stage=record_failed run_id={run_id} "
+                f"{error}"
+            )
+            await _push_prune_alert("归档文件清理记录落库失败", error)
+
+    myfastapi_logger.warning(
+        f"event=archive_file_prune stage=done root_dir={root} keep_days={keep} "
+        f"expired={summary.scanned_files} pruned={len(summary.pruned_files)} "
+        f"failed={len(summary.failed_files)} freed_bytes={summary.freed_bytes} "
+        f"recorded={summary.recorded_rows}"
+    )
+    if summary.problems:
+        content = (
+            f"root_dir={root}\n超期文件清理失败 {len(summary.problems)} 项：\n"
+            + "\n".join(summary.problems[:20])
+            + ("\n…（其余见 error 日志）" if len(summary.problems) > 20 else "")
+        )
+        myfastapi_logger.error(
+            f"event=archive_file_prune stage=failed problems={len(summary.problems)}"
+        )
+        await _push_prune_alert("归档文件清理失败", content)
+    return summary
+
+
+# endregion

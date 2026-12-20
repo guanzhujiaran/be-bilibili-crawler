@@ -8,8 +8,10 @@
 """
 
 import datetime
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from sqlalchemy import insert
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from CONFIG import CONFIG
@@ -18,8 +20,17 @@ from Models.database_archive.archive_run_record_model import (
     ArchiveRunStatus,
     ColdArchiveRunRecord,
 )
+from Models.database_archive.cold_data_archive_models import TableWatermark
 from dao.base.sqlHelperBase import SqlHelperBase
 from log.base_log import myfastapi_logger
+
+
+@dataclass(frozen=True, slots=True)
+class TableDeletedRows:
+    """某张表在指定时间范围内的归档删除行数汇总。"""
+
+    table_name: str
+    deleted_rows: int = 0
 
 
 class ArchiveRunRecordData:
@@ -144,3 +155,76 @@ class ArchiveRunRecorder:
             f"event=archive_run_record_written run_id={run_id} rows={len(payload)}"
         )
         return len(payload)
+
+    async def latest_success_periods(
+        self, table_names: Sequence[str]
+    ) -> list[TableWatermark]:
+        """每张表最近一次 ``status=success`` 的归档月份（watermark）。
+
+        查询失败（表不存在 / 库不可用）只返回空列表并记 WARNING，调用方
+        回退到「从最早数据开始」的旧逻辑，不因 watermark 查询失败阻塞归档。
+        """
+        names = [name for name in table_names if name]
+        if not names:
+            return []
+        try:
+            async with self.sql_helper.async_session() as session:
+                rows = (
+                    await session.execute(
+                        select(
+                            ColdArchiveRunRecord.table_name,
+                            func.max(ColdArchiveRunRecord.period),
+                        )
+                        .where(
+                            ColdArchiveRunRecord.table_name.in_(names),
+                            ColdArchiveRunRecord.status == ArchiveRunStatus.SUCCESS,
+                            ColdArchiveRunRecord.period != "",
+                        )
+                        .group_by(ColdArchiveRunRecord.table_name)
+                    )
+                ).all()
+        except Exception as e:  # noqa: BLE001 watermark 只优化扫描起点，失败不阻塞
+            self.log.warning(
+                f"event=archive_watermark_query_failed error={e.__class__.__name__}: {e}"
+            )
+            return []
+        return [
+            TableWatermark(table=str(table), period=str(period))
+            for table, period in rows
+            if table and period
+        ]
+
+    async def deleted_rows_since(
+        self, since: datetime.datetime, table_names: Sequence[str] | None = None
+    ) -> list[TableDeletedRows]:
+        """按表汇总 ``run_started_at >= since`` 的归档删除行数（每日统计用）。"""
+        try:
+            async with self.sql_helper.async_session() as session:
+                stmt = (
+                    select(
+                        ColdArchiveRunRecord.table_name,
+                        func.coalesce(
+                            func.sum(ColdArchiveRunRecord.deleted_rows), 0
+                        ),
+                    )
+                    .where(ColdArchiveRunRecord.run_started_at >= since)
+                    .group_by(ColdArchiveRunRecord.table_name)
+                )
+                if table_names:
+                    stmt = stmt.where(
+                        ColdArchiveRunRecord.table_name.in_(
+                            [name for name in table_names if name]
+                        )
+                    )
+                rows = (await session.execute(stmt)).all()
+        except Exception as e:  # noqa: BLE001 统计查询失败不阻塞维护
+            self.log.warning(
+                f"event=archive_deleted_rows_query_failed "
+                f"error={e.__class__.__name__}: {e}"
+            )
+            return []
+        return [
+            TableDeletedRows(table_name=str(table), deleted_rows=int(counter or 0))
+            for table, counter in rows
+            if table
+        ]

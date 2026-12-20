@@ -23,7 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import selectinload
-from CONFIG import CONFIG
+from CONFIG import CONFIG, settings
 from Models.lottery_database.bili.LotteryDataBaseQueryModels import (
     BiliLotDataQueryModel,
 )
@@ -36,7 +36,8 @@ from Models.lottery_database.bili.LotteryDataModels import (
 )
 from Models.lottery_database.bili.comm import BiliLotDataStatusEnum, LotteryBusinessType
 from Utils.通用.Common import log_sql_retry_wrapper
-from Utils.通用.dynamic_id_caculate import ts_2_fake_dynamic_id
+from Utils.通用.LogAggregator import LogAggregator
+from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts, ts_2_fake_dynamic_id
 from Service.GrpcModule.GrpcSrc.SQLObject.models import (
     Bilidyndetail,
     Lotdata,
@@ -47,6 +48,51 @@ from Service.GrpcModule.GrpcSrc.SQLObject.models import (
 )
 from dao.base.sqlHelperBase import SqlHelperBase
 from dao.biliLotteryStatisticSqlHelper import lottery_data_statistic_sql_helper
+
+
+#: 过期动态写入守卫的小时级日志聚合（同一窗口只输出 1 条 WARNING + 抑制计数）
+_dyn_detail_write_guard_agg = LogAggregator(interval=3600.0)
+
+
+def _resolve_dynamic_created_ts(
+    dynamic_id: str | int | None, dynamic_created_time: str | None
+) -> int | None:
+    """解析动态发布时间戳（秒）；无法解析返回 None。
+
+    优先用 dynamic_id 内嵌时间（与归档表分片口径一致）；`-1` / `0` 等占位值
+    不能套公式（反解出 2017 年），退回 dynamic_created_time 文本。
+    """
+    try:
+        raw_id = int(str(dynamic_id))
+    except (TypeError, ValueError):
+        raw_id = 0
+    if raw_id > 0:
+        try:
+            ts = int(dynamic_id_2_ts(raw_id))
+            if ts > 0:
+                return ts
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if dynamic_created_time:
+        try:
+            return int(
+                time.mktime(
+                    time.strptime(
+                        str(dynamic_created_time)[:19], "%Y-%m-%d %H:%M:%S"
+                    )
+                )
+            )
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _write_guard_keep_days() -> int:
+    """写入守卫保留天数：显式配置优先，0 跟随 dyndetail 冷归档窗口。"""
+    configured = int(getattr(settings, "COLD_ARCHIVE_WRITE_GUARD_KEEP_DAYS", 0) or 0)
+    if configured > 0:
+        return configured
+    return int(getattr(settings, "COLD_ARCHIVE_KEEP_DAYS_DYNDETAIL", 0) or 0)
 
 
 @dataclass(frozen=True)
@@ -870,6 +916,29 @@ class SQLHelper(SqlHelperBase):
                 f"dynData 为空，跳过写入：rid={doc_id} dynamic_id={dynamic_id}"
             )
             return
+        # 写入侧防回灌（默认关闭，观察一周后再开）：已归档删除窗口外的旧动态
+        # 被回补/重扫时直接跳过，避免「删完又长回」。抽奖信息导出只读最近
+        # LOT_DYN_INFO_MONTHS 个完整月（远小于 keep_days 窗口），不依赖窗口外动态。
+        if getattr(settings, "COLD_ARCHIVE_WRITE_GUARD_ENABLED", False):
+            keep_days = _write_guard_keep_days()
+            if keep_days > 0:
+                created_ts = _resolve_dynamic_created_ts(
+                    dynamic_id, dynamic_created_time
+                )
+                cutoff_ts = int(time.time()) - keep_days * 86400
+                if created_ts is not None and created_ts < cutoff_ts:
+                    decision = _dyn_detail_write_guard_agg.hit(
+                        "dyn_detail_expired_write"
+                    )
+                    if decision.allowed:
+                        self.log.warning(
+                            f"event=dyn_detail_write_guard_skipped "
+                            f"keep_days={keep_days} "
+                            f"skipped_last_hour={decision.suppressed + 1} "
+                            f"last_dynamic_id={dynamic_id} "
+                            f"last_created_ts={created_ts}"
+                        )
+                    return
         async with self.async_session() as session:
             parsed_dyn_data = json.dumps(dynData, ensure_ascii=False)
             if lot_id:

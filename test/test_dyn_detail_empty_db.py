@@ -268,6 +268,38 @@ async def test_small_breakpoint_falls_back_to_configured_start_rid(
 
 
 @pytest.mark.asyncio
+async def test_small_breakpoint_is_clamped_to_window_anchor(monkeypatch) -> None:
+    """小断点重定位时用保留窗口起点锚点作为下限，避免重置到窗口外大批量回补。"""
+    push_error = mock.AsyncMock()
+    monkeypatch.setattr(dyn_detail_module, "a_push_error", push_error)
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(dyn_detail_module.asyncio, "sleep", _no_sleep)
+
+    window_anchor_rid = max(settings.DYN_DETAIL_START_RID, _ANCHOR_RID) + 1000
+    scrapy = _make_scrapy(
+        DynDetailBreakpoint(rid=1, latest_dynamic_ts=int(time.time())),
+        anchor_ids=[_ANCHOR_DYNAMIC_ID],
+        anchor_resp={"item": {"extend": {"businessId": window_anchor_rid}}},
+    )
+    scrapy.get_discontious_dynamics_by_single_detail = mock.AsyncMock(return_value=None)
+    scrapy.get_lost_lottery_notice = mock.AsyncMock(return_value=None)
+
+    await scrapy.main()
+
+    push_error.assert_not_awaited()
+    scrapy.run.assert_awaited_once()
+    assert scrapy.run.call_args.args[0].rid == window_anchor_rid
+    assert _read_cursor()["rid"] == window_anchor_rid
+    assert any(
+        "保留窗口起点" in str(call.args[0])
+        for call in scrapy.log.warning.call_args_list
+    )
+
+
+@pytest.mark.asyncio
 async def test_pending_backlog_does_not_rewind_cursor(monkeypatch) -> None:
     """重试队列有更小的 pending 时，游标仍按断点前进，不能回退重扫同一段。"""
     push_error = mock.AsyncMock()

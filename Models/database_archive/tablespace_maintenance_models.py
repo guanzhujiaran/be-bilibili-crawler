@@ -47,6 +47,9 @@ class TableTablespaceResult(CustomBaseModel):
     data_bytes: int = Field(default=0, description="重建前 data_length（字节）")
     free_bytes: int = Field(default=0, description="重建前 data_free（字节）")
     free_pct: float = Field(default=0, description="重建前空洞占比（%）")
+    row_count: int = Field(
+        default=0, description="information_schema.TABLE_ROWS 估算行数"
+    )
     is_optimized: bool = Field(default=False, description="本次是否执行了重建")
     reclaimed_bytes: int = Field(default=0, description="重建后回收的字节数（估算值）")
     skip_reason: str = Field(default="", description="未重建的原因")
@@ -61,6 +64,10 @@ class TablespaceMaintenanceResult(CustomBaseModel):
     skip_reason: str = Field(
         default="",
         description="整轮跳过的原因（如本轮归档未成功结束，不重建空腔）",
+    )
+    daily_stat_lines: list[str] = Field(
+        default_factory=list,
+        description="每日统计输出（每表一行，含 data_length/data_free/行数/本日删除/重建结果）",
     )
 
     @property

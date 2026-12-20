@@ -881,11 +881,23 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
                 return
             task_list = []
             if latest_rid < settings.DYN_DETAIL_START_RID:
-                self.log.info(
-                    f"最后 rid 过小（{latest_rid} < {settings.DYN_DETAIL_START_RID}），"
-                    "启用默认起始 rid 并补缺动态！"
-                )
-                latest_rid = settings.DYN_DETAIL_START_RID
+                configured_start = settings.DYN_DETAIL_START_RID
+                # 避免把断点重置到保留窗口之外导致再次大批量回补：配置的起始 rid
+                # 可能非常老，先用窗口起点抽奖动态反查 rid 作为安全下限，取两者较大值。
+                anchor_rid = await self._resolve_anchor_rid()
+                if anchor_rid is not None and anchor_rid > configured_start:
+                    self.log.warning(
+                        f"最后 rid 过小（{latest_rid} < {configured_start}），"
+                        f"但保留窗口起点 rid={anchor_rid} 更新，按窗口下限 "
+                        f"rid={anchor_rid} 重定位（避免回补窗口外旧动态）"
+                    )
+                    latest_rid = anchor_rid
+                else:
+                    self.log.info(
+                        f"最后 rid 过小（{latest_rid} < {configured_start}），"
+                        "启用默认起始 rid 并补缺动态！"
+                    )
+                    latest_rid = configured_start
                 self._write_persisted_cursor(latest_rid, self._cursor_source)
                 self.log.info("开始重新获取失败的动态！")
                 task1 = asyncio.create_task(
