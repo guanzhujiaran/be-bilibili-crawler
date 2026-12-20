@@ -22,8 +22,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from CONFIG import CONFIG
+from CONFIG import CONFIG, settings
 from Service.llm_service import config_store
+from Utils.代理.DnsResolver import dns_resolver
 from log.base_log import myfastapi_logger
 
 # 单库探活的总超时（秒），必须用外层 ``asyncio.timeout`` 而不是 SQLAlchemy 的
@@ -66,6 +67,19 @@ async def query_life_span(app: FastAPI):
     # 加载只为「两容器看到同一份列表」；读不到文件时回退 .env，不影响启动。
     # 只读角色不写共享配置文件，脱敏 token 自愈由 crawler 角色负责
     await config_store.apply_to_settings_async(repair=False)
+    # 与爬虫角色同口径：服务名启动解析一次并缓存，连接池重连不再触发 getaddrinfo。
+    if CONFIG.dns_cache.enabled:
+        for host, port in (
+            (settings.MYSQL_HOST, settings.MYSQL_PORT),
+            (settings.RABBITMQ_HOST, settings.RABBITMQ_PORT),
+            (settings.REDIS_HOST, settings.REDIS_PORT),
+        ):
+            if not host:
+                continue
+            try:
+                await dns_resolver.prime_host(host, port)
+            except OSError as e:
+                myfastapi_logger.warning(f"DNS 预热失败 host={host} error={e}")
     await test_query_database_connections()
     myfastapi_logger.info(
         "查询服务启动完成（只读模式：无迁移 / 无调度 / 无入库消费；"

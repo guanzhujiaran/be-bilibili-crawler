@@ -48,6 +48,7 @@ from Service.MQ.base.MQClient.BiliLotDataPublisher import BiliLotDataPublisher
 from log.base_log import request_with_proxy_logger, Voucher352_logger
 from Models.AntiRisk.Bili.WebCookie import CookieWrapper
 from Utils.代理.SealedRequests import my_async_httpx
+from Utils.代理.DnsResolver import dns_resolver, validate_proxy_endpoint
 from Utils.代理.BrowsingPacer import browsing_pacer
 from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.mdoel.RequestConf import RequestConf
@@ -725,6 +726,18 @@ class RequestWithProxy:
             proxy, is_local = await self._select_proxy_impl(request_conf, tier, scope)
         finally:
             _scope_ctx.reset(token)
+        # 选号出口防御：域名代理会把 getaddrinfo 带回请求热路径，计一条 metric。
+        # 入库侧 format_proxy 已拒绝域名；这里是兜底，固化后的 URL 视为合法。
+        proxy_str = getattr(proxy, "computed_proxy_str", None)
+        if proxy_str:
+            pinned = dns_resolver.proxy_url(proxy_str)
+            if pinned != proxy_str:
+                proxy.computed_proxy_str = pinned
+            if not validate_proxy_endpoint(pinned):
+                request_with_proxy_logger.warning(
+                    f"event=dns_proxy_domain_rejected proxy={proxy_str} "
+                    f"reject={int(CONFIG.dns_cache.reject_domain_proxies)}"
+                )
         if is_local:
             self._local_gate_stats.local_used += 1
         else:

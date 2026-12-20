@@ -18,6 +18,7 @@ from httpx._types import (
 
 from CONFIG import CONFIG
 
+from Utils.代理.DnsResolver import dns_resolver
 from Utils.代理.数据库操作.comm import get_scheme_ip_port_form_proxy_dict
 from Utils.代理.SessionPool import TRUST_ENV, web_session_pool
 from Utils.代理.network_loop import run_on_network_loop
@@ -185,7 +186,8 @@ def format_httpx_proxy(request_proxy: dict | None) -> str | None:
     if not request_proxy:
         return None
     if format_ip_str := get_scheme_ip_port_form_proxy_dict(request_proxy):
-        return format_ip_str
+        # 热路径只读启动期固化结果，绝不在这里解析域名（会把 getaddrinfo 带回请求链路）。
+        return dns_resolver.proxy_url(format_ip_str)
     else:
         return None
 

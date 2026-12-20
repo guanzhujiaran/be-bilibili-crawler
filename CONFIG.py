@@ -879,6 +879,75 @@ class ProxyHealthConfig(BaseModel):
         description="自建出口（专线）用量占比的周期日志间隔（秒）："
         "说明业务请求当前有多少走专线、多少降级到代理池，冷却起止另各打一条 WARNING",
     )
+    # ---- 健康记账合批（见 ProxyHealth._enqueue_write / _flush_writes）----
+    health_write_batch_enabled: bool = Field(
+        default=True,
+        description="代理健康记账是否走内存队列 + 后台 flusher 合批写 Redis。"
+        "关闭后恢复为每次 record_* 同步写 pipeline（回滚开关）",
+    )
+    health_write_batch_size: int = Field(
+        default=100,
+        ge=1,
+        description="合批写：缓冲区达到多少条命令就立即 flush 一次 pipeline",
+    )
+    health_write_flush_interval: float = Field(
+        default=1.0,
+        gt=0,
+        description="合批写：后台 flusher 的最大等待窗口（秒）。"
+        "进程被杀/重启时未落盘的记账允许丢失（只影响健康度，不影响任务）",
+    )
+    health_write_max_buffer: int = Field(
+        default=2000,
+        ge=1,
+        description="合批写：缓冲上限，超过则强制 flush（防止异常流量下内存无界增长）",
+    )
+
+
+class DnsCacheConfig(BaseModel):
+    """DNS 解析缓存（TTL + 单飞 + 并发上限）。
+
+    env 覆盖（嵌套双下划线）：``DNS_CACHE__TTL_SECONDS=600``、``DNS_CACHE__ENABLED=false``。
+    只做通用机制，不含任何站点 / 业务专属逻辑。
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="是否启用 DNS 缓存。关闭后 resolve_host 直接走 loop.getaddrinfo（回滚开关）",
+    )
+    ttl_seconds: int = Field(
+        default=300,
+        ge=1,
+        description="DNS 缓存 TTL（秒）。容器服务名在启动预热后，过期才重新解析",
+    )
+    max_concurrent: int = Field(
+        default=8,
+        ge=1,
+        description="全局并发解析上限：同一事件循环内同时进行的 getaddrinfo 数量",
+    )
+    slow_threshold_seconds: float = Field(
+        default=0.2,
+        gt=0,
+        description="getaddrinfo 耗时超过该阈值记 WARNING，其余 debug",
+    )
+    pin_proxy_hosts: bool = Field(
+        default=True,
+        description="启动时把自建出口代理 URL 的域名 host 一次性解析固化为 IP。"
+        "关闭后代理 URL 原样交给 libcurl",
+    )
+    pin_service_hosts: bool = Field(
+        default=True,
+        description="导入期一次性解析 MySQL/Redis/RabbitMQ 的容器服务名为 IP 并固化到连接串。"
+        "这样连接池重建时不再触发 getaddrinfo 风暴；关闭后保留服务名（回滚开关）",
+    )
+    reject_domain_proxies: bool = Field(
+        default=True,
+        description="代理入库/选号前是否拒绝域名代理（只允许 IP:port）。"
+        "关闭后仅记 metric 不拦截",
+    )
+    warm_service_hosts: list[str] = Field(
+        default_factory=list,
+        description="除内置基础设施 host 外，启动期额外预热的 host 列表",
+    )
 
 
 class ProxyRetryTierConfig(BaseModel):
@@ -1564,6 +1633,8 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     crawler_alert: CrawlerAlertConfig = CrawlerAlertConfig()
     # ===== 代理健康状态机（Redis 热缓存 + 定期回写 MySQL）=====
     proxy_health: ProxyHealthConfig = ProxyHealthConfig()
+    # ===== DNS 解析缓存（TTL + 单飞 + 并发上限 + 耗时打点）=====
+    dns_cache: DnsCacheConfig = DnsCacheConfig()
     # ===== 代理错误重试预算分级（fast / slow）=====
     proxy_retry: ProxyRetryConfig = ProxyRetryConfig()
     # ===== B 站 web cookie 池（预热 / 容量 / 352 判定 / Redis 持久化）=====
@@ -1810,6 +1881,52 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
 settings = Settings()
 
 
+#: 导入期解析出的 服务名 → IP 映射（供 DnsResolver / 运维查看）。
+SERVICE_HOST_IPS: dict[str, str] = {}
+
+
+def _pin_service_hosts() -> None:
+    """导入期一次性把非 TLS 容器服务名解析为 IP 并固化到 settings。
+
+    只处理 MySQL / Redis / RabbitMQ：这些连接串不带 TLS/SNI，换成 IP 不影响证书
+    校验；HTTP(S) 服务（unidbg / llama.cpp / v2ray）保留域名，避免 SNI / Host 头出错。
+    解析失败时保留原 host，行为与改造前完全一致。
+    """
+    if not settings.dns_cache.enabled or not settings.dns_cache.pin_service_hosts:
+        return
+    import ipaddress as _ipaddress
+    import socket as _socket
+
+    for name in ("MYSQL_HOST", "REDIS_HOST", "RABBITMQ_HOST"):
+        host = getattr(settings, name, "")
+        if not host:
+            continue
+        try:
+            _ipaddress.ip_address(host)
+            continue  # 已经是 IP 字面量
+        except ValueError:
+            pass
+        try:
+            infos = _socket.getaddrinfo(host, None, type=_socket.SOCK_STREAM)
+        except OSError:
+            continue
+        ipv4: str | None = None
+        ipv6: str | None = None
+        for info in infos:
+            address = str(info[4][0])
+            if ":" in address:
+                ipv6 = ipv6 or address
+            else:
+                ipv4 = ipv4 or address
+        ip = ipv4 or ipv6
+        if ip:
+            SERVICE_HOST_IPS[host] = ip
+            setattr(settings, name, ip)
+
+
+_pin_service_hosts()
+
+
 class ModelName(StrEnumAutoDoc):
     """模型名称枚举，集中管理所有使用的 LLM / 嵌入模型名"""
 
@@ -2017,6 +2134,8 @@ class _CONFIG:
     crawler_alert = settings.crawler_alert
     # 代理健康状态机 / 重试预算分级（选代理、错误分流、背压都从这里读）
     proxy_health = settings.proxy_health
+    dns_cache = settings.dns_cache
+    service_host_ips = SERVICE_HOST_IPS
     proxy_retry = settings.proxy_retry
     # B 站 web cookie 池 / gRPC 设备池风控参数
     bili_cookie = settings.bili_cookie

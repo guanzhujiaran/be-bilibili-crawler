@@ -19,6 +19,8 @@ from Service.MQ.base.MQClient.BiliLotDataPublisher import BiliLotDataPublisher
 from Utils.FastAPI.alembic_manager import check_schemas, run_alembic_upgrade_head
 from Utils.FastAPI.loop_monitor import start_event_loop_stall_monitor
 from Utils.FastAPI.memory_sampler import start_memory_sampler
+from Utils.代理.DnsResolver import dns_resolver
+from Utils.代理.数据库操作.ProxyHealth import proxy_health_store
 from Utils.通用.Common import GLOBAL_SCHEDULER, asyncio_gather
 from Utils.代理.数据库操作.async_proxy_op_alchemy_mysql_ver import SQLHelper
 from log.base_log import myfastapi_logger
@@ -192,6 +194,10 @@ async def life_span(app: FastAPI):
     # 文件 IO（含脱敏 token 自愈写回）放线程池，启动阶段不阻塞事件循环
     await config_store.apply_to_settings_async()
     stage.mark("llm_config_applied")
+    # DNS 预热必须先于任何连接探测：服务名解析一次后写入缓存，
+    # 后续 DB / Redis / RabbitMQ / curl 连接池重连不再触发 getaddrinfo 风暴。
+    await warm_dns_cache()
+    stage.mark("warm_dns_cache")
 
     if settings.is_api_only:
         # 「只提供接口、不爬取」角色（SERVICE_ROLE=api，本地开发用）：
@@ -310,6 +316,9 @@ async def life_span(app: FastAPI):
         asyncio.create_task(_prune_proxy_health_state_sets_quietly())
     )
     stage.mark("proxy_health_prune_task_started")
+    # 代理健康记账后台 flusher：把每请求的 Redis pipeline 攒成 0.5~2s 的合批写。
+    await proxy_health_store.start_write_flusher()
+    stage.mark("proxy_health_write_flusher_started")
     # 汇总一行：启动到此结束，yield 之后服务对外可用
     stage.mark("startup_done", extra=f"background_tasks={len(back_ground_tasks)}")
     # 启动完成、模块 / 类 / 函数等对象已经稳定：把它们移出 GC 扫描集合，
@@ -324,6 +333,9 @@ async def life_span(app: FastAPI):
     [x.cancel() for x in back_ground_tasks]
     await asyncio_gather(*back_ground_tasks, log=myfastapi_logger)
     stage.mark("background_tasks_cancelled")
+    # 合批写 flusher 最后落盘一次，进程重启时未 flush 的记账允许丢失（只影响健康度）。
+    await proxy_health_store.stop_write_flusher()
+    stage.mark("proxy_health_write_flusher_stopped")
     # 关闭 Web 会话池：AsyncSession 的 curl 句柄必须在事件循环结束前显式释放，
     # 否则进程退出时连接会以「半开」状态留在系统里（容器重启后上游侧仍见到旧连接）。
     from Utils.代理.SessionPool import web_session_pool
@@ -457,6 +469,50 @@ async def probe_database_connections():
         )
     else:
         myfastapi_logger.info("全部数据库连接正常")
+
+
+async def warm_dns_cache() -> None:
+    """启动期一次性解析容器服务名 / 自建出口代理 host，结果写入 DNS 缓存。
+
+    这样后续连接池重连（Redis / MySQL / RabbitMQ / curl_cffi）拿到的都是缓存里的
+    IP 字面量（由 ``resolve_host`` 命中缓存后供 ``create_connection`` 使用），
+    不再因为 ``uv_getaddrinfo`` 风暴把进程整体冻住。失败只告警，不阻断启动。
+    """
+    cfg = CONFIG.dns_cache
+    if not cfg.enabled:
+        myfastapi_logger.info("DNS 缓存已关闭（DNS_CACHE__ENABLED=false），跳过启动预热")
+        return
+    targets: list[tuple[str, int]] = [
+        (settings.MYSQL_HOST, settings.MYSQL_PORT),
+        (settings.REDIS_HOST, settings.REDIS_PORT),
+        (settings.RABBITMQ_HOST, settings.RABBITMQ_PORT),
+        (settings.MILVUS_HOST, settings.MILVUS_PORT),
+        (settings.UNIDBG_HOST, settings.UNIDBG_PORT),
+        (settings.V2RAY_HOST, settings.V2RAY_PORT),
+        (settings.LLAMA_HOST, settings.LLAMA_PORT),
+    ]
+    targets.extend((host, 0) for host in cfg.warm_service_hosts)
+    warmed = 0
+    for host, port in dict.fromkeys(targets):
+        if not host:
+            continue
+        try:
+            result = await dns_resolver.prime_host(host, port)
+            if result:
+                warmed += 1
+        except OSError as e:
+            myfastapi_logger.warning(f"DNS 预热失败 host={host} port={port} error={e}")
+    # 自建出口代理 URL（可能是 host.docker.internal）：只解析一次并固化。
+    if settings.PROXY_SERVER:
+        try:
+            pinned = await dns_resolver.pin_proxy_url(settings.PROXY_SERVER)
+            myfastapi_logger.info(
+                f"DNS 预热完成 hosts={warmed}/{len(targets)} proxy={pinned or settings.PROXY_SERVER}"
+            )
+        except OSError as e:
+            myfastapi_logger.warning(f"代理 host 预热失败 url={settings.PROXY_SERVER} error={e}")
+    else:
+        myfastapi_logger.info(f"DNS 预热完成 hosts={warmed}/{len(targets)}（未配置代理）")
 
 
 async def test_port_connectivity(

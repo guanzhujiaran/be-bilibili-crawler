@@ -11,6 +11,8 @@
 
 import time
 
+import pytest
+
 from CONFIG import CONFIG
 from Service.BaseCrawler.resilience import ProxyCircuitBreaker
 from Utils.代理.mdoel.RiskScope import risk_scope_of
@@ -19,6 +21,12 @@ from Utils.代理.数据库操作.ProxyHealth import (
     ProxyHealthStore,
     proxy_prefix_of,
 )
+
+
+@pytest.fixture(autouse=True)
+def _legacy_write_through(monkeypatch):
+    """本文件断言 Redis 命令的即时可见性，关闭合批以保持原有写穿语义。"""
+    monkeypatch.setattr(CONFIG.proxy_health, "health_write_batch_enabled", False)
 
 
 # ---------------------------------------------------------------------------

@@ -15,6 +15,8 @@
 
 import inspect
 
+import pytest
+
 from CONFIG import CONFIG
 from Utils.代理.数据库操作 import ProxyEvent
 from Utils.代理.数据库操作.ProxyHealth import (
@@ -95,6 +97,12 @@ class _FakeRedis:
     async def set(self, key, value, nx=False, ex=None):
         self.commands.append(("set", key))
         return True
+
+
+@pytest.fixture(autouse=True)
+def _legacy_write_through(monkeypatch):
+    """本文件断言 Redis 命令的即时可见性，关闭合批以保持原有写穿语义。"""
+    monkeypatch.setattr(CONFIG.proxy_health, "health_write_batch_enabled", False)
 
 
 def _store_with_fake_redis(monkeypatch) -> tuple[ProxyHealthStore, _FakeRedis]:

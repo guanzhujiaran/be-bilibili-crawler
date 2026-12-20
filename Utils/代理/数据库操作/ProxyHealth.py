@@ -46,11 +46,14 @@
 """
 
 import asyncio
+import contextlib
 import math
 import random
 import secrets
+import threading
 import time
-from typing import Iterable, Sequence
+from collections.abc import Callable
+from typing import Any, Iterable, Sequence
 
 import redis.asyncio as aioredis
 from bili_common.models import StrEnumAutoDoc
@@ -463,6 +466,18 @@ class ProxyHealthStore:
         # 只读到期项，避免每 60s 把上千个前缀的 HGETALL / SMEMBERS 全量解析一遍。
         # 键是 (命名空间, 成员)：命名空间 "a"=地址级、"p"=前缀级，两者不会互相覆盖。
         self._persist_seen: dict[tuple[str, str], float] = {}
+        # ---- 健康记账合批（write-behind）----
+        # 每次 record_success / record_failure 都同步执行 2 次 Redis pipeline，
+        # 在风控风暴时会放大连接创建 → getaddrinfo 风暴。这里把「写」攒进内存队列，
+        # 由后台 flusher 每 0.5~2s 合批成一次 pipeline；读（_read_state）仍同步，
+        # 保证状态迁移计算读到的前值是最新落库值（最终一致只影响写，不影响准入判定）。
+        self._write_buffer: list[Callable[[Any], None]] = []
+        self._write_buffer_lock = threading.Lock()
+        self._flush_tasks: set[asyncio.Task[None]] = set()
+        self._flush_loop_task: asyncio.Task[None] | None = None
+        # 合批写入的前缀冷却本地镜像：冷却是「准入判定」，不能因为写被延迟而
+        # 把刚命中风控的代理误判为可用。写缓冲时同步更新，读取时取本地与 Redis 的较大值。
+        self._local_prefix_cooling: dict[tuple[str, str], int] = {}
 
     # region 基础设施
     @property
@@ -482,6 +497,9 @@ class ProxyHealthStore:
         if self._pool is None:
             redis_cfg = CONFIG.database.proxyRedis
             cfg = self.cfg
+            # host 已在 CONFIG 导入期由服务名固化为 IP（DNS_CACHE__PIN_SERVICE_HOSTS），
+            # 连接池重连不再触发 getaddrinfo；health_check_interval 让空闲连接轻量探活，
+            # 避免超时后整池同时重连形成解析 / 握手风暴。
             self._pool = aioredis.ConnectionPool.from_url(
                 url=(
                     f"redis://:{redis_cfg.pwd}@{redis_cfg.host}:{redis_cfg.port}"
@@ -490,8 +508,13 @@ class ProxyHealthStore:
                 max_connections=64,
                 socket_timeout=cfg.redis_timeout,
                 socket_connect_timeout=cfg.redis_timeout,
+                socket_keepalive=True,
+                health_check_interval=30,
             )
-        self._client = aioredis.Redis(connection_pool=self._pool)
+        self._client = aioredis.Redis(
+            connection_pool=self._pool,
+            health_check_interval=30,
+        )
         return self._client
 
     def _warn(self, msg: str) -> None:
@@ -501,6 +524,76 @@ class ProxyHealthStore:
             return
         self._warn_ts = now
         sql_log.warning(f"代理健康缓存不可用（本次仅告警一次/分钟）：{msg}")
+
+    # region 健康记账合批（write-behind）
+    def _enqueue_write(self, build_commands: Callable[[Any], None]) -> None:
+        """把一次「写 pipeline 的命令序列」攒进内存队列，不等待 Redis 往返。
+
+        ``build_commands(pipe)`` 必须是纯函数式的：在 flusher 里拿到一个 pipeline 后
+        重放命令。调用方传进来的闭包已对 record 做 ``model_copy(deep=True)``，
+        后续业务对返回 record 的改动不会污染待写内容。
+        """
+        cfg = self.cfg
+        if not cfg.health_write_batch_enabled:
+            return
+        with self._write_buffer_lock:
+            self._write_buffer.append(build_commands)
+            should_flush = len(self._write_buffer) >= cfg.health_write_batch_size
+        if should_flush:
+            self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        """在后台调度一次 flush（绝不在请求返回路径同步等 Redis）。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # 无事件循环（同步上下文）：交给后台周期 flusher
+        task = loop.create_task(self.flush_writes())
+        self._flush_tasks.add(task)
+        task.add_done_callback(self._flush_tasks.discard)
+
+    async def flush_writes(self) -> None:
+        """把缓冲的写命令合成一次 pipeline 执行（单测可直接 await 本方法）。"""
+        cfg = self.cfg
+        with self._write_buffer_lock:
+            if not self._write_buffer:
+                return
+            batch = self._write_buffer[: cfg.health_write_max_buffer]
+            self._write_buffer = self._write_buffer[cfg.health_write_max_buffer :]
+        try:
+            client = self._get_client()
+            async with client.pipeline(transaction=False) as pipe:
+                for build_commands in batch:
+                    build_commands(pipe)
+                await pipe.execute()
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"合批写入健康记录失败（{len(batch)} 条）：{type(e).__name__} {e}")
+
+    async def _periodic_flush(self) -> None:
+        """后台定时 flusher：按窗口把未落盘的记账写回 Redis。"""
+        while True:
+            await asyncio.sleep(self.cfg.health_write_flush_interval)
+            await self.flush_writes()
+
+    async def start_write_flusher(self) -> None:
+        """启动后台 flusher（ lifespan 调用；重复调用幂等）。"""
+        if self._flush_loop_task and not self._flush_loop_task.done():
+            return
+        self._flush_loop_task = asyncio.create_task(self._periodic_flush())
+
+    async def stop_write_flusher(self) -> None:
+        """停止 flusher 并落盘最后一批，避免退出时丢太多记账。"""
+        if self._flush_loop_task:
+            self._flush_loop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._flush_loop_task
+            self._flush_loop_task = None
+        await self.flush_writes()
+        for task in list(self._flush_tasks):
+            if not task.done():
+                task.cancel()
+
+    # endregion 健康记账合批
 
     @staticmethod
     def _detail_key(proxy_key: str) -> str:
@@ -1011,14 +1104,21 @@ class ProxyHealthStore:
         if not prefix:
             return 0
         effective = self._effective_scope(scope)
+        now = int(time.time())
+        # 本地镜像优先：合批写尚未落盘时，刚施加的冷却必须立即对准入生效。
+        local_until = self._local_prefix_cooling.get((effective, prefix), 0)
+        if local_until <= now:
+            self._local_prefix_cooling.pop((effective, prefix), None)
+            local_until = 0
         try:
             client = self._get_client()
             raw = await client.hget(self._prefix_detail_key(prefix, effective), "cd")
         except Exception as e:  # noqa: BLE001
-            self._warn(f"读取前缀冷却失败：{type(e).__name__} {e}")
-            return 0
-        now = int(time.time())
-        until = int(float(raw or 0))
+            raw = None
+            if not local_until:
+                self._warn(f"读取前缀冷却失败：{type(e).__name__} {e}")
+                return 0
+        until = max(local_until, int(float(raw or 0)))
         self._note_prefix_cooldown(prefix, until > now, until, now, effective)
         return until if until > now else 0
 
@@ -1182,6 +1282,7 @@ class ProxyHealthStore:
         等历史计数，避免解除后立刻被认为「从未失败过」。
         """
         effective = self._effective_scope(scope)
+        self._local_prefix_cooling.pop((effective, prefix), None)
         result = PrefixCoolingClearResult(
             prefix=prefix, scope=effective, operator=operator, reason=reason
         )
@@ -2010,27 +2111,52 @@ class ProxyHealthStore:
         """
         # 自建出口永远不写地址级（同 ``_queue_state_write`` 的防御口径）
         address_level = write_address and not is_self_built_exit(proxy_key)
+        # 快照：合批写入会在请求返回之后才重放命令，不能让调用方后续的字段改动污染待写内容。
+        record_snapshot = record.model_copy(deep=True)
+        prefix_snapshot = {name: item.model_copy(deep=True) for name, item in prefix_records.items()}
+
+        def build_commands(pipe: Any) -> None:
+            if address_level:
+                self._queue_state_write(pipe, proxy_key, record_snapshot, previous_state)
+            if prefix:
+                for scope_name, prefix_record in prefix_snapshot.items():
+                    self._queue_prefix_write(
+                        pipe,
+                        proxy_key,
+                        prefix,
+                        prefix_record,
+                        prefix_previous_states.get(scope_name),
+                        write_state=(
+                            True
+                            if prefix_write_state is None
+                            else prefix_write_state.get(scope_name, True)
+                        ),
+                        register_member=register_member and address_level,
+                        scope=scope_name,
+                    )
+
+        if self.cfg.health_write_batch_enabled:
+            # 冷却立即进本地镜像（准入判定不能等 flusher），其余字段走合批。
+            if prefix:
+                for scope_name, prefix_record in prefix_snapshot.items():
+                    write_state = (
+                        True
+                        if prefix_write_state is None
+                        else prefix_write_state.get(scope_name, True)
+                    )
+                    if write_state and prefix_record.cooldown_until:
+                        scope_key = self._normalize_scope(scope_name)
+                        key = (scope_key, prefix)
+                        self._local_prefix_cooling[key] = max(
+                            self._local_prefix_cooling.get(key, 0),
+                            prefix_record.cooldown_until,
+                        )
+            self._enqueue_write(build_commands)
+            return
         try:
             client = self._get_client()
             async with client.pipeline(transaction=False) as pipe:
-                if address_level:
-                    self._queue_state_write(pipe, proxy_key, record, previous_state)
-                if prefix:
-                    for scope_name, prefix_record in prefix_records.items():
-                        self._queue_prefix_write(
-                            pipe,
-                            proxy_key,
-                            prefix,
-                            prefix_record,
-                            prefix_previous_states.get(scope_name),
-                            write_state=(
-                                True
-                                if prefix_write_state is None
-                                else prefix_write_state.get(scope_name, True)
-                            ),
-                            register_member=register_member and address_level,
-                            scope=scope_name,
-                        )
+                build_commands(pipe)
                 await pipe.execute()
         except Exception as e:  # noqa: BLE001
             self._warn(f"写入健康记录失败：{type(e).__name__} {e}")
