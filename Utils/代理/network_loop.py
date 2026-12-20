@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from CONFIG import CONFIG
-from log.base_log import request_with_proxy_logger
+from log.base_log import myfastapi_logger, request_with_proxy_logger
 
 T = TypeVar("T")
 
@@ -312,13 +312,16 @@ class NetworkLoop:
                     "count": self._lag_count,
                 }
             if should_log:
-                request_with_proxy_logger.warning(
+                stall_msg = (
                     f"event=network_loop_stall blocked={delayed:.2f}s "
                     f"threshold={self._lag_threshold:.2f}s count={stats['count']} "
                     f"pending={stats['pending']} submitted={stats['submitted']} "
                     "（curl_cffi 网络 I/O 循环自身繁忙：主事件循环不受影响，"
                     "持续出现说明网络线程或宿主 CPU 已饱和）"
                 )
+                # 验收脚本按 error_fastapi_log.log 统计；代理日志侧保留同一条便于排障。
+                myfastapi_logger.warning(stall_msg)
+                request_with_proxy_logger.warning(stall_msg)
 
 
 #: 进程级单例：``MYASYNCHTTPX`` / 会话池 / lifespan shutdown 共用
