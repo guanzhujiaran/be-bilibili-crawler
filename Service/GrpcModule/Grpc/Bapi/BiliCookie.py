@@ -33,7 +33,10 @@ class BiliCookieGenerationError(RuntimeError):
 
 
 # --- Cookie池状态变量 ---
+#: 只保护内存池（_fake_cookie_list / _cookie_queue_num）的读写，绝不跨 await 网络 IO
 _cookie_lock = asyncio.Lock()
+#: 池空时的 single-flight 锁：只允许一个协程去读 Redis / 现场生成，避免并发重复生成
+_cookie_fill_lock = asyncio.Lock()
 _fake_cookie_list: list[CookieWrapper] = []
 _cookie_queue_num = 0
 #: 当前使用的 cookie 生成器。默认惰性创建；被取消 / 关闭后可随时重建（见 ``_next_bili_cookie``）。
@@ -237,13 +240,27 @@ def _remember_cookie(cookie_data: CookieWrapper) -> None:
 async def get_bili_cookie() -> CookieWrapper:
     """从池中获取一个可用的 Bilibili Cookie。
 
-    优先 Redis（跨进程复用）→ 进程内存池 → 现场生成并回写。
+    进程内存池快路径 → Redis（跨进程复用，进程内 decoded LRU）→ 现场生成并回写。
+    ``_cookie_lock`` 只保护内存池读写，Redis 读取 / 慢速生成放到 ``_cookie_fill_lock``
+    做 single-flight：既不把内存池读锁占在 Redis 网络等待上，也避免并发请求重复生成。
     Redis 任何异常都只降级为未命中，不阻断业务。
     """
     global _cookie_queue_num
     cfg = CONFIG.bili_cookie
 
+    # 快路径：内存池已有可用 cookie 时直接返回，不查 Redis、不拿生成锁
     async with _cookie_lock:
+        usable = _prune_cookie_pool()
+        if usable:
+            return random.choice(usable)
+
+    # 慢路径：池空时只允许一个协程去 Redis 或现场生成
+    async with _cookie_fill_lock:
+        async with _cookie_lock:
+            usable = _prune_cookie_pool()
+            if usable:
+                return random.choice(usable)
+
         store = get_cookie_store()
         if store is not None:
             remote = await store.random_usable()
@@ -251,17 +268,17 @@ async def get_bili_cookie() -> CookieWrapper:
                 bapi_log.debug(
                     f"cookie 池命中 Redis：{remote.ck.gen_web_cookie_params.uuid}"
                 )
-                _remember_cookie(remote)
+                async with _cookie_lock:
+                    _remember_cookie(remote)
                 return remote
 
-        usable = _prune_cookie_pool()
-        if usable:
-            return random.choice(usable)
-
         # 池里没有可用 cookie（首次 / 全被剔除）：生成一个新的补进去
-        _cookie_queue_num += 1
+        async with _cookie_lock:
+            _cookie_queue_num += 1
+            queue_num = _cookie_queue_num
+            pool_num = len(_fake_cookie_list)
         bapi_log.debug(
-            f"当前cookie池数量：{len(_fake_cookie_list)}，总共{_cookie_queue_num}个cookie，前往获取新的cookie"
+            f"当前cookie池数量：{pool_num}，总共{queue_num}个cookie，前往获取新的cookie"
         )
         new_ck = await _next_bili_cookie()
         cookie_data = CookieWrapper(
@@ -270,7 +287,8 @@ async def get_bili_cookie() -> CookieWrapper:
             expire_ts=int(time.time() + cfg.ttl_seconds),
             max_352_prefixes=cfg.max_352_prefixes,
         )
-        _remember_cookie(cookie_data)
+        async with _cookie_lock:
+            _remember_cookie(cookie_data)
         if store is not None:
             await store.save(cookie_data)
         return cookie_data

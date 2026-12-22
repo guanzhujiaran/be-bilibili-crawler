@@ -1300,7 +1300,7 @@ class GetProxyMethods:
                 headers=headers,
             )
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 script = html.select('script[type="text/javascript"]')
                 json_str = ""
                 for x in filter(lambda y: y.text and "valid_minute" in y.text, script):
@@ -1345,7 +1345,7 @@ class GetProxyMethods:
                 headers=headers,
             )
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 script = html.select('script[type="text/javascript"]')
                 json_str = ""
                 for x in filter(
@@ -1389,7 +1389,7 @@ class GetProxyMethods:
                 proxies=(await SQLHelper.select_score_top_proxy()).proxy,
             )
             if req.status_code == 200:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")
                 proxies = []
                 for i in range(len(td) // 9):
@@ -1428,7 +1428,7 @@ class GetProxyMethods:
             )
 
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")[6:]
                 proxies = []
                 for i in range(len(td) // 5):
@@ -1768,7 +1768,7 @@ class GetProxyMethods:
             )
 
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")
                 proxies = []
                 for i in range(len(td) // 5):
@@ -1809,7 +1809,7 @@ class GetProxyMethods:
             )
 
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")
                 proxies = []
                 for i in range(len(td) // 7):
@@ -1847,7 +1847,7 @@ class GetProxyMethods:
                 verify=False,
             )
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")
                 proxies = []
                 for i in range(len(td) // 7):
@@ -1887,7 +1887,7 @@ class GetProxyMethods:
             )
 
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tbody>tr>th")
                 proxies = []
                 for i in range(len(td) // 7):
@@ -1933,7 +1933,7 @@ class GetProxyMethods:
             verify=False,
         )
         if req:
-            html = bs4.BeautifulSoup(req.text, "html.parser")
+            html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
             td = html.select("tr>td")
             proxies = []
             for i in range(len(td) // 10):
@@ -2008,7 +2008,7 @@ class GetProxyMethods:
             )
 
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")
                 proxies = []
                 for i in range(len(td) // 6):
@@ -2327,7 +2327,7 @@ class GetProxyMethods:
                 verify=False,
             )
             if req:
-                html = bs4.BeautifulSoup(req.text, "html.parser")
+                html = await asyncio.to_thread(bs4.BeautifulSoup, req.text, "html.parser")
                 td = html.select("tr>td")
                 for i in range(len(td) // 9):
                     proxy_str = (

@@ -121,10 +121,12 @@ class CookieWrapper:
 
     @classmethod
     def from_record(cls, data: dict) -> "CookieWrapper":
-        """从 Redis 记录还原。
+        """从 Redis 记录还原（0 次调用 ``FingerprintGenerator.generate``）。
 
-        ``GenWebCookieParams.model_post_init`` 会重新生成 payload / buvid_fp
-        （内部含随机 canvas 串），因此这里用序列化时保存的 ``buvid_fp`` 覆盖回去，
+        通过校验上下文 ``skip_fingerprint`` 让 ``GenWebCookieParams`` 直接沿用记录里的
+        renderer / vendor / deviceMemory / CPUCoreNum / payload_str / buvid_fp，
+        不再重算 browserforge 指纹（原先即使覆盖 buvid_fp 也会白跑一次 ~2ms 生成）。
+        兼容旧记录里可能存在的 null 指纹字段，并用保存的 ``buvid_fp`` 兜底覆盖，
         保证「同一个 cookie 反序列化后指纹不变」，否则服务端会看到同一 buvid
         对应两套 fp。
         """
@@ -147,7 +149,12 @@ class CookieWrapper:
             if params_payload.get(key) is None:
                 params_payload[key] = default
         ck_payload["gen_web_cookie_params"] = params_payload
-        ck = BiliWebCookie.model_validate(ck_payload)
+        ck = BiliWebCookie.model_validate(
+            ck_payload,
+            context={
+                GenWebCookieParams.SKIP_FINGERPRINT_CONTEXT_KEY: True,
+            },
+        )
         if saved_buvid_fp:
             ck.gen_web_cookie_params.buvid_fp = saved_buvid_fp
             ck.buvid_fp = saved_buvid_fp

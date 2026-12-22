@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import OrderedDict
 
 import redis.asyncio as aioredis
 
@@ -25,6 +26,8 @@ from Models.AntiRisk.Bili.WebCookie import CookieWrapper
 
 #: Redis 异常告警限流（秒）
 _WARN_INTERVAL = 60.0
+#: 进程内 decoded cookie LRU 上限（uuid -> CookieWrapper），避免同一 cookie 反复反序列化
+_DECODED_CACHE_SIZE = 128
 
 
 class CookieRedisStore:
@@ -43,20 +46,21 @@ class CookieRedisStore:
         self._client = client
         self._pool: aioredis.ConnectionPool | None = None
         self._last_warn_ts = 0.0
+        self._decoded_cache: OrderedDict[str, CookieWrapper] = OrderedDict()
 
     # ---- 连接 ----
     def _get_client(self) -> aioredis.Redis:
-        if self._client is not None:
-            return self._client
-        conf = CONFIG.database.commStorageRedis
-        if self._pool is None:
-            self._pool = aioredis.ConnectionPool.from_url(
-                f"redis://:{conf.pwd}@{conf.host}:{conf.port}/{conf.db}?decode_responses=True",
-                socket_timeout=self.timeout,
-                socket_connect_timeout=self.timeout,
-                max_connections=16,
-            )
-        return aioredis.Redis(connection_pool=self._pool)
+        if self._client is None:
+            conf = CONFIG.database.commStorageRedis
+            if self._pool is None:
+                self._pool = aioredis.ConnectionPool.from_url(
+                    f"redis://:{conf.pwd}@{conf.host}:{conf.port}/{conf.db}?decode_responses=True",
+                    socket_timeout=self.timeout,
+                    socket_connect_timeout=self.timeout,
+                    max_connections=16,
+                )
+            self._client = aioredis.Redis(connection_pool=self._pool)
+        return self._client
 
     def _warn(self, action: str, err: BaseException) -> None:
         now = time.monotonic()
@@ -90,16 +94,32 @@ class CookieRedisStore:
             return None
         return self._decode(uuid, raw)
 
+    def _remember_decoded(self, uuid: str, cookie: CookieWrapper) -> None:
+        self._decoded_cache[uuid] = cookie
+        self._decoded_cache.move_to_end(uuid)
+        while len(self._decoded_cache) > _DECODED_CACHE_SIZE:
+            self._decoded_cache.popitem(last=False)
+
     def _decode(self, uuid: str, raw: str | None) -> CookieWrapper | None:
         if not raw:
+            self._decoded_cache.pop(uuid, None)
             return None
+        now = int(time.time())
+        cached = self._decoded_cache.get(uuid)
+        if cached is not None:
+            if cached.expire_ts <= now or not cached.able:
+                self._decoded_cache.pop(uuid, None)
+                return None
+            self._decoded_cache.move_to_end(uuid)
+            return cached
         try:
             cookie = CookieWrapper.from_record(json.loads(raw))
         except (ValueError, TypeError, KeyError) as e:
             bapi_log.warning(f"cookie Redis 记录损坏，已剔除 {uuid}：{type(e).__name__} {e}")
             return None
-        if cookie.expire_ts <= int(time.time()) or not cookie.able:
+        if cookie.expire_ts <= now or not cookie.able:
             return None
+        self._remember_decoded(uuid, cookie)
         return cookie
 
     async def random_usable(self) -> CookieWrapper | None:
@@ -151,6 +171,7 @@ class CookieRedisStore:
             await client.set(self._key(uuid), json.dumps(cookie.to_record()), ex=ttl)
             await client.zadd(self._lru_key, {uuid: int(time.time())})
             await self._trim(client)
+            self._remember_decoded(uuid, cookie)
             return True
         except Exception as e:  # noqa: BLE001
             self._warn("写入", e)
@@ -165,6 +186,8 @@ class CookieRedisStore:
     async def _drop_many(self, uuids: list[str]) -> None:
         if not uuids:
             return
+        for uuid in uuids:
+            self._decoded_cache.pop(uuid, None)
         client = self._get_client()
         async with client.pipeline(transaction=False) as pipe:
             for uuid in uuids:

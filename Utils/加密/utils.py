@@ -7,7 +7,7 @@ import random
 import string
 import struct
 import time
-from typing import Optional, Literal, Any
+from typing import Optional, Literal, Any, ClassVar
 from pydantic import Field
 from Models.base.custom_pydantic import CustomBaseModel
 from browserforge.fingerprints import FingerprintGenerator
@@ -183,12 +183,25 @@ class GenWebCookieParams(CustomBaseModel):
 """,
     )
 
+    #: 反序列化专用校验上下文开关：``model_validate(..., context={"skip_fingerprint": True})``
+    #: 时跳过 browserforge 指纹重算，直接沿用 Redis 记录里的指纹字段与 payload_str/buvid_fp。
+    SKIP_FINGERPRINT_CONTEXT_KEY: ClassVar[str] = "skip_fingerprint"
+
     def model_post_init(self, context: Any):
         """
         在模型初始化后，自动生成并填充随机的 renderer 和 webgl 信息。
         - webgl_renderer 格式为: ANGLE (...) Google Inc. (厂商)
         - renderer 格式为: ANGLE (...) #X...随机ID...
+
+        反序列化路径通过校验上下文 ``{"skip_fingerprint": True}`` 显式跳过指纹生成：
+        单次 browserforge 生成约 2ms，且在 cookie 池中会被并发 / 全局锁放大，
+        同时重算会覆盖记录里已激活的 renderer/vendor/deviceMemory/CPUCoreNum/buvid_fp。
         """
+        if (
+            isinstance(context, dict)
+            and context.get(self.SKIP_FINGERPRINT_CONTEXT_KEY)
+        ):
+            return
         rand_finger = fingerprint_generator.generate()
         # 指纹库在无头 / 受限环境可能返回 None；字段声明是 int/str，
         # 直接赋值会绕过校验，导致后续序列化出 null 再反序列化时失败。

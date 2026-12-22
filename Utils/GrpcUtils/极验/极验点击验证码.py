@@ -215,9 +215,13 @@ class GeetestV3Breaker:
                 return ""
 
             try:
-                validation = await asyncio.to_thread(
-                    self.click.simple_match_retry, gt, challenge
-                )
+                # ClickPy() 首次构造会加载 ~66MB ONNX 并建 onnxruntime session，
+                # 持有 GIL 0.5–1.6s；把惰性属性访问与识别一起放进 worker 线程，
+                # 避免在事件循环线程里首次加载模型。
+                def _solve_click() -> str:
+                    return self.click.simple_match_retry(gt, challenge)
+
+                validation = await asyncio.to_thread(_solve_click)
             except Exception as solve_err:
                 # MissingParam("data") 是 SDK 侧契约错误（Geetest v3 接口已不匹配
                 # 当前 gaia 挑战）：simple_match 走的是同一套接口，再调一次没有意义。

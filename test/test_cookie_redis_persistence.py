@@ -245,3 +245,88 @@ async def test_store_degrades_when_redis_raises() -> None:
     store = CookieRedisStore(prefix="test:ck:", max_entries=10, client=BrokenRedis())
     assert await store.load("any") is None
     assert await store.random_usable() is None
+
+
+def test_from_record_never_regenerates_fingerprint(monkeypatch) -> None:
+    """反序列化必须 0 次 FingerprintGenerator.generate，新建 cookie 必须 1 次。
+
+    同时断言 renderer / vendor / deviceMemory / CPUCoreNum / buvid_fp 与写入时一致。
+    """
+    from Utils.加密 import utils as crypto_utils
+
+    calls = {"count": 0}
+    real_generate = crypto_utils.fingerprint_generator.generate
+
+    def _counted_generate(*args, **kwargs):
+        calls["count"] += 1
+        return real_generate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        crypto_utils.fingerprint_generator, "generate", _counted_generate
+    )
+
+    cookie = _cookie("uuid-no-fingerprint")
+    assert calls["count"] == 1
+
+    params = cookie.ck.gen_web_cookie_params
+    expected = {
+        "renderer": params.renderer,
+        "vendor": params.vendor,
+        "deviceMemory": params.deviceMemory,
+        "CPUCoreNum": params.CPUCoreNum,
+        "buvid_fp": params.buvid_fp,
+        "payload_str": params.payload_str,
+    }
+    restored = CookieWrapper.from_record(cookie.to_record())
+    assert calls["count"] == 1
+    assert restored.ck.buvid_fp == cookie.ck.buvid_fp
+    for key, value in expected.items():
+        assert getattr(restored.ck.gen_web_cookie_params, key) == value
+
+
+async def test_store_decoded_lru_avoids_repeated_deserialization(monkeypatch) -> None:
+    """同一 cookie 反复命中 Redis 不重复走 from_record / 指纹生成。"""
+    from Utils.加密 import utils as crypto_utils
+
+    calls = {"count": 0}
+    real_generate = crypto_utils.fingerprint_generator.generate
+
+    def _counted_generate(*args, **kwargs):
+        calls["count"] += 1
+        return real_generate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        crypto_utils.fingerprint_generator, "generate", _counted_generate
+    )
+
+    backend = FakeRedis()
+    store = CookieRedisStore(prefix="test:ck:", max_entries=10, client=backend)
+    cookie = _cookie("uuid-decoded-lru")
+    assert await store.save(cookie) is True
+    assert calls["count"] == 1
+
+    first = await store.random_usable()
+    assert first is not None
+    assert first.ck.gen_web_cookie_params.uuid == "uuid-decoded-lru"
+    second = await store.load("uuid-decoded-lru")
+    assert second is not None
+    assert second.ck.gen_web_cookie_params.uuid == "uuid-decoded-lru"
+    assert calls["count"] == 1
+
+
+async def test_get_bili_cookie_memory_pool_fast_path_skips_redis(monkeypatch) -> None:
+    """内存池已有可用 cookie 时不再每次先查 Redis。"""
+    backend = FakeRedis()
+    store = CookieRedisStore(prefix="test:ck:", max_entries=10, client=backend)
+    await store.save(_cookie("uuid-in-redis"))
+    memory = _cookie("uuid-in-memory")
+
+    monkeypatch.setattr(BiliCookie, "get_cookie_store", lambda: store)
+    monkeypatch.setattr(BiliCookie, "_fake_cookie_list", [memory])
+
+    async def _must_not_call(*args, **kwargs):
+        raise AssertionError("内存池已有可用 cookie 时不应查 Redis")
+
+    monkeypatch.setattr(store, "random_usable", _must_not_call)
+    picked = await BiliCookie.get_bili_cookie()
+    assert picked.ck.gen_web_cookie_params.uuid == "uuid-in-memory"

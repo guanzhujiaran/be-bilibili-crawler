@@ -14,7 +14,6 @@ from urllib.parse import urlparse
 import curl_cffi
 import grpc
 from exceptiongroup import ExceptionGroup
-from google.protobuf.json_format import MessageToDict  # 这是第三方包，不用管
 from google.protobuf.message import DecodeError, EncodeError
 from httpx import (
     ProxyError,
@@ -38,7 +37,7 @@ from python_socks._errors import (
 from socksio import ProtocolError
 from CONFIG import CONFIG
 from Utils.GrpcUtils.CONST import AppChannels
-from Utils.GrpcUtils.GrpcMsgTools import raw_resp_content_2_dict
+from Utils.GrpcUtils.GrpcMsgTools import message_to_dict_async, raw_resp_content_2_dict
 from Utils.推送.PushMe import PushSubject, a_push_error
 from log.base_log import BiliGrpcApi_logger, Voucher352_logger
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
@@ -1307,7 +1306,7 @@ class BiliGrpc:
                             -352,
                             token_acquired=True,
                         )
-                resp_dict = raw_resp_content_2_dict(
+                resp_dict = await raw_resp_content_2_dict(
                     raw_resp=resp,
                     protobuf_msg=grpc_resp_msg,
                     is_gzip="gzip" in headers.get("grpc-encoding"),
@@ -1672,7 +1671,7 @@ class BiliGrpc:
                 dyn_all_resp = await dynamic_client.DynDetails(
                     dyn_details_req, metadata=md, timeout=self.timeout
                 )
-                ret_dict = MessageToDict(dyn_all_resp)
+                ret_dict = await message_to_dict_async(dyn_all_resp)
                 if proxy.proxy_id != self.proxy_id:
                     proxy.status = 0
                     await SQLHelper.update_to_proxy_list(proxy, 10)

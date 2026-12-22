@@ -837,7 +837,7 @@ class LotUserPoolService:
             )
         if not resp.content or len(resp.content) <= 5:
             return {}
-        return raw_resp_content_2_dict(
+        return await raw_resp_content_2_dict(
             raw_resp=resp, protobuf_msg=RepostListRsp(), is_gzip=True
         )
 

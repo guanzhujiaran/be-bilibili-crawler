@@ -12,6 +12,8 @@
 """
 
 import asyncio
+import gzip
+import threading
 import time
 
 import httpx
@@ -567,3 +569,102 @@ async def test_geetest_missing_param_raises_classified_error_when_required(monke
     assert solve_calls == ["simple_match_retry"]
     assert any("event=captcha_unavailable" in line for line in logs)
     assert any("event=captcha_sdk_incompatible ALERT" in line for line in logs)
+
+
+async def test_message_to_dict_async_offloop_and_bounded(monkeypatch):
+    """MessageToDict 在 worker 线程执行，且受进程级并发信号量限制。"""
+    from Utils.GrpcUtils import GrpcMsgTools
+
+    loop_thread = threading.get_ident()
+    active = 0
+    peak = 0
+    threads: set[int] = set()
+
+    def _fake_to_dict(msg):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        threads.add(threading.get_ident())
+        time.sleep(0.02)
+        active -= 1
+        return {"ok": msg}
+
+    semaphore = asyncio.Semaphore(2)
+    monkeypatch.setattr(GrpcMsgTools, "MessageToDict", _fake_to_dict)
+    monkeypatch.setattr(
+        GrpcMsgTools, "_get_message_to_dict_semaphore", lambda: semaphore
+    )
+
+    results = await asyncio.gather(
+        *(GrpcMsgTools.message_to_dict_async(i) for i in range(6))
+    )
+    assert results == [{"ok": i} for i in range(6)]
+    assert peak <= 2
+    assert threads and loop_thread not in threads
+
+
+async def test_raw_resp_content_2_dict_runs_off_event_loop(monkeypatch):
+    """gRPC 响应解析路径的 MessageToDict 不再占用事件循环线程。"""
+    from Utils.GrpcUtils import GrpcMsgTools
+
+    class _Msg:
+        def ParseFromString(self, data: bytes) -> None:
+            self.data = data
+
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+
+    def _fake_to_dict(msg):
+        seen_threads.append(threading.get_ident())
+        return {"data": msg.data}
+
+    monkeypatch.setattr(GrpcMsgTools, "MessageToDict", _fake_to_dict)
+
+    compressed = gzip.compress(b"protobuf-bytes")
+    frame = b"\x01" + len(compressed).to_bytes(4, "big") + compressed
+    resp = httpx.Response(
+        200,
+        content=frame,
+        request=httpx.Request("POST", "http://127.0.0.1/grpc"),
+    )
+    result = await GrpcMsgTools.raw_resp_content_2_dict(
+        raw_resp=resp, protobuf_msg=_Msg(), is_gzip=True
+    )
+    assert result == {"data": b"protobuf-bytes"}
+    assert seen_threads and loop_thread not in seen_threads
+
+
+async def test_grpc_api_get_dyn_details_uses_offloop_conversion(monkeypatch):
+    """DynDetails 的整包转换调用 message_to_dict_async 而非同步 MessageToDict。"""
+
+    class _Proxy:
+        proxy_id = 1
+        proxy = "http://127.0.0.1:3128"
+        status = 1
+
+    class _Stub:
+        def __init__(self, channel):
+            pass
+
+        async def DynDetails(self, req, metadata=None, timeout=None):
+            return "fake-proto-reply"
+
+    async def _prepare():
+        return _Proxy(), object()
+
+    async def _md(ack):
+        return (("x-bili-ticket", "ticket"),), "", None
+
+    async def _offloop(msg):
+        assert msg == "fake-proto-reply"
+        return {"dynamic_list": []}
+
+    grpc = BiliGrpc.__new__(BiliGrpc)
+    grpc.timeout = 5
+    grpc.proxy = _Proxy()
+    monkeypatch.setattr(grpc, "_prepare_channel_proxy", _prepare)
+    monkeypatch.setattr(grpc_api, "DynamicStub", _Stub)
+    monkeypatch.setattr(grpc_api, "make_metadata", _md)
+    monkeypatch.setattr(grpc_api, "message_to_dict_async", _offloop)
+
+    assert await grpc.grpc_api_get_DynDetails([123]) == {"dynamic_list": []}
