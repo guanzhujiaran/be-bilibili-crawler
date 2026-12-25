@@ -47,9 +47,27 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
         self._is_use_available_proxy = False
         # 最近一次有 uid 入队 / worker 结束的时间（单调时钟），用于空轮有界退出
         self._last_queue_activity = time.monotonic()
+        # 正在等待取关结果的请求数：有等待者时空轮不能退出，否则入队的 uid 无人消费
+        self._pending_requests: int = 0
+        # 本轮 key_params_gen 已因空闲决定退出：新请求需另起一轮，不能复用收尾中的轮次
+        self._round_exiting: bool = False
 
     async def is_stop(self) -> bool:
         return False
+
+    def _should_exit_idle_round(self) -> bool:
+        """空队列有界空闲退出条件（调用方需持有 ``_lock``）。
+
+        有等待者 / 在途 uid / 待消费任务时绝不结束本轮，否则请求会挂在
+        ``_running_cond`` 上且入队的 uid 无人消费。
+        """
+        return (
+            not self._pending_requests
+            and not running_uids
+            and self.following_params_queue.empty()
+            and time.monotonic() - self._last_queue_activity
+            >= _IDLE_ROUND_EXIT_SECONDS
+        )
 
     async def key_params_gen(
         self, _params: Any | None = None
@@ -61,16 +79,14 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
                     timeout=_EMPTY_QUEUE_WAIT_SECONDS,
                 )
             except TimeoutError:
-                # 空队列且有界空闲：结束本轮，让 run() 走正常收尾（on_run_end 复位状态）
-                if (
-                    not running_uids
-                    and time.monotonic() - self._last_queue_activity
-                    >= _IDLE_ROUND_EXIT_SECONDS
-                ):
-                    self.log.info(
-                        "[GetRmFollowingListV2] 空队列空闲超时，结束本轮等待后续调度"
-                    )
-                    return
+                # 与 add_following_params 共用 _lock，避免「刚判定退出、又有 uid 入队」的竞态。
+                async with self._lock:
+                    if self._should_exit_idle_round():
+                        self._round_exiting = True
+                        self.log.info(
+                            "[GetRmFollowingListV2] 空队列空闲超时，结束本轮等待后续调度"
+                        )
+                        return
                 continue
             self._last_queue_activity = time.monotonic()
             yield BiliSpaceUserParamsType(uid=uid)
@@ -175,12 +191,28 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
             if following_list:
                 self._last_queue_activity = time.monotonic()
 
+    def _ensure_round_task(self) -> None:
+        """确保有活跃轮次消费 following_params_queue。
+
+        调度器 cron 未触发、或空队列空闲 600s 退出后 ``_round_task`` 可能为空 / 已结束；
+        此时只入队不启轮次会让 ``get_rm_following_list`` 永久挂住。
+        """
+        owner = getattr(self, "_round_task", None)
+        if owner is not None and not owner.done() and not self._round_exiting:
+            return
+        self._round_exiting = False
+        # 先占位再让出事件循环，避免同一轮并发请求重复创建轮次；
+        # main() 识别 owner 为自身 task 时不会误判为「另一轮仍在运行」。
+        self._round_task = asyncio.create_task(self.main())
+
     async def main(self, following_list: list[int] = None, *args, **kwargs):
         # 用真实 task 状态判活，而不是 StatsPlugin._is_running：
         # 后者在调度器 cancel 旧 run() 时不会复位，导致后续 main() 永远提前返回（假运行）。
         owner = getattr(self, "_round_task", None)
-        if owner is not None and not owner.done():
+        current = asyncio.current_task()
+        if owner is not None and owner is not current and not owner.done():
             return
+        self._round_exiting = False
         if following_list is not None and type(following_list) is not list:
             return
         self.round_id = await self._get_round_id()
@@ -197,12 +229,18 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
     async def get_rm_following_list(self, following_list: list[int | str]):
         following_list = [int(x) for x in following_list]
         following_list = list(set(following_list))  # 去个重
-        await self.add_following_params(following_list)
-        following_set = set(following_list)
-        async with self._running_cond:
-            await self._running_cond.wait_for(
-                lambda: not (following_set & running_uids)
-            )
+        self._pending_requests += 1
+        try:
+            if following_list:
+                self._ensure_round_task()
+            await self.add_following_params(following_list)
+            following_set = set(following_list)
+            async with self._running_cond:
+                await self._running_cond.wait_for(
+                    lambda: not (following_set & running_uids)
+                )
+        finally:
+            self._pending_requests -= 1
         result = await self.check_lot_up_from_database_bulk(following_list)
         self.log.info(f"需要取关up主:{result}")
         res = [x.uid for x in result if not x.isLotUp]

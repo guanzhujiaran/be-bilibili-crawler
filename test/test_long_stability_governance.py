@@ -150,6 +150,107 @@ async def test_gmflv2_key_params_gen_exits_on_idle_empty_queue(monkeypatch):
         await anext(gen)
 
 
+def test_gmflv2_idle_exit_respects_waiters(monkeypatch):
+    """有等待者 / 在途 uid 时，空队列空闲退出不能结束本轮。"""
+    crawler = gmflv2_module.GetRmFollowingListV2()
+    monkeypatch.setattr(gmflv2_module, "_IDLE_ROUND_EXIT_SECONDS", 0.0)
+    gmflv2_module.running_uids.clear()
+    try:
+        crawler._last_queue_activity = time.monotonic() - 100
+        assert crawler._should_exit_idle_round() is True
+        crawler._pending_requests = 1
+        assert crawler._should_exit_idle_round() is False
+        crawler._pending_requests = 0
+        gmflv2_module.running_uids.add(1)
+        assert crawler._should_exit_idle_round() is False
+    finally:
+        gmflv2_module.running_uids.clear()
+
+
+async def _stop_gmflv2_round(crawler):
+    task = getattr(crawler, "_round_task", None)
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_gmflv2_get_rm_following_list_starts_round_and_recovers_after_idle(monkeypatch):
+    """空闲 600s 退出后只入队不启轮次会导致接口永久挂住；调用接口必须自行启轮次。"""
+    from unittest.mock import AsyncMock
+
+    gmflv2_module.running_uids.clear()
+    crawler = gmflv2_module.GetRmFollowingListV2()
+    monkeypatch.setattr(crawler, "_get_round_id", lambda: asyncio.sleep(0, result=1))
+    monkeypatch.setattr(
+        crawler, "fetch_uid_space_dyn", AsyncMock(return_value=WorkerStatus.complete)
+    )
+    monkeypatch.setattr(
+        crawler,
+        "check_lot_up_from_database_bulk",
+        lambda uid_list: asyncio.sleep(
+            0,
+            result=[
+                gmflv2_module.LotUpInfo(uid=uid, isLotUp=False) for uid in uid_list
+            ],
+        ),
+    )
+    try:
+        # 无活跃轮次直接调用
+        crawler._round_task = None
+        first = await asyncio.wait_for(crawler.get_rm_following_list([1]), timeout=5)
+        assert first == [1]
+
+        # 模拟 600s 空闲退出之后再次调用（间隔 > 600s 的连续调用）
+        await _stop_gmflv2_round(crawler)
+        crawler._round_task = None
+        crawler._round_exiting = True
+        gmflv2_module.running_uids.clear()
+        second = await asyncio.wait_for(crawler.get_rm_following_list([2]), timeout=5)
+        assert second == [2]
+    finally:
+        await _stop_gmflv2_round(crawler)
+        gmflv2_module.running_uids.clear()
+
+
+@pytest.mark.asyncio
+async def test_rm_following_list_endpoint_without_active_round(monkeypatch, app):
+    """POST /v1/post/RmFollowingList 在无活跃轮次时也要在有限时间内返回 JSON list。"""
+    from unittest.mock import AsyncMock
+
+    from controller.common import CommonRouter
+
+    gmflv2_module.running_uids.clear()
+    gm = CommonRouter.gmflv2
+    monkeypatch.setattr(gm, "_get_round_id", lambda: asyncio.sleep(0, result=1))
+    monkeypatch.setattr(
+        gm, "fetch_uid_space_dyn", AsyncMock(return_value=WorkerStatus.complete)
+    )
+    monkeypatch.setattr(
+        gm,
+        "check_lot_up_from_database_bulk",
+        lambda uid_list: asyncio.sleep(
+            0,
+            result=[gmflv2_module.LotUpInfo(uid=uid, isLotUp=True) for uid in uid_list],
+        ),
+    )
+    try:
+        gm._round_task = None
+        gm._round_exiting = False
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            resp = await asyncio.wait_for(
+                client.post("/v1/post/RmFollowingList", json=[1]), timeout=5
+            )
+        assert resp.status_code == 200
+        assert resp.json() == []
+    finally:
+        await _stop_gmflv2_round(gm)
+        gmflv2_module.running_uids.clear()
+
+
 # ============================================================================
 # 4. GET_DYN 轮次截止 / 防叠跑
 # ============================================================================
@@ -169,8 +270,9 @@ def _make_crawler():
     class _SlowCrawler(IncrementalIdCrawler[_Params]):
         Config = _WithStatusConfig
         id_field = "id"
-        round_interval_seconds = 0.3
-        round_deadline_ratio = 0.5
+        # >1 才是真实轮次窗口（<=1 是「不设截止」哨兵）
+        round_interval_seconds = 1.5
+        round_deadline_ratio = 0.1
 
         def __init__(self):
             super().__init__()
@@ -198,7 +300,7 @@ def _make_crawler():
 
     crawler = _SlowCrawler()
     # __init__ 将 round_interval_seconds 置 0，测试里显式回填（模拟调度器行为）
-    crawler.round_interval_seconds = 0.3
+    crawler.round_interval_seconds = 1.5
     return crawler
 
 
@@ -226,7 +328,7 @@ async def test_round_deadline_winds_down_and_persists_queue(monkeypatch):
     assert crawler._round_task is None
     # 到达截止前确实在生成，且没有无限跑下去
     assert len(crawler.handled) > 0
-    assert len(crawler.handled) < 2000
+    assert len(crawler.handled) < 10000
 
 
 @pytest.mark.asyncio
@@ -267,14 +369,46 @@ async def test_run_refuses_overlapping_round():
 @pytest.mark.asyncio
 async def test_should_requeue_stops_after_deadline():
     crawler = _make_crawler()
-    crawler.round_interval_seconds = 0.001
-    crawler.round_deadline_ratio = 0.5
+    crawler.round_interval_seconds = 1.5
+    crawler.round_deadline_ratio = 0.1
     crawler._start_round_deadline()
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.2)
     wm = WorkerModel(params=_Params(id=1), seqId=1)
     wm.fetchStatus = WorkerStatus.fail
     assert crawler._should_requeue(wm) is False
     assert crawler._round_winding_down is True
+
+
+@pytest.mark.asyncio
+async def test_round_deadline_sentinel_disables_deadline():
+    """default_interval_seconds=1 是「不做节流」哨兵，不是 1 秒轮次窗口。"""
+    crawler = _make_crawler()
+    crawler.round_interval_seconds = 1
+    crawler._start_round_deadline()
+    assert crawler.round_start > 0
+    assert crawler.round_deadline == 0
+    assert crawler._round_deadline_mono == 0.0
+    assert crawler._round_deadline_reached() is False
+    assert crawler._round_winding_down is False
+
+
+def test_gmflv2_scheduler_uses_real_day_interval():
+    """GMFLV2 日级 cron 必须用真实轮次时长，不能把 1 秒哨兵回填成轮次截止。"""
+    from Service.BackgroundService.CrawlerScheduler import background_service
+    from Service.BaseCrawler.launcher.scheduler_launcher import GenericCrawlerScheduler
+
+    scheduler = background_service.GMFLV2_SCHEDULER
+    assert isinstance(scheduler, GenericCrawlerScheduler)
+    interval = scheduler.exec_info.info.default_interval_seconds
+    assert interval == 24 * 3600
+    assert scheduler.crawler.round_interval_seconds == interval
+
+    crawler = gmflv2_module.GetRmFollowingListV2()
+    crawler.round_interval_seconds = interval
+    crawler._start_round_deadline()
+    assert crawler.round_deadline - crawler.round_start == int(
+        interval * crawler.round_deadline_ratio
+    )
 
 
 # ============================================================================

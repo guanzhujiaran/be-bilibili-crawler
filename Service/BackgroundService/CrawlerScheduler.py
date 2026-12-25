@@ -278,10 +278,14 @@ class BackgroundService:
             crawler_name=BackgroundServiceName.LIVE_LOTTERY_SCHEDULER.value,
             run_on_startup=True,
         )
+        # 日级 cron（0 7 * * *）：default_interval_seconds 同时回填为
+        # crawler.round_interval_seconds（轮次截止依据），不能填 1 秒哨兵——
+        # 那会让轮次在 0.9s 后收尾，而取关接口按请求入队消费，导致永久等待。
+        # 这里给真实日级轮次时长，留出与次日 cron 的优雅收尾余量。
         self.GMFLV2_SCHEDULER = GenericCrawlerScheduler(
             crawler=gmflv2,
             cron_expr="0 7 * * *",
-            default_interval_seconds=1,
+            default_interval_seconds=24 * 3600,
             crawler_name=BackgroundServiceName.GMFLV2_SCHEDULER.value,
             run_on_startup=True,
         )

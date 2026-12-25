@@ -262,8 +262,10 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 用途：定时补跑 sweep 在另一轮仍在跑时必须跳过，否则回收/建队列会抢任务；
         # 用 task 存活（``done()``）做轮次存活判据，被取消的轮次天然不再占用。
         self._round_task: asyncio.Task | None = None
-        # 轮次截止（由调度器回填 round_interval_seconds，默认 0 = 不限制）：
+        # 轮次截止（由调度器回填 round_interval_seconds，0 或 <=1 哨兵 = 不限制）：
         # 接近 default_interval_seconds 时必须优雅收尾，避免与下一轮并存（GET_DYN 02:00 叠跑）。
+        # <=1 是「日级 cron 不做间隔节流」的哨兵值，不是 1 秒的轮次窗口；
+        # 此时不设截止，轮次由业务自身退出条件收尾。
         # round_start / round_deadline 均为秒级 int 时间戳，供状态接口直接输出。
         self.round_interval_seconds: float = 0.0
         self.round_deadline_ratio: float = 0.9
@@ -424,11 +426,17 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         )
 
     def _start_round_deadline(self) -> None:
-        """本轮开跑时记录轮次编号与截止时间（秒级时间戳）。"""
+        """本轮开跑时记录轮次编号与截止时间（秒级时间戳）。
+
+        ``round_interval_seconds <= 1`` 视为「不设截止」哨兵：调度器里 1 秒表示
+        「日级 cron 不做间隔节流」，不能被当成 1 秒轮次窗口把轮次立刻切掉。
+        真正的轮次时长由调度器回填（如 24*3600），并乘以 ``round_deadline_ratio``
+        留出下一轮启动的余量。
+        """
         self.round_no += 1
         self.round_start = int(time.time())
         interval = max(0.0, float(self.round_interval_seconds))
-        if interval > 0:
+        if interval > 1:
             ratio = max(0.1, min(1.0, float(self.round_deadline_ratio)))
             window = interval * ratio
             self._round_deadline_mono = time.monotonic() + window
@@ -439,7 +447,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         self._round_winding_down = False
 
     def _round_deadline_reached(self) -> bool:
-        """本轮是否到达优雅收尾截止点（默认未设置 interval 时恒为 False）。"""
+        """本轮是否到达优雅收尾截止点（哨兵 / 未设置 interval 时恒为 False）。"""
         if self._round_deadline_mono <= 0:
             return False
         reached = time.monotonic() >= self._round_deadline_mono
@@ -1767,14 +1775,15 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 任务被 cancel（杀旧开新 / 停机）时 done_callback 同步复位状态，
         # 保证 _is_running 不残留 STUCK、_round_task 不占用下一轮。
         def _on_round_task_done(task: asyncio.Task) -> None:
+            # 仅当本轮仍是当前轮次时清理：新轮已接管时不能清掉它的截止时间与状态。
             if self._round_task is task:
                 self._round_task = None
-            self._round_deadline_mono = 0.0
-            self._round_winding_down = False
-            for plugin in self._plugins:
-                reset = getattr(plugin, "reset_status", None)
-                if callable(reset):
-                    reset()
+                self._round_deadline_mono = 0.0
+                self._round_winding_down = False
+                for plugin in self._plugins:
+                    reset = getattr(plugin, "reset_status", None)
+                    if callable(reset):
+                        reset()
 
         current_task.add_done_callback(_on_round_task_done)
 
