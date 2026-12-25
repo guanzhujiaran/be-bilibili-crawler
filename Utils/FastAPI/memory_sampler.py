@@ -21,6 +21,7 @@ RSS 稳定 663MB / 峰值 672MB，说明是**故障态累积**而不是慢泄漏
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ class MemorySnapshot:
     cgroup_anon_bytes: int = 0
     cgroup_file_bytes: int = 0
     gc_objects: int = 0
+    total_frozen: int = 0
     tasks: int = 0
     type_counts: Counter = field(default_factory=Counter)
 
@@ -76,7 +78,8 @@ class MemorySnapshot:
             f"vm_data_mb={round(self.vm_data_kb / 1024, 1)} "
             f"cgroup_anon_mb={self.cgroup_anon_mb} "
             f"cgroup_file_mb={round(self.cgroup_file_bytes / 1024 / 1024, 1)} "
-            f"gc_objects={self.gc_objects} tasks={self.tasks} threads={self.threads}"
+            f"gc_objects={self.gc_objects} total_frozen={self.total_frozen} "
+            f"tasks={self.tasks} threads={self.threads}"
         )
 
 
@@ -93,6 +96,7 @@ def collect_snapshot(tasks: int) -> MemorySnapshot:
         cgroup_anon_bytes=int(cgroup.get("anon", 0) or 0),
         cgroup_file_bytes=int(cgroup.get("file", 0) or 0),
         gc_objects=sum(type_counts.values()),
+        total_frozen=gc.get_freeze_count(),
         tasks=tasks,
         type_counts=type_counts,
     )

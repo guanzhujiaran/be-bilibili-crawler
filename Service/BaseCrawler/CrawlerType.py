@@ -262,6 +262,16 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 用途：定时补跑 sweep 在另一轮仍在跑时必须跳过，否则回收/建队列会抢任务；
         # 用 task 存活（``done()``）做轮次存活判据，被取消的轮次天然不再占用。
         self._round_task: asyncio.Task | None = None
+        # 轮次截止（由调度器回填 round_interval_seconds，默认 0 = 不限制）：
+        # 接近 default_interval_seconds 时必须优雅收尾，避免与下一轮并存（GET_DYN 02:00 叠跑）。
+        # round_start / round_deadline 均为秒级 int 时间戳，供状态接口直接输出。
+        self.round_interval_seconds: float = 0.0
+        self.round_deadline_ratio: float = 0.9
+        self.round_no: int = 0
+        self.round_start: int = 0
+        self.round_deadline: int = 0
+        self._round_deadline_mono: float = 0.0
+        self._round_winding_down: bool = False
         # 延迟重入队的挂起任务：run() 收尾时要等它们把任务放回队列，否则会漏任务
         self._pending_requeues: set[asyncio.Task] = set()
         # 挂起任务 → 它携带的 WorkerModel：「杀旧开新」取消它们时要写回重试队列，
@@ -413,6 +423,56 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             )
         )
 
+    def _start_round_deadline(self) -> None:
+        """本轮开跑时记录轮次编号与截止时间（秒级时间戳）。"""
+        self.round_no += 1
+        self.round_start = int(time.time())
+        interval = max(0.0, float(self.round_interval_seconds))
+        if interval > 0:
+            ratio = max(0.1, min(1.0, float(self.round_deadline_ratio)))
+            window = interval * ratio
+            self._round_deadline_mono = time.monotonic() + window
+            self.round_deadline = int(time.time() + window)
+        else:
+            self._round_deadline_mono = 0.0
+            self.round_deadline = 0
+        self._round_winding_down = False
+
+    def _round_deadline_reached(self) -> bool:
+        """本轮是否到达优雅收尾截止点（默认未设置 interval 时恒为 False）。"""
+        if self._round_deadline_mono <= 0:
+            return False
+        reached = time.monotonic() >= self._round_deadline_mono
+        if reached:
+            self._round_winding_down = True
+        return reached
+
+    async def _wind_down_round(
+        self, queue: asyncio.Queue[WorkerModel | None]
+    ) -> int:
+        """截止后优雅收尾：取消延迟重入队 + 持久化队列剩余任务（至少一次语义）。
+
+        返回写回重试队列的任务条数。幂等：队列与延迟重入队清空后再次调用返回 0。
+        """
+        pending = [t for t in self._pending_requeues if not t.done()]
+        leftover_models = [
+            self._pending_requeue_models.get(task) for task in pending
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._pending_requeues.clear()
+        self._pending_requeue_models.clear()
+        persisted = 0
+        for model in leftover_models:
+            if await self._persist_leftover_worker(model):
+                persisted += 1
+        # _persist_leftover_queue_tasks 会读 self.task_queue（即本轮 queue），
+        # 并在 _round_task 为当前任务时执行，不会误判为「另一轮次仍在运行」。
+        persisted += await self._persist_leftover_queue_tasks()
+        return persisted
+
     async def _wait_for_pool(self, worker_model: WorkerModel) -> bool:
         """熔断退避等待（``await asyncio.sleep``，绝不阻塞事件循环）。
 
@@ -424,6 +484,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         每次最长 ``pool_unavailable_wait_seconds`` 秒，防止代理长期不可用时
         整轮无限期挂住（用尽后任务按池级失败重入队，由重入队上限决定何时收尾）。
         """
+        # 轮次截止：不再为熔断等待，任务按池级失败落 pending，交给下一轮补跑
+        if self._round_deadline_reached():
+            return False
         # CLOSED 不等待；HALF_OPEN 仍需走 wait_until_ready 抢探测名额，但不计入等待次数
         if self._breaker.state is ProxyCircuitState.CLOSED:
             return True
@@ -1317,6 +1380,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         status = worker_model.fetchStatus
         if status not in (WorkerStatus.fail, WorkerStatus.timeoutError):
             return False
+        # 轮次已进入收尾：本轮不再重试，失败任务已由 _settle_retry_task 落 pending
+        if self._round_deadline_reached():
+            return False
         if self.requeue_on_pool_unavailable and worker_model.pool_level_fail:
             limit = self._requeue_limit_reason(
                 worker_model, include_max_retries=False
@@ -1684,10 +1750,33 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         - 支持暂停：通过 self._is_pause 标志控制，暂停时每 10 秒检查一次
         """
         self.log.info(self.format_log(f"starting with init_params: {init_params}"))
-        # 轮次归属：没有别的轮次占位时，本 run 就是当前轮（供定时补跑 sweep 让路）
+        # 轮次归属：禁止两轮并存（另一轮存活时直接让路，不抢队列 / 不回收 worker）
         current_task = asyncio.current_task()
-        if self._round_task is None or self._round_task.done():
-            self._round_task = current_task
+        other = self._other_round_alive()
+        if other is not None:
+            self.log.warning(
+                self.format_log(
+                    f"event=round_overlap_skipped 另一轮次仍在运行（{other.get_name()}），"
+                    "本轮跳过，禁止两轮并存"
+                )
+            )
+            return
+        self._round_task = current_task
+        self._start_round_deadline()
+
+        # 任务被 cancel（杀旧开新 / 停机）时 done_callback 同步复位状态，
+        # 保证 _is_running 不残留 STUCK、_round_task 不占用下一轮。
+        def _on_round_task_done(task: asyncio.Task) -> None:
+            if self._round_task is task:
+                self._round_task = None
+            self._round_deadline_mono = 0.0
+            self._round_winding_down = False
+            for plugin in self._plugins:
+                reset = getattr(plugin, "reset_status", None)
+                if callable(reset):
+                    reset()
+
+        current_task.add_done_callback(_on_round_task_done)
 
         # 本轮统计复位：最终失败计数 / 告警聚合窗口。
         # 熔断状态**不**复位 —— 「杀旧开新」几秒一次，复位会让熔断形同虚设。
@@ -1798,6 +1887,14 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                 )
             else:
                 async for param in self.key_params_gen(init_params):
+                    if self._round_deadline_reached():
+                        self.log.warning(
+                            self.format_log(
+                                "event=round_wind_down 轮次接近 default_interval_seconds，"
+                                "停止生成新任务并优雅收尾"
+                            )
+                        )
+                        break
                     business_id = self.retry_business_id(param)
                     if business_id is not None and business_id in enqueued_ids:
                         self.log.debug(
@@ -1830,7 +1927,11 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                     if queue_size >= worker_count:
                         # 队列达到max_sem限制，暂停生成直到有空间
                         while queue.qsize() >= worker_count:
+                            if self._round_deadline_reached():
+                                break
                             await asyncio.sleep(0.1)
+                    if self._round_deadline_reached():
+                        break
 
                     await queue.put(worker_model)
 
@@ -1855,8 +1956,21 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 旧写法在「队列非空但 unfinished=0」（重排竞态窗口）那一条分支里只有 log.debug，
         # 整个 while 体一次 await 都没有 → 忙等把事件循环（含 uvicorn）彻底饿死 4.5 分钟。
         # 现在保证**每一轮循环都至少 await 一次**，并对日志做节流。
+        if self._round_deadline_reached():
+            # 停止生成后立刻把未消费的队列写回 pending，避免继续消化几小时
+            await self._wind_down_round(queue)
+
         last_wait_log_ts = 0.0
         while True:
+            if self._round_deadline_reached():
+                self.log.warning(
+                    self.format_log(
+                        "event=round_wind_down 等待收尾阶段到达轮次截止，"
+                        "持久化队列后结束本轮"
+                    )
+                )
+                await self._wind_down_round(queue)
+                break
             if queue.empty() and not self._pending_requeues:
                 break
             unfinished = getattr(queue, "_unfinished_tasks", 0)
@@ -1900,6 +2014,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
 
         # 收尾回收：正常路径 worker 已收到哨兵退出，这里兜底清理被 cancel 的个别 worker。
         await self._reap_leftover_workers()
+        # 正常结束立即释放轮次占位（取消路径由 current_task.add_done_callback 兜底）
+        if self._round_task is current_task:
+            self._round_task = None
 
 
 class IncrementalIdCrawler(UnlimitedCrawler[ParamsType], Generic[ParamsType]):

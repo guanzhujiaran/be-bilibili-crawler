@@ -132,6 +132,23 @@ class ProxyStatusResp(CustomBaseModel):
     )
 
 
+class BapiLotteryGuardStatus(CustomBaseModel):
+    """BAPI ``lottery_notice`` 限流 / 连续 null 退避状态（秒级时间戳）。"""
+
+    enabled: bool = False
+    max_qps: float = 0.0
+    calls: int = 0
+    hit_count: int = 0
+    null_count: int = 0
+    null_rate: float = 0.0
+    consecutive_nulls: int = 0
+    prefilter_skipped: int = 0
+    backoff_count: int = 0
+    backoff_active: bool = False
+    backoff_until_ts: int = 0
+    last_call_ts: int = 0
+
+
 TypeScrapyStatus = StatsPlugin | ProgressStatusResp | None
 
 
@@ -142,3 +159,4 @@ class AllLotScrapyStatusResp(CustomBaseModel):
     dyn_scrapy_status: TypeScrapyStatus
     topic_scrapy_status: TypeScrapyStatus
     live_lottery_scrapy_status: TypeScrapyStatus
+    bapi_lottery_guard: BapiLotteryGuardStatus | None = None

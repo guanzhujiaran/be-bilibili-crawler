@@ -16,6 +16,12 @@ from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 
 running_uids = set()
 
+#: 空队列单次等待上限（秒）与整轮空闲退出时长（秒）。
+#: 旧实现 ``while 1: uid = await self.following_params_queue.get()`` 在空队列上永久 await，
+#: 调度器取消后状态插件又未复位，导致 health=stuck / 假运行。
+_EMPTY_QUEUE_WAIT_SECONDS = 30.0
+_IDLE_ROUND_EXIT_SECONDS = 600.0
+
 
 class LotUpInfo(CustomBaseModel):
     uid: int | str
@@ -39,6 +45,8 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
         self.round_id = 1
         self.max_gap_time = 86400 * 60  # 取关多少天未发抽奖动态的up主
         self._is_use_available_proxy = False
+        # 最近一次有 uid 入队 / worker 结束的时间（单调时钟），用于空轮有界退出
+        self._last_queue_activity = time.monotonic()
 
     async def is_stop(self) -> bool:
         return False
@@ -46,8 +54,25 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
     async def key_params_gen(
         self, _params: Any | None = None
     ) -> AsyncGenerator[BiliSpaceUserParamsType, None]:
-        while 1:  # 这里的循环必须一致执行,不然提前结束就无法获取了
-            uid = await self.following_params_queue.get()
+        while True:
+            try:
+                uid = await asyncio.wait_for(
+                    self.following_params_queue.get(),
+                    timeout=_EMPTY_QUEUE_WAIT_SECONDS,
+                )
+            except TimeoutError:
+                # 空队列且有界空闲：结束本轮，让 run() 走正常收尾（on_run_end 复位状态）
+                if (
+                    not running_uids
+                    and time.monotonic() - self._last_queue_activity
+                    >= _IDLE_ROUND_EXIT_SECONDS
+                ):
+                    self.log.info(
+                        "[GetRmFollowingListV2] 空队列空闲超时，结束本轮等待后续调度"
+                    )
+                    return
+                continue
+            self._last_queue_activity = time.monotonic()
             yield BiliSpaceUserParamsType(uid=uid)
 
     async def handle_fetch(self, params: BiliSpaceUserParamsType) -> WorkerStatus | Any:
@@ -104,6 +129,7 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
 
     async def on_worker_end(self, worker_model: WorkerModel):
         running_uids.discard(worker_model.params.uid)
+        self._last_queue_activity = time.monotonic()
         # 唤醒正在等待「这批 uid 全部处理完」的调用方
         async with self._running_cond:
             self._running_cond.notify_all()
@@ -146,17 +172,27 @@ class GetRmFollowingListV2(UnlimitedCrawler[BiliSpaceUserParamsType]):
                     continue
                 running_uids.add(uid)
                 await self.following_params_queue.put(uid)
+            if following_list:
+                self._last_queue_activity = time.monotonic()
 
     async def main(self, following_list: list[int] = None, *args, **kwargs):
-        async with self._lock:
-            if self.status.is_running:
-                return
-        if following_list is None:
-            following_list = []
-        if type(following_list) is not list:
+        # 用真实 task 状态判活，而不是 StatsPlugin._is_running：
+        # 后者在调度器 cancel 旧 run() 时不会复位，导致后续 main() 永远提前返回（假运行）。
+        owner = getattr(self, "_round_task", None)
+        if owner is not None and not owner.done():
+            return
+        if following_list is not None and type(following_list) is not list:
             return
         self.round_id = await self._get_round_id()
-        await self.run()
+        try:
+            await self.run()
+        finally:
+            # 正常结束或 cancel 都必须复位状态，保证 health 不再 stuck
+            reset = getattr(self.status, "reset_status", None)
+            if callable(reset):
+                reset()
+            else:
+                self.status._is_running = False
 
     async def get_rm_following_list(self, following_list: list[int | str]):
         following_list = [int(x) for x in following_list]

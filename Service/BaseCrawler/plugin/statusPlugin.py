@@ -276,18 +276,29 @@ class StatsPlugin(CrawlerPlugin[ParamsType]):
         self._running_params_set.add(worker_model)
         await super().on_worker_start(worker_model)
 
+    def reset_status(self) -> None:
+        """同步复位运行状态（取消 / 杀旧开新路径的兜底，无任何 IO）。
+
+        调度器 cancel 旧 run() 时 ``on_run_end`` 可能来不及异步执行；
+        先同步把 ``_is_running`` 与运行集合清掉，避免 health_status 长期 STUCK、
+        以及下一轮 ``main()`` 误判「仍在运行」直接返回（假运行）。
+        """
+        self._is_running = False
+        self._running_params_set.clear()
+
     async def on_run_end(self, end_param: WorkerModel):
         """
         在爬虫的 run 方法完全结束时触发，记录最终参数。
         总时长和速度的计算现在放在 property 中。
         """
+        # 先复位状态再做日志 / 推送：即使收尾中途再次被取消，也不会残留 stuck 状态
+        self.reset_status()
         self.log.info(
             self.crawler.format_log(
                 f"StatsPlugin: Crawler run ended. End params: {end_param}"
             )
         )
         self._end_params = end_param
-        self._is_running = False
         # No need to calculate _total_run_duration or _current_speed here,
         # the properties will return the final values when accessed.
 
@@ -384,6 +395,30 @@ class StatsPlugin(CrawlerPlugin[ParamsType]):
     def is_running(self) -> bool:
         """爬虫是否正在运行"""
         return self._is_running
+
+    @computed_field
+    @property
+    def round_start(self) -> int:
+        """当前轮次开始时间（秒级 int 时间戳，0 = 尚未开跑）"""
+        return int(getattr(self.crawler, "round_start", 0) or 0)
+
+    @computed_field
+    @property
+    def round_deadline(self) -> int:
+        """当前轮次优雅收尾截止时间（秒级 int 时间戳，0 = 未设置）"""
+        return int(getattr(self.crawler, "round_deadline", 0) or 0)
+
+    @computed_field
+    @property
+    def round_no(self) -> int:
+        """进程内轮次序号"""
+        return int(getattr(self.crawler, "round_no", 0) or 0)
+
+    @computed_field
+    @property
+    def is_winding_down(self) -> bool:
+        """是否已达轮次截止、正在优雅收尾"""
+        return bool(getattr(self.crawler, "_round_winding_down", False))
 
     @computed_field
     @property

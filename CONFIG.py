@@ -1370,19 +1370,31 @@ class LoopMonitorConfig(BaseModel):
     gc_periodic_maintenance_enabled: bool = Field(
         default=True,
         description="是否启动低频 GC 维护任务（见 FastapiLifespan._gc_maintenance_loop）："
-        "周期性执行 gc.collect + gc.freeze，把运行期长期存活对象移出扫描集合，"
-        "避免 gen2 停顿随进程运行时长增长；0 / false 可关闭回滚",
+        "周期性执行 gc.collect，默认不 freeze（避免永久代只增不减）；0 / false 可关闭回滚",
     )
     gc_maintenance_interval_seconds: float = Field(
         default=300.0,
-        description="低频 GC 维护任务的间隔（秒）：默认 300s 一次；"
-        "间隔太小会频繁 freeze，太大则单次 gen2 扫描集合变大",
+        description="低频 GC 维护任务的间隔（秒）：默认 300s 一次",
     )
     gc_maintenance_collect_generation: int = Field(
         default=2,
-        description="GC 维护任务 freeze 前手动 collect 的世代（2=全量回收，"
-        "0/1=只回收年轻代；-1=不手动 collect 只 freeze）。先回收再 freeze 可避免把"
-        "本轮新产生的循环垃圾永久保留",
+        description="GC 维护任务手动 collect 的世代（2=全量回收，0/1=只回收年轻代；"
+        "-1=不手动 collect）。",
+    )
+    gc_maintenance_freeze_enabled: bool = Field(
+        default=False,
+        description="周期维护是否额外 gc.freeze()：默认 false，只在启动后 freeze 一次，"
+        "防止运行期长期存活对象不断进入永久代、total_frozen 线性增长",
+    )
+    gc_maintenance_freeze_max_objects: int = Field(
+        default=50000,
+        description="仅当 gc_maintenance_freeze_enabled=true 时生效：待 freeze 的扫描集合"
+        "（gc.get_objects 中未在永久代的对象数）小于该值才允许 freeze，避免大批量冻结",
+    )
+    gc_frozen_growth_alert_threshold: int = Field(
+        default=100000,
+        description="total_frozen 相对启动基线的增量超过该值时打 WARNING "
+        "event=gc_frozen_growth_alert（0 = 关闭告警）",
     )
     faulthandler_enabled: bool = Field(
         default=False,
@@ -1419,6 +1431,52 @@ class MemorySamplerConfig(BaseModel):
     )
     top_types: int = Field(
         default=10, description="摘要里列出的「GC 类型增量 topN」条数"
+    )
+
+
+class MemoryDumpConfig(BaseModel):
+    """开发期内存定量诊断（`/debug/memory?dump=1`）。
+
+    生产默认关闭 tracemalloc（有 CPU / 内存开销）；仅排查时通过
+    ``MEMORY_DUMP__TRACEMALLOC_ON_STARTUP=true`` 在开发/预发环境开启。
+    """
+
+    tracemalloc_on_startup: bool = Field(
+        default=False,
+        description="启动时是否 tracemalloc.start(25)：仅开发期排查原生/永久代增长时开启",
+    )
+    dump_top_types: int = Field(
+        default=40, description="?dump=1 时输出的 GC 类型 topN"
+    )
+    dump_top_traces: int = Field(
+        default=20, description="?dump=1 时输出的 tracemalloc 分配点 topN"
+    )
+
+
+class BapiLotteryGuardConfig(BaseModel):
+    """BAPI ``lottery_notice`` 空转限流 / 退避（见 scrapyLotteryDataFromBapi.py）。
+
+    env 覆盖（嵌套双下划线）：``BAPI_LOTTERY_GUARD__MAX_QPS=0.5``。
+    进程级全局生效：DYN / RESERVE 两个机器人实例共用同一份配额与连续 null 计数。
+    """
+
+    enabled: bool = Field(default=True, description="是否启用预筛 + QPS 上限 + 连续 null 退避")
+    prefilter_enabled: bool = Field(
+        default=True,
+        description="调用 BAPI 前是否用动态详情（Lotdata / Bilidyndetail.dynData）的抽奖特征预筛",
+    )
+    max_qps: float = Field(
+        default=1.0, description="进程级全局 BAPI 抽奖接口 QPS 上限（>0 生效）"
+    )
+    consecutive_null_threshold: int = Field(
+        default=30,
+        description="连续多少个 BAPI 返回 null 后进入退避/熔断（<=0 关闭）",
+    )
+    backoff_seconds: float = Field(
+        default=60.0, description="首次退避时长（秒），之后指数增长至 max_backoff_seconds"
+    )
+    max_backoff_seconds: float = Field(
+        default=900.0, description="退避时长上限（秒）"
     )
 
 
@@ -1689,6 +1747,10 @@ class Settings(PushNotifySettingsMixin, BaseSettings):
     loop_monitor: LoopMonitorConfig = LoopMonitorConfig()
     # ===== 周期内存采样（RSS / cgroup anon / GC 类型增量 / task 数）=====
     memory_sampler: MemorySamplerConfig = MemorySamplerConfig()
+    # ===== 开发期内存定量诊断（/debug/memory?dump=1）=====
+    memory_dump: MemoryDumpConfig = MemoryDumpConfig()
+    # ===== BAPI 抽奖接口空转限流 / 退避 =====
+    bapi_lottery_guard: BapiLotteryGuardConfig = BapiLotteryGuardConfig()
 
     # ===== 第三方抽奖动态获取 =====
     get_others_lot: GetOthersLotDynConfig = GetOthersLotDynConfig()
@@ -2169,6 +2231,10 @@ class _CONFIG:
     loop_monitor = settings.loop_monitor
     # 周期内存采样（Utils/FastAPI/memory_sampler.py 读这里）
     memory_sampler = settings.memory_sampler
+    # 开发期内存定量诊断（/debug/memory?dump=1）
+    memory_dump = settings.memory_dump
+    # BAPI 抽奖接口限流 / 连续 null 退避
+    bapi_lottery_guard = settings.bapi_lottery_guard
     my_ipv6_addr = settings.PROXY_SERVER
     unidbg_addr = f"http://{settings.UNIDBG_HOST}:{settings.UNIDBG_PORT}"
     RabbitMQConfig = RabbitMQConfig()

@@ -472,6 +472,12 @@ class BaseScheduler:
                 await self.crawler_asyncio_task
             except asyncio.CancelledError:
                 pass
+            # 兜底复位状态插件：cancel 传播不保证 run() 的 finally 已完整执行，
+            # 同步清掉 _is_running / running_params_set，避免 health=stuck 与假运行。
+            for plugin in getattr(getattr(self, "crawler", None), "plugins", None) or []:
+                reset = getattr(plugin, "reset_status", None)
+                if callable(reset):
+                    reset()
             self.crawler_asyncio_task = None
 
         if force:
@@ -715,6 +721,9 @@ class GenericCrawlerScheduler(BaseScheduler):
             or crawler.__class__.__name__
         )
         crawler.crawler_name = resolved_name
+        # 回填轮次间隔：CrawlerType.run() 据此设置 round_deadline，
+        # 在接近 default_interval_seconds 时优雅收尾，杜绝两轮并存。
+        crawler.round_interval_seconds = default_interval_seconds
         super().__init__(
             func=self.crawler.main,
             cron_expr=cron_expr,

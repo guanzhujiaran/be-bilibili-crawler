@@ -1,5 +1,7 @@
 import asyncio
 import gc
+import importlib.util
+import time
 import traceback
 import tracemalloc
 from datetime import datetime
@@ -59,7 +61,7 @@ from Service.toutiao.src.FastApiReturns.SpaceFeedLotService.ToutiaoSpaceFeedLot 
 from Service.zhihu.获取知乎抽奖想法.根据用户空间获取想法.GetMomentsByUser import (
     zhihu_lotScrapy,
 )
-from CONFIG import LLMApiConfig, LLMApiConfigPatch, settings
+from CONFIG import CONFIG, LLMApiConfig, LLMApiConfigPatch, settings
 from Utils.推送.PushMe import a_pushme, server_label
 
 router = new_router()
@@ -118,16 +120,59 @@ def _tracemalloc_report(limit: int = 20) -> dict:
     }
 
 
+def _memory_dump_report(limit: int, top_types: int) -> dict:
+    """开发期定量转储：GC 类型 topN + 永久代基线 + tracemalloc 分配点。
+
+    tracemalloc 未启动时临时开启并立即取快照后关闭（避免常驻开销）；
+    此时分配点只覆盖快照开启后的新分配，启动期对象需在开发期用
+    ``MEMORY_DUMP__TRACEMALLOC_ON_STARTUP=true`` 启动即追踪。
+    """
+    from Utils.FastAPI.FastapiLifespan import _GC_FREEZE_BASELINE
+
+    total_frozen = gc.get_freeze_count()
+    baseline = (
+        _GC_FREEZE_BASELINE
+        if _GC_FREEZE_BASELINE is not None
+        else total_frozen
+    )
+    started_here = False
+    if not tracemalloc.is_tracing():
+        tracemalloc.start(25)
+        started_here = True
+        # tracemalloc 只记录 start() 之后的分配：留 0.1s 窗口让在途协程产生
+        # 可聚合的分配样本，否则快照里 top 分配点恒为空。
+        time.sleep(0.1)
+    try:
+        report = _tracemalloc_report(limit)
+    finally:
+        if started_here:
+            tracemalloc.stop()
+    return {
+        "gc_freeze_count": total_frozen,
+        "gc_freeze_baseline": baseline,
+        "frozen_growth": total_frozen - baseline,
+        "gc_scan_set_approx": max(0, len(gc.get_objects()) - total_frozen),
+        "gc_top_types": _gc_type_counts(top_types),
+        "tracemalloc": report,
+        "tracemalloc_started_for_dump": started_here,
+        "memray_installed": importlib.util.find_spec("memray") is not None,
+    }
+
+
 @router.get(
     RouterPaths.DEBUG_MEMORY,
     name=RouterNames.DEBUG_MEMORY,
     description="【内部接口】进程内存观测：RSS / VmHWM / cgroup anon 拆分、GC 类型 top20、"
-    "可选 tracemalloc 分配点 top20（?trace=on|off）。只读、不阻塞事件循环；"
-    "路径不在网关白名单内，不对外公开。",
+    "可选 tracemalloc 分配点 top20（?trace=on|off）、开发期定量转储（?dump=1）。"
+    "只读、不阻塞事件循环；路径不在网关白名单内，不对外公开。",
 )
 async def api_debug_memory(
     trace: Literal["on", "off"] | None = Query(
         default=None, description="on=启动 tracemalloc（有性能开销，记得 off）；off=关闭"
+    ),
+    dump: bool = Query(
+        default=False,
+        description="true=开发期定量转储（GC 类型 top40 / 永久代基线 / tracemalloc 分配点）",
     ),
 ):
     note: list[str] = []
@@ -148,9 +193,23 @@ async def api_debug_memory(
         "gc": {
             "collections": gc.get_count(),
             "stats": gc.get_stats(),
-            "top_types": await asyncio.to_thread(_gc_type_counts),
+            "total_frozen": gc.get_freeze_count(),
+            "top_types": await asyncio.to_thread(
+                _gc_type_counts,
+                CONFIG.memory_dump.dump_top_types if dump else 20,
+            ),
         },
     }
+    if dump:
+        result["dump"] = await asyncio.to_thread(
+            _memory_dump_report,
+            CONFIG.memory_dump.dump_top_traces,
+            CONFIG.memory_dump.dump_top_types,
+        )
+        note.append(
+            "dump=1 仅开发期使用；tracemalloc 不覆盖永久代与原生分配，"
+            "如需定位 memray 可安装后在开发/预发环境单独采样"
+        )
     if tracemalloc.is_tracing():
         result["tracemalloc"] = await asyncio.to_thread(_tracemalloc_report)
     return result

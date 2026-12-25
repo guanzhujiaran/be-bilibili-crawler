@@ -19,6 +19,9 @@ from Models.v1.background_service.background_service_model import (
     TypeScrapyStatus,
 )
 from Service.BackgroundServiceStatus.GetScrapyStaus import get_scrapy_status
+from Service.opus新版官方抽奖.bili_lottery_api.scrapyLotteryDataFromBapi import (
+    bapi_lottery_guard,
+)
 from bili_common.models.response import StandardResponse as CommonResponseModel
 
 from .base import NoCacheTs, new_router
@@ -64,5 +67,6 @@ def get_all_scrapy_status():
             dyn_scrapy_status=get_scrapy_status("dyn"),
             topic_scrapy_status=get_scrapy_status("topic"),
             live_lottery_scrapy_status=get_scrapy_status("live_lottery"),
+            bapi_lottery_guard=bapi_lottery_guard.snapshot(),
         )
     )

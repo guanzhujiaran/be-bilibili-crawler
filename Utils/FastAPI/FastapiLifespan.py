@@ -60,6 +60,10 @@ class _StageMarker:
         self._last = now
 
 
+#: 启动期一次性 freeze 的基线（供周期维护计算 total_frozen 增速）
+_GC_FREEZE_BASELINE: int | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class _GcMaintenanceStats:
     """一次低频 GC 维护的结果（仅供日志观测）。"""
@@ -71,16 +75,23 @@ class _GcMaintenanceStats:
     total_frozen: int
     threshold: tuple[int, int, int]
     gen2_collections: int
+    freezed: bool = False
 
 
 def _gc_maintenance_once(
-    *, collect_generation: int, do_freeze: bool = True
+    *,
+    collect_generation: int,
+    do_freeze: bool = False,
+    freeze_max_objects: int = 0,
 ) -> _GcMaintenanceStats:
-    """执行一次低频 GC 维护：先手动 collect，再 freeze，并测量各阶段耗时。
+    """执行一次低频 GC 维护：先手动 collect，默认**不** freeze，并测量各阶段耗时。
 
-    - 先 collect 再 freeze：避免把本轮新产生的循环垃圾一起挪进永久代；
-    - freeze 把当前仍然存活的对象移到永久代，后续全量回收只扫描「上次 freeze 之后」
-      新分配且存活的对象，单次 gen2 停顿不再随运行时长线性增长；
+    - 先 collect：回收本轮新产生的循环垃圾，避免把它们永久保留；
+    - 默认不 freeze：启动期已 freeze 一次作为基线；运行期反复 freeze 会把长期存活
+      对象不断挪进永久代，永久代不可回收，导致 total_frozen 与 RSS 单调上涨
+      （2026-12-25 生产 44h 涨 15.7k 对象/小时的直接原因）；
+    - 仅在显式开启 ``gc_maintenance_freeze_enabled`` 且扫描集小于
+      ``freeze_max_objects`` 时才额外 freeze；
     - 不能简单关闭 GC：关闭后循环引用永远不回收，内存会持续上涨。
     """
     collect_elapsed = 0.0
@@ -90,10 +101,15 @@ def _gc_maintenance_once(
         collect_elapsed = time.monotonic() - started
     freeze_elapsed = 0.0
     before_frozen = gc.get_freeze_count()
+    did_freeze = False
     if do_freeze:
-        started = time.monotonic()
-        gc.freeze()
-        freeze_elapsed = time.monotonic() - started
+        # 扫描集合 ≈ GC 跟踪对象总数 - 已在永久代的对象数
+        scan_set_size = max(0, len(gc.get_objects()) - before_frozen)
+        if freeze_max_objects <= 0 or scan_set_size <= freeze_max_objects:
+            started = time.monotonic()
+            gc.freeze()
+            freeze_elapsed = time.monotonic() - started
+            did_freeze = True
     after_frozen = gc.get_freeze_count()
     stats = gc.get_stats()
     gen2_collections = (
@@ -107,27 +123,39 @@ def _gc_maintenance_once(
         total_frozen=after_frozen,
         threshold=gc.get_threshold(),
         gen2_collections=gen2_collections,
+        freezed=did_freeze,
     )
 
 
 async def _gc_maintenance_loop() -> None:
-    """低频 GC 维护协程：周期性 collect + freeze（见 ``CONFIG.loop_monitor``）。"""
+    """低频 GC 维护协程：周期性 collect（默认不 freeze，见 ``CONFIG.loop_monitor``）。"""
     cfg = CONFIG.loop_monitor
     interval = max(10.0, float(cfg.gc_maintenance_interval_seconds))
     collect_generation = int(cfg.gc_maintenance_collect_generation)
+    global _GC_FREEZE_BASELINE
+    baseline = (
+        _GC_FREEZE_BASELINE
+        if _GC_FREEZE_BASELINE is not None
+        else gc.get_freeze_count()
+    )
+    _GC_FREEZE_BASELINE = baseline
     while True:
         await asyncio.sleep(interval)
         stats = _gc_maintenance_once(
             collect_generation=collect_generation,
-            do_freeze=True,
+            do_freeze=bool(cfg.gc_maintenance_freeze_enabled),
+            freeze_max_objects=int(cfg.gc_maintenance_freeze_max_objects),
         )
+        growth = stats.total_frozen - baseline
         line = (
             f"event=gc_maintenance collect_gen={stats.collect_generation} "
+            f"freezed={'on' if stats.freezed else 'off'} "
             f"collect_elapsed={stats.collect_elapsed:.3f}s "
             f"freeze_elapsed={stats.freeze_elapsed:.3f}s "
             f"frozen_objects={stats.frozen_objects} "
             f"total_frozen={stats.total_frozen} "
-            f"threshold={stats.threshold} "
+            f"baseline_frozen={baseline} frozen_growth={growth} "
+            f"threshold={stats.threshold} gc_pause_threshold={cfg.gc_pause_threshold} "
             f"gen2_collections={stats.gen2_collections}"
         )
         if (
@@ -135,12 +163,22 @@ async def _gc_maintenance_loop() -> None:
             or stats.freeze_elapsed >= cfg.gc_pause_threshold
         ):
             # 低频维护但必须 WARNING 可见（线上 LOG_LEVEL=WARNING，INFO 不落盘）：
-            # 用于确认 gen2 单次停顿是否仍在 0.2s 目标内。
+            # 用于确认 gen2 单次停顿是否仍在 0.5s 目标内。
             myfastapi_logger.warning(
                 f"{line} （本轮维护耗时达到 gc_pause_threshold）"
             )
         else:
             myfastapi_logger.warning(line)
+        if (
+            cfg.gc_frozen_growth_alert_threshold > 0
+            and growth >= cfg.gc_frozen_growth_alert_threshold
+        ):
+            myfastapi_logger.warning(
+                f"event=gc_frozen_growth_alert total_frozen={stats.total_frozen} "
+                f"baseline_frozen={baseline} frozen_growth={growth} "
+                f"alert_threshold={cfg.gc_frozen_growth_alert_threshold} "
+                "（永久代相对启动基线持续增长，检查是否误开周期 freeze）"
+            )
 
 
 def _apply_gc_tuning() -> None:
@@ -151,13 +189,14 @@ def _apply_gc_tuning() -> None:
     移到「永久代」后，后续 gen2 只扫运行期动态对象，单次回收耗时显著下降。
     代价：启动期已经形成的循环垃圾会被永久保留（一次性、可接受）。
 
+    **只 freeze 一次**：之后由 :func:`_gc_maintenance_loop` 每隔
+    ``LOOP_MONITOR__GC_MAINTENANCE_INTERVAL_SECONDS`` 秒做一次 ``gc.collect``，
+    默认不再 freeze，避免运行期对象持续进入永久代无法回收。
     gen2 阈值默认从解释器的 10 调到 200（由 ``LOOP_MONITOR__GC_GEN2_THRESHOLD`` 覆盖），
-    把全量回收频率进一步降低；启动期之后由 :func:`_gc_maintenance_loop` 每隔
-    ``LOOP_MONITOR__GC_MAINTENANCE_INTERVAL_SECONDS`` 秒做一次
-    ``gc.collect + gc.freeze``，把运行期长期存活对象移出扫描集合，控制单次 gen2 停顿。
     gen0 / gen1 不传时保持解释器默认。
     """
     cfg = CONFIG.loop_monitor
+    global _GC_FREEZE_BASELINE
     before_threshold = gc.get_threshold()
     before_count = gc.get_count()
     before_stats = [dict(stat) for stat in gc.get_stats()]
@@ -172,6 +211,7 @@ def _apply_gc_tuning() -> None:
     if cfg.gc_freeze_on_startup:
         gc.freeze()
     after_frozen = gc.get_freeze_count()
+    _GC_FREEZE_BASELINE = after_frozen
     gen2_collections = (
         int(before_stats[2].get("collections", 0)) if len(before_stats) > 2 else -1
     )
@@ -181,7 +221,9 @@ def _apply_gc_tuning() -> None:
         f"total_frozen={after_frozen} "
         f"threshold={before_threshold}->{gc.get_threshold()} "
         f"count={before_count} gen2_collections_before={gen2_collections} "
-        f"（freeze 把启动期模块/类/函数移出 GC 扫描集合；gen2 阈值调大可降低全量回收频率）"
+        f"gc_pause_threshold={cfg.gc_pause_threshold} "
+        f"periodic_freeze={'on' if cfg.gc_maintenance_freeze_enabled else 'off'} "
+        f"（仅在启动期 freeze 一次作为基线；周期维护只 collect；gen2 阈值调大可降低全量回收频率）"
     )
 
 
@@ -324,6 +366,18 @@ async def life_span(app: FastAPI):
     # 启动完成、模块 / 类 / 函数等对象已经稳定：把它们移出 GC 扫描集合，
     # 并（按需）放缓 gen2 全量回收，降低「分配内存时触发 gen2 GC」造成的事件循环停顿。
     _apply_gc_tuning()
+    # 开发期内存定量诊断：默认关闭（tracemalloc 有额外 CPU/内存开销），
+    # 仅排查时通过 MEMORY_DUMP__TRACEMALLOC_ON_STARTUP=true 开启，
+    # 配合 /debug/memory?dump=1 输出按分配点聚合的 topN。
+    if CONFIG.memory_dump.tracemalloc_on_startup:
+        import tracemalloc
+
+        if not tracemalloc.is_tracing():
+            tracemalloc.start(25)
+        myfastapi_logger.warning(
+            "event=memory_trace_started tracemalloc=on "
+            "（开发期内存诊断，可通过 /debug/memory?dump=1 查看 top 分配点）"
+        )
     if CONFIG.loop_monitor.gc_periodic_maintenance_enabled:
         back_ground_tasks.append(asyncio.create_task(_gc_maintenance_loop()))
     yield

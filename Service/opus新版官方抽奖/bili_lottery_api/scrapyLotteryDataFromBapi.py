@@ -1,10 +1,15 @@
 import asyncio
+import json
 import time
-from typing import Literal, Annotated
+from typing import Any, Literal, Annotated
 
 from pydantic import Field
+from sqlalchemy import or_, select
 
 from Models.base.custom_pydantic import CustomBaseModelHashable
+from Models.v1.background_service.background_service_model import (
+    BapiLotteryGuardStatus,
+)
 from CONFIG import CONFIG
 from Service.BaseCrawler.CrawlerType import IncrementalIdCrawler
 from Service.BaseCrawler.config import LotteryApiRobotConfig
@@ -13,10 +18,15 @@ from Service.BaseCrawler.retry_queue import RetryTaskType
 
 from Service.MQ.base.MQClient.BiliLotDataPublisher import BiliLotDataPublisher
 from Service.GrpcModule.Grpc.Bapi.BiliApi import reserve_relation_info, get_lot_notice
+from Service.GrpcModule.GrpcSrc.SQLObject.DynDetailSqlHelperMysqlVer import (
+    grpc_sql_helper,
+)
+from Service.GrpcModule.GrpcSrc.SQLObject.models import Bilidyndetail, Lotdata
 from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 from Utils.推送.PushMe import a_push_error
 from Utils.redisTool.RedisManager import RedisManagerBase
 from Service.GrpcModule.Grpc.Bapi.Constants import URL_RESERVE_RELATION_INFO
+from log.base_log import myfastapi_logger
 
 BusinessIdType = Annotated[int, Field(gt=0)]  # 正整数
 BusinessType = Annotated[
@@ -30,6 +40,213 @@ class BusinessParams(CustomBaseModelHashable):
 
     def __hash__(self):
         return hash((self.business_id, self.business_type))
+
+
+def dyn_detail_has_lottery_feature(detail: Any) -> bool:
+    """从动态详情 JSON 判定是否带有抽奖特征（与 getDynDetail.py 口径一致）。
+
+    特征：
+    - ``desc_type_lottery``：官方抽奖节点（含转发动态 ``extend.origDesc``）；
+    - ``moduleAdditional.up.lotteryType``：预约抽奖；
+    - ``moduleAdditional.up.cardType == 'upower_lottery'``：充电抽奖。
+    """
+    if not isinstance(detail, dict):
+        return False
+    extend = detail.get("extend") or {}
+    if isinstance(extend, dict):
+        for node in extend.get("origDesc") or []:
+            if isinstance(node, dict) and node.get("type") == "desc_type_lottery":
+                return True
+    for module in detail.get("modules") or []:
+        if not isinstance(module, dict):
+            continue
+        additional = module.get("moduleAdditional") or {}
+        if isinstance(additional, dict):
+            up = additional.get("up") or {}
+            if isinstance(up, dict):
+                if up.get("cardType") == "upower_lottery":
+                    return True
+                if up.get("lotteryType") is not None:
+                    return True
+        desc = module.get("moduleDesc") or {}
+        if isinstance(desc, dict):
+            for node in desc.get("desc") or []:
+                if isinstance(node, dict) and node.get("type") == "desc_type_lottery":
+                    return True
+    return False
+
+
+class BapiLotteryGuard:
+    """进程级 BAPI 抽奖接口限流 / 连续 null 退避（DYN + RESERVE 两实例共享）。
+
+    历史问题：按自增 business_id 盲扫 ``lottery_notice``，绝大多数返回 null，
+    持续打穿出口并触发 ``budget_exhausted``。这里用三道闸门：
+    1. 动态详情抽奖特征预筛（见 :func:`_has_lottery_feature`）；
+    2. 全局 QPS 上限（单调时钟排队，asyncio.Lock 保证单飞节奏）；
+    3. 连续 N 条 null 指数退避/熔断，退避期间直接跳过 BAPI 调用。
+    """
+
+    def __init__(self, config=None) -> None:
+        self.config = config or CONFIG.bapi_lottery_guard
+        self._lock = asyncio.Lock()
+        self._next_slot_mono = 0.0
+        self._backoff_until_mono = 0.0
+        self._backoff_level = 0
+        self.calls = 0
+        self.hit_count = 0
+        self.null_count = 0
+        self.consecutive_nulls = 0
+        self.prefilter_skipped = 0
+        self.backoff_count = 0
+        self.last_backoff_ts = 0
+        self.last_call_ts = 0
+        self._last_report_ts = 0.0
+
+    @property
+    def null_rate(self) -> float:
+        return round(self.null_count / self.calls, 4) if self.calls else 0.0
+
+    @property
+    def backoff_active(self) -> bool:
+        return self._backoff_until_mono > time.monotonic()
+
+    async def acquire(self) -> bool:
+        """尝试获取一次 BAPI 调用配额；退避中返回 False（不调用 BAPI）。"""
+        if not self.config.enabled:
+            return True
+        if self.backoff_active:
+            return False
+        async with self._lock:
+            now = time.monotonic()
+            if self._backoff_until_mono > now:
+                return False
+            if self._backoff_until_mono > 0:
+                # 退避窗口已结束，恢复调用
+                self._backoff_until_mono = 0.0
+                self._backoff_level = 0
+            interval = 1.0 / max(0.01, float(self.config.max_qps))
+            wait = self._next_slot_mono - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            now = time.monotonic()
+            self._next_slot_mono = max(now, self._next_slot_mono) + interval
+            return True
+
+    def record_hit(self) -> None:
+        # calls 只统计真正发出的 BAPI 请求（预筛跳过 / 退避跳过不计入 null 率分母）
+        self.calls += 1
+        self.last_call_ts = int(time.time())
+        self.hit_count += 1
+        self.consecutive_nulls = 0
+        self._maybe_report()
+
+    def record_null(self) -> None:
+        self.calls += 1
+        self.last_call_ts = int(time.time())
+        self.null_count += 1
+        self.consecutive_nulls += 1
+        threshold = int(self.config.consecutive_null_threshold)
+        if threshold > 0 and self.consecutive_nulls >= threshold:
+            self._enter_backoff()
+        else:
+            self._maybe_report()
+
+    def record_prefilter_skip(self) -> None:
+        self.prefilter_skipped += 1
+
+    def _enter_backoff(self) -> None:
+        self._backoff_level += 1
+        base = max(1.0, float(self.config.backoff_seconds))
+        cap = max(base, float(self.config.max_backoff_seconds))
+        duration = min(cap, base * (2 ** min(self._backoff_level - 1, 10)))
+        self._backoff_until_mono = time.monotonic() + duration
+        self.backoff_count += 1
+        self.last_backoff_ts = int(time.time())
+        # 清零：退避结束后重新累计，避免后续第一条 null 立刻再次触发指数退避
+        self.consecutive_nulls = 0
+        myfastapi_logger.warning(
+            f"event=bapi_lottery_guard action=backoff duration={duration:.1f}s "
+            f"calls={self.calls} hit_count={self.hit_count} "
+            f"null_count={self.null_count} null_rate={self.null_rate} "
+            f"prefilter_skipped={self.prefilter_skipped} "
+            f"backoff_until={self.last_backoff_ts + int(duration)}"
+        )
+
+    def _maybe_report(self) -> None:
+        """每 5 分钟一条 WARNING 汇总，便于 docker logs 直接看 null 率。"""
+        now = time.monotonic()
+        if now - self._last_report_ts < 300.0:
+            return
+        self._last_report_ts = now
+        myfastapi_logger.warning(
+            f"event=bapi_lottery_guard action=summary "
+            f"calls={self.calls} hit_count={self.hit_count} "
+            f"null_count={self.null_count} null_rate={self.null_rate} "
+            f"prefilter_skipped={self.prefilter_skipped} "
+            f"max_qps={self.config.max_qps}"
+        )
+
+    def snapshot(self) -> BapiLotteryGuardStatus:
+        """秒级时间戳口径的状态快照（供 GetAllLotScrapyStatus 暴露 null 率）。"""
+        remaining = max(0.0, self._backoff_until_mono - time.monotonic())
+        return BapiLotteryGuardStatus(
+            enabled=bool(self.config.enabled),
+            max_qps=float(self.config.max_qps),
+            calls=self.calls,
+            hit_count=self.hit_count,
+            null_count=self.null_count,
+            null_rate=self.null_rate,
+            consecutive_nulls=self.consecutive_nulls,
+            prefilter_skipped=self.prefilter_skipped,
+            backoff_count=self.backoff_count,
+            backoff_active=remaining > 0,
+            backoff_until_ts=int(time.time() + remaining) if remaining > 0 else 0,
+            last_call_ts=self.last_call_ts,
+        )
+
+
+bapi_lottery_guard = BapiLotteryGuard()
+
+
+async def _has_lottery_feature(business_type: int, business_id: int) -> bool:
+    """预筛：用已落库的动态详情 / Lotdata 判断该 business_id 是否真的带抽奖特征。
+
+    优先查 ``Lotdata`` 的已知抽奖记录，再查 ``Bilidyndetail.dynData`` 的抽奖节点；
+    库里没有动态详情时返回 False（跳过 BAPI），避免对自增空 id 盲扫打穿出口。
+    动态详情由 DynDetailScrapy 负责拉取并触发 BAPI，因此不会漏掉新抽奖。
+    """
+    if not CONFIG.bapi_lottery_guard.prefilter_enabled:
+        return True
+    async with grpc_sql_helper.async_session() as session:
+        known = await session.execute(
+            select(Lotdata.lottery_id)
+            .where(
+                Lotdata.business_type == business_type,
+                Lotdata.business_id == business_id,
+            )
+            .limit(1)
+        )
+        if known.scalar_one_or_none() is not None:
+            return True
+        bid = str(business_id)
+        row = await session.execute(
+            select(Bilidyndetail.dynData)
+            .where(
+                or_(
+                    Bilidyndetail.rid == bid,
+                    Bilidyndetail.dynamic_id == bid,
+                )
+            )
+            .limit(1)
+        )
+        raw = row.scalar_one_or_none()
+    if not raw:
+        return False
+    try:
+        detail = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return False
+    return dyn_detail_has_lottery_feature(detail)
 
 
 class RedisHelper(RedisManagerBase):
@@ -159,6 +376,16 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
     async def pipeline(
         self, business_type: BusinessType, business_id: BusinessIdType
     ) -> WorkerStatus:
+        # 闸门 1：连续 null 退避 / 全局 QPS 上限
+        if not await bapi_lottery_guard.acquire():
+            self.log.debug(
+                f"BAPI 限流/退避跳过：params 【{business_type},{business_id}】"
+            )
+            return WorkerStatus.nullData
+        # 闸门 2：动态详情抽奖特征预筛（无抽奖特征的 id 不再打 BAPI）
+        if not await _has_lottery_feature(business_type, business_id):
+            bapi_lottery_guard.record_prefilter_skip()
+            return WorkerStatus.nullData
         try:
             resp_dict = await get_lot_notice(business_type, business_id)
             self.log.debug(
@@ -168,6 +395,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                 f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.latest_ts))}"
             )
             if data := resp_dict.get("data"):
+                bapi_lottery_guard.record_hit()
                 await BiliLotDataPublisher.pub_upsert_official_reserve_charge_lot(
                     da=data, extra_routing_key=self.crawler_name
                 )
@@ -184,6 +412,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                             ipt_business_id=business_id,
                             ipt_business_type=business_type,
                         )
+            bapi_lottery_guard.record_null()
             return WorkerStatus.nullData
         except Exception as e:
             self.log.exception(e)
