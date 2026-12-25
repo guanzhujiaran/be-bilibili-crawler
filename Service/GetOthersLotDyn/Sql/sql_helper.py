@@ -22,6 +22,7 @@ from sqlalchemy import (
     literal_column,
 )
 from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.orm import load_only
 from CONFIG import CONFIG
 from Utils.通用.dynamic_id_caculate import ts_2_fake_dynamic_id
 from Models.lottery_database.bili.LotteryDataModels import OfficialLotType
@@ -1230,17 +1231,36 @@ class __SqlHelper(SqlHelperBase):
     async def getLatestLotDynInfoByUidList(
         self, uid_list: list[int | str]
     ) -> Sequence[TLotdyninfo]:
+        """按 uid 批量取各自最新的抽奖动态，仅加载判定所需字段。
+
+        分两步查询，避免 ``dynId IN (SELECT max(...))`` 被优化器退化为外表全表扫描：
+        1. 按 (up_uid, dynId) 索引取每个 uid 的最大 dynId；
+        2. 按主键 dynId 取详情，不加载 rawJsonStr / dynContent 等大字段。
+        """
+        if not uid_list:
+            return []
         async with self.async_session() as session:
-            subq = (
+            latest_dyn_ids = (
                 select(func.max(TLotdyninfo.dynId))
                 .where(TLotdyninfo.up_uid.in_(uid_list), self._is_lot_condition())
                 .group_by(TLotdyninfo.up_uid)
-                .scalar_subquery()  # 返回单个列的值
             )
+            dyn_ids = (await session.execute(latest_dyn_ids)).scalars().all()
+            if not dyn_ids:
+                return []
 
-            # 主查询：获取这些 dynId 对应的完整记录
-            stmt = select(TLotdyninfo).where(TLotdyninfo.dynId.in_(subq))
-
+            stmt = (
+                select(TLotdyninfo)
+                .options(
+                    load_only(
+                        TLotdyninfo.dynId,
+                        TLotdyninfo.up_uid,
+                        TLotdyninfo.pubTime,
+                        TLotdyninfo.authorName,
+                    )
+                )
+                .where(TLotdyninfo.dynId.in_(dyn_ids))
+            )
             result = await session.execute(stmt)
             records = result.scalars().all()
             return records

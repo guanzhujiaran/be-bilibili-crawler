@@ -103,6 +103,7 @@ class TLotdyninfo(Base):
         Index("dynLotRound_id", "dynLotRound_id"),
         Index("idx_created_at", "created_at"),
         Index("idx_pub_time", "pubTime"),
+        Index("idx_up_uid_dyn_id", "up_uid", "dynId"),
     )
 
     dynId = mapped_column(BigInteger, primary_key=True, server_default=text("(0)"))
