@@ -371,6 +371,14 @@ class BaseScheduler:
                 f"jitter={jitter:.0f}s —— {policy_detail}"
             )
 
+    def is_round_running(self) -> bool:
+        """判断当前是否真的有一轮爬虫任务在执行（与 APScheduler 排期无关）。
+
+        依据 ``crawler_asyncio_task`` 的存活状态；任务已结束（done）按空闲处理。
+        """
+        task = self.crawler_asyncio_task
+        return task is not None and not task.done()
+
     async def run_now(self, force: bool = True) -> None:
         """控制面入口：立即触发一轮执行（供管理端 start / restart 调用）。
 

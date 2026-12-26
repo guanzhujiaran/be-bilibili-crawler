@@ -124,8 +124,11 @@ async def start_background_service(background_service_name: BackgroundServiceNam
     """
     启动指定的后台爬虫服务
 
-    语义是「启动并立即强制跑一轮」：job 只负责排到 cron 的下一次触发时间，
-    立即执行由 run_now(force=True) 触发，绕过 is_need_to_execute 的间隔节流。
+    语义是「保证 job 在排期 + 立即强制跑一轮（绕过间隔节流）」：job 只负责排到
+    cron 的下一次触发时间，立即执行由 run_now(force=True) 触发。
+    「是否在运行」以 ``scheduler.is_round_running()``（当前是否有轮次正在执行）
+    为准，而不是 APScheduler 的 job 是否在排期表里——带 cron 的服务常驻排期，
+    空闲时也应允许 Start。杀旧重跑属于 Restart，Start 不 cancel 正在跑的轮次。
     :param background_service_name: 服务名称枚举，必须是 BackgroundServiceName 枚举值
     :return: 操作结果
     """
@@ -142,9 +145,13 @@ async def start_background_service(background_service_name: BackgroundServiceNam
         )
 
     try:
-        if GLOBAL_SCHEDULER.get_job(scheduler.job_id) is not None:
+        if scheduler.is_round_running():
             return CommonResponseModel(
-                code=400, msg=f"服务 {background_service_name.value} 已经在运行中"
+                code=400,
+                msg=(
+                    f"服务 {background_service_name.value} 正在运行中，"
+                    f"如需强制重跑请用 Restart"
+                ),
             )
 
         next_fire = scheduler.reschedule_cron_next()
