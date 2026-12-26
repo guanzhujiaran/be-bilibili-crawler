@@ -875,6 +875,8 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
             # 注意顺序：load_retry_params() 内部会**先**把上一轮残留（worker /
             # 队列 / 延迟重入队任务）写回 crawl_failed_task，再读取 pending，
             # 因此「杀旧开新」刚写回的残留任务能进本轮的补跑批次，不会等到次日。
+            # 它只领取临时入口占位 + 谱系令牌，retry_params 交给 run(pre_params=...)；
+            # create_task(self.run(...)) 继承同一谱系，由 run() 正式登记轮次归属。
             retry_params = await self.load_retry_params()
             latest_rid = await self._resolve_latest_rid()
             if latest_rid is None:

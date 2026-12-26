@@ -379,6 +379,142 @@ async def test_should_requeue_stops_after_deadline():
     assert crawler._round_winding_down is True
 
 
+class _SpawnRunCrawler(IncrementalIdCrawler[_Params]):
+    """复刻 GET_DYN 的 main() → load_retry_params() → create_task(run()) 结构。"""
+
+    class _Config(CrawlerConfig):
+        plugins: list[PluginConfig] = [PluginConfig("status", StatsPlugin)]
+
+    Config = _Config
+    id_field = "id"
+
+    def __init__(self):
+        super().__init__()
+        self.handled: list[int] = []
+        self.retry_task_type = "get_dyn"
+        self.fetch_delay: float = 0.0
+
+    def make_params(self, business_id: int) -> _Params:
+        return _Params(id=business_id)
+
+    async def is_stop(self) -> bool:
+        return False
+
+    async def handle_fetch(self, params: _Params) -> WorkerStatus:
+        if self.fetch_delay:
+            await asyncio.sleep(self.fetch_delay)
+        self.handled.append(params.id)
+        return WorkerStatus.complete
+
+    async def key_params_gen(self, params):
+        for i in range(1, 4):
+            yield _Params(id=i)
+
+    async def main(self):
+        retry_params = await self.load_retry_params()
+        task = asyncio.create_task(self.run(_Params(id=1), pre_params=retry_params))
+        await task
+
+
+def _make_spawn_run_crawler(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from Service.BaseCrawler import retry_queue
+
+    monkeypatch.setattr(
+        retry_queue.crawl_failed_task_dao, "fetch_pending", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        retry_queue.crawl_failed_task_dao,
+        "get_stats",
+        AsyncMock(return_value=retry_queue.RetryTaskStats()),
+    )
+    return _SpawnRunCrawler()
+
+
+def _capture_warnings(monkeypatch, crawler) -> list[str]:
+    messages: list[str] = []
+    real_warning = crawler.log.warning
+
+    def _warning(msg, *args, **kwargs):
+        messages.append(str(msg))
+        return real_warning(msg, *args, **kwargs)
+
+    monkeypatch.setattr(crawler.log, "warning", _warning)
+    return messages
+
+
+@pytest.mark.asyncio
+async def test_main_create_task_run_claims_same_round_without_false_overlap(monkeypatch):
+    """main 的入口占位不能让自己的 create_task(run) 误判为「另一轮次仍在运行」。"""
+    crawler = _make_spawn_run_crawler(monkeypatch)
+    warnings = _capture_warnings(monkeypatch, crawler)
+    await crawler.main()
+    assert crawler.handled == [1, 2, 3]
+    assert crawler.round_no == 1
+    assert isinstance(crawler.round_start, int) and crawler.round_start > 0
+    assert crawler._round_task is None
+    assert crawler._round_entry_task is None
+    assert not any("round_overlap_skipped" in msg for msg in warnings)
+
+
+@pytest.mark.asyncio
+async def test_main_create_task_run_still_blocks_real_overlap(monkeypatch):
+    """上一轮 main 派生出的 run 还活着时，新的 main 必须被拦截（防叠跑语义不变）。"""
+    crawler = _make_spawn_run_crawler(monkeypatch)
+    crawler.fetch_delay = 0.05
+    warnings = _capture_warnings(monkeypatch, crawler)
+    first = asyncio.create_task(crawler.main())
+    for _ in range(200):
+        if crawler._round_task is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert crawler._round_task is not None
+
+    await asyncio.wait_for(crawler.main(), timeout=5)
+    assert any("round_overlap_skipped" in msg for msg in warnings)
+    assert crawler.round_no == 1
+
+    await asyncio.wait_for(first, timeout=5)
+    assert crawler._round_task is None
+    assert crawler._round_entry_task is None
+
+
+@pytest.mark.asyncio
+async def test_retry_sweep_skips_while_main_entry_placeholder_alive(monkeypatch):
+    """main 领取入口占位但尚未进入 run 时，sweep 也必须让路。"""
+    from unittest.mock import AsyncMock
+
+    crawler = _make_spawn_run_crawler(monkeypatch)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_load = crawler.load_retry_params
+    calls = 0
+
+    async def _paused_load(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = await real_load(*args, **kwargs)
+        if calls == 1:
+            entered.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(crawler, "load_retry_params", _paused_load)
+
+    first = asyncio.create_task(crawler.main())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    assert crawler._round_entry_task is not None
+    assert crawler._round_task is None
+    assert await crawler.run_pending_retry_batch() == 0
+    assert crawler.round_no == 0  # sweep 没有偷偷开跑新轮
+
+    release.set()
+    await first
+    assert crawler.round_no == 1
+    assert crawler._round_entry_task is None
+
+
 @pytest.mark.asyncio
 async def test_round_deadline_sentinel_disables_deadline():
     """default_interval_seconds=1 是「不做节流」哨兵，不是 1 秒轮次窗口。"""

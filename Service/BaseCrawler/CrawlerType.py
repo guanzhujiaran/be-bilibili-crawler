@@ -5,6 +5,7 @@ from datetime import datetime
 import asyncio
 import random
 import time
+from contextvars import ContextVar
 from types import EllipsisType
 from CONFIG import CONFIG
 from log.base_log import myfastapi_logger
@@ -53,6 +54,11 @@ from Utils.代理.mdoel.request_context import (
 
 
 P = TypeVar("P", bound=CrawlerPlugin)
+
+#: 当前任务所属的「轮次谱系」令牌。asyncio.create_task 会复制当前 Context，
+#: 因此 main() 在 load_retry_params() 领取的令牌会被它派生的 run() 任务继承，
+#: 用来区分「同一轮 main → run」与「真正的并发另一轮」。
+_round_lineage: ContextVar[str | None] = ContextVar("crawler_round_lineage", default=None)
 
 
 def _resolve(value, fallback, sentinel=None):
@@ -155,6 +161,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
     # 需要「至少一次」语义的爬虫声明自己的重试任务类型（见 Service/BaseCrawler/retry_queue.py）。
     # 空串 = 不参与：任务最终失败即丢弃（老行为），不做任何持久化。
     retry_task_type: ClassVar[str] = ""
+    # 类级默认值：兼容测试中经 object.__new__ 构造的爬虫实例（不跑 __init__）
+    _round_entry_task: asyncio.Task | None = None
+    _round_lineage_token: str | None = None
 
     def _load_config(self) -> CrawlerConfig:
         """
@@ -258,10 +267,16 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
 
         # 本轮在跑的 worker task 集合：用于「杀旧开新」时回收残留 worker
         self._worker_tasks: set[asyncio.Task] = set()
-        # 当前「轮次」所属 task（load_retry_params / run 的调用者）。
+        # 当前「轮次」所属 task（只由 run() 登记与清理）。
         # 用途：定时补跑 sweep 在另一轮仍在跑时必须跳过，否则回收/建队列会抢任务；
         # 用 task 存活（``done()``）做轮次存活判据，被取消的轮次天然不再占用。
         self._round_task: asyncio.Task | None = None
+        # 轮次入口的临时占位（main() 在 load_retry_params() 领取，run() 接手后清空）。
+        # 只覆盖「load_retry_params() → create_task(run())」这段窗口，防止两次 main()
+        # 或 sweep 同时回收残留；它不是「另一轮」，见 _other_round_alive()。
+        self._round_entry_task: asyncio.Task | None = None
+        # 本轮谱系令牌：由 load_retry_params() 签发，随 Context 继承到 run() 任务。
+        self._round_lineage_token: str | None = None
         # 轮次截止（由调度器回填 round_interval_seconds，0 或 <=1 哨兵 = 不限制）：
         # 接近 default_interval_seconds 时必须优雅收尾，避免与下一轮并存（GET_DYN 02:00 叠跑）。
         # <=1 是「日级 cron 不做间隔节流」的哨兵值，不是 1 秒的轮次窗口；
@@ -820,15 +835,22 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         写回 ``crawl_failed_task.pending``，**再**读取 pending。顺序很关键——
         2026-12-09 02:00 的「杀旧开新」里，``load_retry_params`` 先跑、残留任务
         后写回，写回的 31 条 pending 要等到次日 02:00 才被取到（时效性延迟约 24h）。
-        ``run()`` 里的同名调用保持幂等：这里已经回收/清空过，那边就是空操作。
+        同时领取一份临时入口占位 + 谱系令牌：run() 通过继承的令牌认领同一轮，
+        真正的轮次归属（``_round_task``）仍只由 run() 登记。
         """
         if not self.retry_task_type:
             return []
         current = asyncio.current_task()
-        owner = self._round_task
-        if owner is not None and owner is not current and not owner.done():
-            # 另一轮（如定时补跑 sweep）仍在跑：不能回收它的 worker / 抢它的队列，
-            # 否则会把对方正在执行的任务取消掉。
+        same_lineage = self._is_same_round_lineage()
+        owner = self._round_task or self._round_entry_task
+        if (
+            owner is not None
+            and owner is not current
+            and not owner.done()
+            and not (same_lineage and owner is self._round_entry_task)
+        ):
+            # 另一轮（如定时补跑 sweep 或重复触发的 main）仍在跑：
+            # 不能回收它的 worker / 抢它的队列，否则会把对方正在执行的任务取消掉。
             self.log.warning(
                 self.format_log(
                     "检测到另一轮次仍在运行，本次跳过轮次入口的残留回收"
@@ -836,7 +858,17 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                 )
             )
         else:
-            self._round_task = current
+            if not same_lineage:
+                token = f"{id(self)}:{time.monotonic_ns()}"
+                self._round_lineage_token = token
+                _round_lineage.set(token)
+            self._round_entry_task = current
+
+            def _on_entry_task_done(task: asyncio.Task) -> None:
+                if self._round_entry_task is task:
+                    self._round_entry_task = None
+
+            current.add_done_callback(_on_entry_task_done)
             await self._reap_leftover_workers()
             await self._persist_leftover_queue_tasks()
         try:
@@ -884,7 +916,7 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         """
         if not self.retry_task_type:
             return 0
-        owner = self._round_task
+        owner = self._round_task or self._round_entry_task
         current = asyncio.current_task()
         if owner is not None and owner is not current and not owner.done():
             self.log.info(
@@ -1611,17 +1643,36 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 延迟重试同样优先于「还没执行的新任务」
         self._put_front(queue, worker_model)
 
+    def _is_same_round_lineage(self) -> bool:
+        """当前 task 是否属于本轮已登记的谱系（main → create_task(run) 同源）。
+
+        入口 ``load_retry_params()`` 签发的令牌随 Context 继承给 ``create_task``
+        派生的 ``run()``；因此 ``run()`` 能把「同一 main 的入口占位」认作自己，
+        而另一次触发的 main / sweep 没有该令牌，会被判为真正的另一轮。
+        """
+        token = _round_lineage.get()
+        return bool(token and token == self._round_lineage_token)
+
     def _other_round_alive(self) -> asyncio.Task | None:
         """是否有「另一个仍在运行」的轮次；有则返回它的 task，本轮必须让路。
 
         回收残留 worker / 清空队列都只对「已经结束（或被取消）的上一轮」成立；
         如果还有另一轮活着（例如定时补跑 sweep 与主轮撞上），抢先回收会把对方正在
         执行的任务打回 pending，造成同一 ``business_id`` 重复执行。此时一律跳过。
+
+        同一谱系内的入口占位（main 尚未进入 run）不算另一轮，否则 GET_DYN 的
+        ``main() → create_task(run())`` 会被自己误判为叠跑；但真正执行的 run 任务
+        只要不是当前任务，哪怕谱系令牌相同也仍按「另一轮」拦截。
         """
-        owner = self._round_task
-        if owner is None or owner.done() or owner is asyncio.current_task():
-            return None
-        return owner
+        same_lineage = self._is_same_round_lineage()
+        current = asyncio.current_task()
+        for owner in (self._round_task, self._round_entry_task):
+            if owner is None or owner.done() or owner is current:
+                continue
+            if same_lineage and owner is self._round_entry_task:
+                continue
+            return owner
+        return None
 
     async def _reap_leftover_workers(self):
         """回收上一轮残留的 worker 协程与「延迟重入队」任务。
@@ -1769,7 +1820,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                 )
             )
             return
+        # 同谱系入口占位移交给真正执行的 run 任务；_round_task 只由 run() 登记。
         self._round_task = current_task
+        self._round_entry_task = None
         self._start_round_deadline()
 
         # 任务被 cancel（杀旧开新 / 停机）时 done_callback 同步复位状态，
