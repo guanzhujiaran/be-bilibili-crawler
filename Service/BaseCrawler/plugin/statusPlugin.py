@@ -201,6 +201,8 @@ class StatsPlugin(CrawlerPlugin[ParamsType]):
     _pending_requeue_seq_ids: set[int] = PrivateAttr(default_factory=set)
     # 运行中的参数集合
     _running_params_set: set[WorkerModel] = PrivateAttr(default_factory=set)
+    # 熔断快照读取异常日志节流时间戳（monotonic）
+    _breaker_snapshot_warn_at: float = PrivateAttr(default=0.0)
 
     async def on_run_start(self, init_worker_model: WorkerModel):
         """
@@ -534,14 +536,33 @@ class StatsPlugin(CrawlerPlugin[ParamsType]):
         只在接口层做投影：``Service/BaseCrawler/resilience.py`` 依赖 ``CONFIG``，
         而本模块被 ``Service.BaseCrawler.config`` 在 ``CONFIG`` 初始化期间导入，
         顶层 import 会形成循环导入，因此这里用 duck-typing 取快照。
+
+        ``computed_field`` 必须保持同步 property（pydantic 序列化上下文不能 await），
+        因此优先调用同步的 ``snapshot_now()``；兼容只有异步 ``snapshot()`` 的旧对象时，
+        必须显式关闭协程，避免 ``RuntimeWarning: coroutine was never awaited``。
         """
         breaker = getattr(self.crawler, "_breaker", None)
-        snapshot = getattr(breaker, "snapshot", None)
-        if not callable(snapshot):
+        if breaker is None:
             return None
         try:
-            return snapshot().model_dump(mode="json")
-        except Exception:  # noqa: BLE001 观测字段失败不能影响统计接口
+            snapshot_now = getattr(breaker, "snapshot_now", None)
+            if callable(snapshot_now):
+                return snapshot_now().model_dump(mode="json")
+            snapshot = getattr(breaker, "snapshot", None)
+            if not callable(snapshot):
+                return None
+            result = snapshot()
+            if inspect.isawaitable(result):
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+                return None
+            return result.model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001 观测字段失败不能影响统计接口
+            now = time.monotonic()
+            if now - self._breaker_snapshot_warn_at >= 60.0:
+                self._breaker_snapshot_warn_at = now
+                self.log.warning(f"StatsPlugin.breaker 快照读取失败：{exc!r}")
             return None
 
     @computed_field

@@ -8,7 +8,9 @@
 """
 
 import asyncio
+import gc
 import time
+import warnings
 from datetime import datetime, timedelta
 from typing import AsyncGenerator
 
@@ -22,6 +24,7 @@ import Service.BaseCrawler.CrawlerType as crawler_type_module
 from Service.BaseCrawler.model.base import WorkerModel, WorkerStatus
 from Service.BaseCrawler.plugin.statusPlugin import StatsPlugin
 from Service.BaseCrawler.resilience import (
+    BreakerSnapshot,
     FailureAlertThrottle,
     ProxyCircuitBreaker,
     ProxyCircuitState,
@@ -332,6 +335,60 @@ async def test_breaker_disabled_never_opens():
     for _ in range(5):
         await breaker.record_failure("重试预算耗尽", pool_level=True)
     assert breaker.state is ProxyCircuitState.CLOSED
+
+
+async def test_snapshot_now_matches_async_snapshot():
+    """同步快照与 await snapshot() 完全一致，不改变计数与状态机口径。"""
+    clock = _FakeClock(100.0)
+    breaker, _ = _breaker(clock)
+    await breaker.record_success()
+    await breaker.record_failure("重试预算耗尽", pool_level=True)
+    await breaker.record_failure("重试预算耗尽", pool_level=True)
+    await breaker.record_failure("重试预算耗尽", pool_level=True)
+
+    sync_snap = breaker.snapshot_now()
+    async_snap = await breaker.snapshot()
+    assert sync_snap.model_dump(mode="json") == async_snap.model_dump(mode="json")
+    assert sync_snap.state is ProxyCircuitState.OPEN
+    assert sync_snap.retry_after_seconds > 0
+
+
+def test_stats_plugin_breaker_sync_returns_snapshot_without_warning():
+    """同步 computed_field 必须返回真实熔断快照，且不能泄漏未 await 的协程。"""
+    crawler = _FailingCrawler()
+    breaker, _ = _breaker(_FakeClock(100.0))
+    crawler._breaker = breaker
+    stats = crawler.stats_plugin
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        snapshot = stats.breaker
+        serialized = stats.model_dump(mode="json")["breaker"]
+        gc.collect()
+
+    assert not any("was never awaited" in str(w.message) for w in caught), caught
+    assert isinstance(snapshot, dict)
+    assert {"state", "success_rate", "retry_after_seconds"} <= snapshot.keys()
+    assert serialized == snapshot
+
+
+def test_stats_plugin_breaker_closes_legacy_async_coroutine():
+    """兼容只有 async snapshot() 的旧对象：显式关闭协程，不能产生 RuntimeWarning。"""
+    crawler = _FailingCrawler()
+
+    class _LegacyBreaker:
+        async def snapshot(self) -> BreakerSnapshot:
+            return BreakerSnapshot()
+
+    crawler._breaker = _LegacyBreaker()
+    stats = crawler.stats_plugin
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert stats.breaker is None
+        gc.collect()
+
+    assert not any("was never awaited" in str(w.message) for w in caught), caught
 
 
 # ---------------------------------------------------------------------------

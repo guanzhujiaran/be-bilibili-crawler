@@ -217,13 +217,11 @@ class ProxyCircuitBreaker:
         while self._pool_fail_window and self._pool_fail_window[0] < cutoff:
             self._pool_fail_window.popleft()
 
-    async def snapshot(self) -> BreakerSnapshot:
-        """熔断状态快照（异步接口：显式让出一次事件循环，避免调用方同步阻塞）。
+    def snapshot_now(self) -> BreakerSnapshot:
+        """熔断状态快照（同步接口：纯 O(1) 增量计数读取，无 await / 阻塞 IO）。
 
-        统计本身是 O(1)（增量计数器），``await asyncio.sleep(0)`` 只是让其它协程
-        有机会插入，不代表把 CPU 计算移出了事件循环。
+        供同步上下文（如 pydantic ``computed_field`` 序列化）使用；不改变状态机与计数逻辑。
         """
-        await asyncio.sleep(0)
         now = self._clock()
         samples, rate = self._window_stats(now)
         retry_after = (
@@ -241,6 +239,15 @@ class ProxyCircuitBreaker:
             retry_after_seconds=round(retry_after, 1),
             probes_in_flight=self._probes_in_flight,
         )
+
+    async def snapshot(self) -> BreakerSnapshot:
+        """熔断状态快照（异步接口：显式让出一次事件循环，避免调用方同步阻塞）。
+
+        统计本身是 O(1)（增量计数器），``await asyncio.sleep(0)`` 只是让其它协程
+        有机会插入，不代表把 CPU 计算移出了事件循环。
+        """
+        await asyncio.sleep(0)
+        return self.snapshot_now()
 
     # endregion
 
