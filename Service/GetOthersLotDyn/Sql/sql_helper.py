@@ -671,6 +671,109 @@ class __SqlHelper(SqlHelperBase):
                 coverage.setdefault(int(row[0]), set()).add(int(row[1]))
             return coverage
 
+    @staticmethod
+    def _overlap_lot_condition():
+        """覆盖冗余剔除口径：is_lot=1 的抽奖（含官方抽奖类型）。
+
+        - 官方抽奖：``t_lotdyninfo.officialLotType`` 非空（不限具体类型）；
+        - 普通抽奖：``t_lot_extra_info`` 中 ``lot_type='common'`` 且 ``is_lot=1``。
+        """
+        return or_(
+            and_(
+                TLotdyninfo.officialLotType.isnot(None),
+                TLotdyninfo.officialLotType != "",
+            ),
+            exists()
+            .correlate_except(TLotExtraInfo)
+            .where(
+                and_(
+                    TLotExtraInfo.ref_id == TLotdyninfo.dynId,
+                    TLotExtraInfo.lot_type == "common",
+                    TLotExtraInfo.is_lot == 1,
+                )
+            ),
+        )
+
+    @log_sql_retry_wrapper()
+    async def getUserLotOrigIdSetsByWindow(
+        self, uid_list: list[int | str], days: int = 7
+    ) -> dict[int, set[int]]:
+        """取每个转发号近 N 天抓到的抽奖原动态集合，返回 ``{uid: {dynId, ...}}``。
+
+        数据来自 ``t_lotuserspaceresp`` 中最近的轮次（``t_lotmaininfo.created_at``
+        在窗口内），通过 ``spaceRespJson.$.orig.id_str`` 关联 ``t_lotdyninfo``；
+        只保留 is_lot=1 的抽奖动态（含官方抽奖类型），非抽奖不参与。
+        """
+        if not uid_list:
+            return {}
+        cutoff = datetime.fromtimestamp(int(time.time()) - max(0, days) * 86400)
+        orig_id_expr = self._space_orig_dyn_id_expr()
+        async with self.async_session() as session:
+            stmt = (
+                select(TLotuserspaceresp.spaceUid, orig_id_expr)
+                .join(
+                    TLotmaininfo,
+                    TLotmaininfo.lotRound_id == TLotuserspaceresp.dynLotRound_id,
+                )
+                .join(
+                    TLotdyninfo,
+                    TLotdyninfo.dynId == orig_id_expr,
+                )
+                .where(
+                    and_(
+                        TLotuserspaceresp.spaceUid.in_(uid_list),
+                        TLotmaininfo.created_at >= cutoff,
+                        self._overlap_lot_condition(),
+                    )
+                )
+                .distinct()
+            )
+            res = await session.execute(stmt)
+            result: dict[int, set[int]] = {}
+            for row in res.all():
+                if row[1] is None:
+                    continue
+                dyn_id = int(row[1])
+                if dyn_id <= 0:
+                    continue
+                result.setdefault(int(row[0]), set()).add(dyn_id)
+            return result
+
+    @log_sql_retry_wrapper()
+    async def getAuthoredLotIdSetsByWindow(
+        self, uid_list: list[int | str], days: int = 7
+    ) -> dict[int, set[int]]:
+        """取发布者在近 N 天内已入库抽奖动态的 dynId 集合，返回 ``{uid: {dynId}}``。
+
+        用于覆盖冗余剔除的「覆盖来源」：池内发布者自己发布的抽奖（``up_uid``）
+        也属于已有覆盖，转发号独有的抽奖必须先排除这些集合。
+        """
+        if not uid_list:
+            return {}
+        cutoff = datetime.fromtimestamp(int(time.time()) - max(0, days) * 86400)
+        async with self.async_session() as session:
+            stmt = (
+                select(TLotdyninfo.up_uid, TLotdyninfo.dynId)
+                .where(
+                    and_(
+                        TLotdyninfo.up_uid.in_(uid_list),
+                        TLotdyninfo.created_at >= cutoff,
+                        self._overlap_lot_condition(),
+                    )
+                )
+                .distinct()
+            )
+            res = await session.execute(stmt)
+            result: dict[int, set[int]] = {}
+            for row in res.all():
+                if row[0] is None or row[1] is None:
+                    continue
+                dyn_id = int(row[1])
+                if dyn_id <= 0:
+                    continue
+                result.setdefault(int(row[0]), set()).add(dyn_id)
+            return result
+
     @log_sql_retry_wrapper()
     async def getRecentLotUpUids(
         self, days: int = 7, limit: int = 10

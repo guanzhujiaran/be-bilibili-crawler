@@ -885,6 +885,8 @@ class _FakeUserPoolSqlHelper:
         authored: dict[int, int] | None = None,
         coverage: dict[int, set[int]] | None = None,
         lot_up_uids: list[tuple[int, str]] | None = None,
+        orig_lot_sets: dict[int, set[int]] | None = None,
+        authored_lot_sets: dict[int, set[int]] | None = None,
     ):
         self.stats = list(stats) if stats else []
         self.latest_round = latest_round
@@ -893,6 +895,32 @@ class _FakeUserPoolSqlHelper:
         self.authored = dict(authored) if authored else {}
         self.coverage = dict(coverage) if coverage else {}
         self.lot_up_uids = list(lot_up_uids) if lot_up_uids else []
+        self.orig_lot_sets = (
+            {uid: set(lots) for uid, lots in orig_lot_sets.items()}
+            if orig_lot_sets
+            else {}
+        )
+        self.authored_lot_sets = (
+            {uid: set(lots) for uid, lots in authored_lot_sets.items()}
+            if authored_lot_sets
+            else {}
+        )
+
+    async def getUserLotOrigIdSetsByWindow(self, uid_list, days=7):
+        wanted = set(uid_list)
+        return {
+            uid: set(lots)
+            for uid, lots in self.orig_lot_sets.items()
+            if uid in wanted
+        }
+
+    async def getAuthoredLotIdSetsByWindow(self, uid_list, days=7):
+        wanted = set(uid_list)
+        return {
+            uid: set(lots)
+            for uid, lots in self.authored_lot_sets.items()
+            if uid in wanted
+        }
 
     async def getUserOrigNoveltyStatsByRound(self, uid_list, lot_round_id):
         wanted = set(uid_list)
@@ -937,6 +965,8 @@ def _patch_user_pool(
     authored: dict[int, int] | None = None,
     coverage: dict[int, set[int]] | None = None,
     lot_up_uids: list[tuple[int, str]] | None = None,
+    orig_lot_sets: dict[int, set[int]] | None = None,
+    authored_lot_sets: dict[int, set[int]] | None = None,
 ) -> ups.LotUserPoolService:
     """把用户池服务的外部依赖替换成内存实现。"""
     monkeypatch.setattr(ups, "get_other_lot_redis_manager", redis)
@@ -951,6 +981,8 @@ def _patch_user_pool(
             authored=authored,
             coverage=coverage,
             lot_up_uids=lot_up_uids,
+            orig_lot_sets=orig_lot_sets,
+            authored_lot_sets=authored_lot_sets,
         ),
     )
 
@@ -1108,12 +1140,12 @@ class TestUserPoolCapacity:
 
     @pytest.mark.asyncio
     async def test_supplement_added_never_exceeds_capacity(self, monkeypatch):
-        """每轮固定探索配额补充，不再按「缺口」补满。"""
+        """池子有空缺时按缺口补满，不再只补探索配额，且不得超过容量。"""
         items = [TargetUserItem(uid=8_000_000 + i) for i in range(3)]
         stats = [LotUserFetchStat(uid=item.uid, total_orig=10, new_orig=5) for item in items]
         redis = _FakeTargetUidRedisManager(items)
-        # 评论区故意返回 50 个用户，远超探索配额
-        comment_users = [TargetUserItem(uid=9_000_000 + i) for i in range(50)]
+        # 评论区故意返回 500 个用户，远超探索配额与容量上限
+        comment_users = [TargetUserItem(uid=9_000_000 + i) for i in range(500)]
         service = _patch_user_pool(
             monkeypatch, redis, stats, comment_users=comment_users
         )
@@ -1122,10 +1154,10 @@ class TestUserPoolCapacity:
         assert summary.exploration_count == max(
             1, round(max_size * settings.get_others_lot.exploration_ratio)
         )
-        assert summary.after_count == len(items) + summary.exploration_count
-        assert len(summary.added) == summary.exploration_count
+        assert summary.after_count == max_size
+        assert len(summary.added) == max_size - len(items)
         assert summary.trimmed == []
-        assert len(redis.items) == summary.after_count
+        assert len(redis.items) == max_size
 
     @pytest.mark.asyncio
     async def test_supplement_trims_tail_for_exploration_quota(self, monkeypatch):
@@ -1342,6 +1374,214 @@ class TestUserPoolZeroOutputCull:
         assert all(item.added_ts > 0 for item in redis.items)
 
 
+class TestUserPoolOverlapCull:
+    """抽奖覆盖冗余剔除：贪心顺序、K 边界、只处理转发号、缺口补满。"""
+
+    @pytest.mark.asyncio
+    async def test_overlap_greedy_picks_least_unique_and_respects_k(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 1)
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_cull_max_per_round", 5
+        )
+        common = {1, 2, 3, 4}
+        # A 的独有抽奖数=1（10）；B 的独有抽奖数=2（20、21）
+        a = TargetUserItem(uid=10_001)
+        b = TargetUserItem(uid=10_002)
+        items = [a, b]
+        redis = _FakeTargetUidRedisManager(items)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            orig_lot_sets={
+                a.uid: common | {10},
+                b.uid: common | {20, 21},
+            },
+        )
+
+        summary = await service.cull_users()
+
+        assert summary.overlap_removed == [a.uid]
+        assert summary.overlap_removed_unique == {a.uid: 1}
+        assert summary.overlap_lost_lots == 1
+        assert summary.removed == [a.uid]
+        assert {item.uid for item in redis.items} == {b.uid}
+
+    @pytest.mark.asyncio
+    async def test_overlap_recomputes_after_each_cull(self, monkeypatch):
+        monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 1)
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_cull_max_per_round", 5
+        )
+        common = {1, 2, 3, 4}
+        a = TargetUserItem(uid=11_001)
+        b = TargetUserItem(uid=11_002)
+        # A 独有=0（9 与 B 共享）；删 A 后 9 变成 B 独有，B 独有变为 2（9、8）> K=1
+        items = [a, b]
+        redis = _FakeTargetUidRedisManager(items)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            orig_lot_sets={
+                a.uid: common | {9},
+                b.uid: common | {8, 9},
+            },
+        )
+
+        summary = await service.cull_users()
+
+        assert summary.overlap_removed == [a.uid]
+        assert summary.overlap_removed_unique == {a.uid: 0}
+        assert summary.overlap_lost_lots == 0
+        assert {item.uid for item in redis.items} == {b.uid}
+
+    @pytest.mark.asyncio
+    async def test_overlap_limits_per_round_and_picks_minimum_unique(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 10)
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_cull_max_per_round", 1
+        )
+        common = {1, 2, 3, 4}
+        u_more = TargetUserItem(uid=12_001)  # 独有 2
+        u_least = TargetUserItem(uid=12_002)  # 独有 1
+        u_most = TargetUserItem(uid=12_003)  # 独有 3
+        items = [u_more, u_least, u_most]
+        redis = _FakeTargetUidRedisManager(items)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            orig_lot_sets={
+                u_more.uid: common | {100, 101},
+                u_least.uid: common | {200},
+                u_most.uid: common | {300, 301, 302},
+            },
+        )
+
+        summary = await service.cull_users()
+
+        assert summary.overlap_removed == [u_least.uid]
+        assert summary.overlap_removed_unique == {u_least.uid: 1}
+        assert summary.overlap_lost_lots == 1
+        assert {item.uid for item in redis.items} == {u_more.uid, u_most.uid}
+
+    @pytest.mark.asyncio
+    async def test_overlap_only_culls_forwarders_and_counts_publishers(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 10)
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_cull_max_per_round", 5
+        )
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_only_forwarders", True
+        )
+        lots = {1, 2, 3, 4}
+        publisher = TargetUserItem(uid=13_001, is_lot_up=True)
+        forwarder = TargetUserItem(uid=13_002, is_lot_up=False)
+        items = [publisher, forwarder]
+        redis = _FakeTargetUidRedisManager(items)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            orig_lot_sets={forwarder.uid: lots},
+            authored_lot_sets={publisher.uid: lots},
+        )
+
+        summary = await service.cull_users()
+
+        # 转发号的抽奖全被发布者覆盖 → 独有 0，可剔除；发布者不参与重叠剔除
+        assert summary.overlap_removed == [forwarder.uid]
+        assert summary.overlap_lost_lots == 0
+        assert [item.uid for item in redis.items] == [publisher.uid]
+
+    @pytest.mark.asyncio
+    async def test_overlap_skips_excluded_uids_and_min_lots(self, monkeypatch):
+        monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 10)
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_cull_max_per_round", 5
+        )
+        lots = {1, 2, 3, 4}
+        excluded = TargetUserItem(uid=14_001)
+        normal = TargetUserItem(uid=14_002)
+        tiny = TargetUserItem(uid=14_003)  # 只有 3 条，低于 overlap_min_lots
+        items = [excluded, normal, tiny]
+        redis = _FakeTargetUidRedisManager(items)
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            orig_lot_sets={
+                excluded.uid: lots,
+                normal.uid: lots,
+                tiny.uid: {20, 21, 22},
+            },
+        )
+
+        summary = await service.cull_users(exclude_uids={excluded.uid})
+
+        # 豁免账号不可删；低于 min_lots 的账号不参与；normal 仍可被删
+        assert summary.overlap_removed == [normal.uid]
+        assert excluded.uid not in summary.removed
+        assert tiny.uid not in summary.removed
+        assert {item.uid for item in redis.items} == {excluded.uid, tiny.uid}
+
+    @pytest.mark.asyncio
+    async def test_supplement_fills_cull_gap_beyond_exploration_quota(
+        self, monkeypatch
+    ):
+        """剔除产生的空缺大于探索配额时，补充按缺口补满。"""
+        max_size = settings.get_others_lot.max_user_list_size
+        monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 10)
+        monkeypatch.setattr(
+            settings.get_others_lot, "overlap_cull_max_per_round", 5
+        )
+        # 池子比上限少 30：剔除 5 个后缺口 35 > 探索配额(24)
+        keep_count = max_size - 30
+        shared_lots = {1, 2, 3, 4}
+        items = [TargetUserItem(uid=15_000 + i) for i in range(keep_count)]
+        for item in items[:5]:
+            item.is_lot_up = False
+        # 前 5 个 + 第 6 个覆盖完全相同，全部可删（单轮上限 5）
+        orig_lot_sets = {item.uid: shared_lots for item in items[:5]}
+        orig_lot_sets[items[5].uid] = shared_lots
+        redis = _FakeTargetUidRedisManager(items)
+        candidates = [
+            TargetUserItem(uid=16_000 + i) for i in range(max_size)
+        ]
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            orig_lot_sets=orig_lot_sets,
+            comment_users=candidates,
+        )
+
+        cull = await service.cull_users()
+        assert len(cull.overlap_removed) == 5
+        gap_after_cull = max_size - cull.after_count
+        assert gap_after_cull > 0
+
+        supp = await service.supplement_users()
+        assert supp.after_count == max_size
+        # 缺口 > 探索配额时，新增数量应至少覆盖缺口而不是只补探索配额
+        if gap_after_cull > supp.exploration_count:
+            assert len(supp.added) >= gap_after_cull
+        assert len(redis.items) == max_size
+
+
 class TestUserPoolSupplementSources:
     """补充来源：UP 发布者优先、转发列表次之、评论区兜底、合并去重后截断。"""
 
@@ -1382,10 +1622,12 @@ class TestUserPoolSupplementSources:
 
         summary = await service.supplement_users()
 
-        # UP 来源为空 → 转发列表先跑满探索配额，评论区只拿剩余名额
+        # UP 来源为空 → 转发列表先跑满补充配额，评论区只拿剩余名额
+        max_size = settings.get_others_lot.max_user_list_size
+        expected_pick = max(summary.exploration_count, max_size)
         assert [c[0] for c in calls] == ["repost", "comment"]
-        assert calls[0][1] == summary.exploration_count
-        assert calls[1][1] == summary.exploration_count - len(repost_users)
+        assert calls[0][1] == expected_pick
+        assert calls[1][1] == expected_pick - len(repost_users)
         assert {7_001, 7_002}.issubset(calls[1][2])
         assert summary.added == [7_001, 7_002, 7_003]
         assert summary.after_count == 3

@@ -277,6 +277,18 @@ class GetOthersLotDynConfig(BaseModel):
     # 不要再调低（0.8 会误杀「某轮集中在 2-3 个 UP」的正常账号）。
     high_dup_ratio_threshold: float = 0.9
     high_dup_cull_rounds: int = 3
+    # ===== 抽奖覆盖冗余剔除（仅转发号；发布者口径不变）=====
+    overlap_cull_enabled: bool = True
+    # 统计窗口（天）：只统计近 N 天 is_lot=1 的抽奖原动态
+    overlap_window_days: int = 7
+    # 窗口内抽奖数低于该值时不做重叠剔除，避免样本过少误杀
+    overlap_min_lots: int = 4
+    # 仅当「独有抽奖数」<= 该阈值时才允许剔除
+    overlap_max_unique_lots: int = 10
+    # 单轮最多因覆盖冗余剔除的转发号数量
+    overlap_cull_max_per_round: int = 5
+    # 只处理转发号（is_lot_up=False）；发布者不参与重叠剔除
+    overlap_only_forwarders: bool = True
     # 超容量裁剪时的 Jaccard 多样性惩罚权重（0 = 关闭，仅按 new_orig 降序）。
     # 1.0 会让「覆盖完全重合」的账号得分归零，池子容易被极端打散；0.5 = 明显后排而非判死。
     diversity_penalty: float = 0.5

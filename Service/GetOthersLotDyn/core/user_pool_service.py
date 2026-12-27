@@ -73,6 +73,10 @@ class UserPoolCullSummary:
     active_in_window: int = 0
     # 列表超过容量上限时被裁掉的 uid（按原列表顺序）
     trimmed: list[int] = field(default_factory=list)
+    # 覆盖冗余剔除：被删转发号 uid、各自独有抽奖数、本轮覆盖损失条数
+    overlap_removed: list[int] = field(default_factory=list)
+    overlap_lost_lots: int = 0
+    overlap_removed_unique: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -113,6 +117,10 @@ class LotUserPoolSummary:
     # 本轮固定探索配额与为它腾位置被淘汰的尾部用户
     exploration_count: int = 0
     evicted_for_exploration: list[int] = field(default_factory=list)
+    # 覆盖冗余剔除：被删转发号 uid、各自独有抽奖数、本轮覆盖损失条数
+    overlap_removed: list[int] = field(default_factory=list)
+    overlap_lost_lots: int = 0
+    overlap_removed_unique: dict[int, int] = field(default_factory=dict)
     # 轮次新鲜度指标（供推送展示；机器人会把它同步写入 t_lotmaininfo）
     round_new_orig: int = 0
     round_dup_ratio: float = 0.0
@@ -156,6 +164,9 @@ class LotUserPoolService:
             low_active_uids=low_active_uids or [],
             exploration_count=supp.exploration_count,
             evicted_for_exploration=supp.evicted_for_exploration,
+            overlap_removed=cull.overlap_removed,
+            overlap_lost_lots=cull.overlap_lost_lots,
+            overlap_removed_unique=cull.overlap_removed_unique,
             round_new_orig=round_new_orig,
             round_dup_ratio=round_dup_ratio,
         )
@@ -281,6 +292,23 @@ class LotUserPoolService:
             summary.removed = [item.uid for item in removed_items]
             uid_list = [item for item in uid_list if item.uid not in removed_uids]
 
+        # 现有规则之后、超容量裁剪之前：抽奖覆盖冗余剔除（仅转发号）
+        overlap_removed = await self._cull_by_overlap(uid_list, excluded)
+        if overlap_removed:
+            removed_uids = {uid for uid, _ in overlap_removed}
+            uid_list = [item for item in uid_list if item.uid not in removed_uids]
+            summary.overlap_removed = [uid for uid, _ in overlap_removed]
+            summary.overlap_removed_unique = {
+                uid: unique for uid, unique in overlap_removed
+            }
+            summary.overlap_lost_lots = sum(unique for _, unique in overlap_removed)
+            summary.removed.extend(summary.overlap_removed)
+            get_others_lot_log.info(
+                f"[重叠剔除] 剔除{len(overlap_removed)}个转发号"
+                f"(独有抽奖数): {overlap_removed}，"
+                f"本轮覆盖损失{summary.overlap_lost_lots}条"
+            )
+
         max_size = settings.get_others_lot.max_user_list_size
         coverage = await SqlHelper.getUserUpCoverage(
             [item.uid for item in uid_list],
@@ -313,6 +341,100 @@ class LotUserPoolService:
             f"(活跃: {summary.active_in_window}, 裁剪: {len(summary.trimmed)})"
         )
         return summary
+
+    async def _cull_by_overlap(
+        self,
+        uid_list: list[TargetUserItem],
+        exclude_uids: set[int] | None = None,
+    ) -> list[tuple[int, int]]:
+        """抽奖覆盖冗余剔除：返回 ``[(被删 uid, 独有抽奖数), ...]``。
+
+        覆盖来源 = 其他保留转发号的抽奖原动态集合 ∪ 池内发布者已入库的抽奖集合。
+        只做贪心选择（独有抽奖数最少者优先，且 <= 阈值才删），不改动发布者口径；
+        ``exclude_uids``（代理池不可用豁免）不参与剔除。
+        """
+        cfg = settings.get_others_lot
+        if not cfg.overlap_cull_enabled or not uid_list:
+            return []
+        excluded = exclude_uids or set()
+        forwarder_items = [item for item in uid_list if not item.is_lot_up]
+        publisher_items = [item for item in uid_list if item.is_lot_up]
+        candidate_items = (
+            forwarder_items if cfg.overlap_only_forwarders else uid_list
+        )
+        candidate_uids = [
+            item.uid for item in candidate_items if item.uid not in excluded
+        ]
+        if not candidate_uids:
+            return []
+
+        days = max(0, int(cfg.overlap_window_days))
+        forwarder_sets = await SqlHelper.getUserLotOrigIdSetsByWindow(
+            [item.uid for item in forwarder_items], days
+        )
+        publisher_sets: dict[int, set[int]] = {}
+        if publisher_items:
+            publisher_sets = await SqlHelper.getAuthoredLotIdSetsByWindow(
+                [item.uid for item in publisher_items], days
+            )
+        entity_sets: dict[int, set[int]] = {}
+        for item in uid_list:
+            source = publisher_sets if item.is_lot_up else forwarder_sets
+            entity_sets[item.uid] = set(source.get(item.uid) or set())
+        return self._greedy_cull_by_overlap(
+            entity_sets=entity_sets,
+            candidate_uids=candidate_uids,
+            min_lots=max(0, int(cfg.overlap_min_lots)),
+            max_unique_lots=max(0, int(cfg.overlap_max_unique_lots)),
+            max_per_round=max(0, int(cfg.overlap_cull_max_per_round)),
+        )
+
+    @staticmethod
+    def _greedy_cull_by_overlap(
+        entity_sets: dict[int, set[int]],
+        candidate_uids: list[int],
+        min_lots: int,
+        max_unique_lots: int,
+        max_per_round: int,
+    ) -> list[tuple[int, int]]:
+        """覆盖保全贪心：每次选独有抽奖数最少的候选，<= 阈值才剔除并重算。
+
+        独有抽奖数 = 该账号抽奖集合中「只被自己覆盖」的动态数（按其他保留账号的
+        集合并集计算）；窗口内抽奖数不足 ``min_lots`` 的账号不参与。
+        同分按 uid 升序，保证结果稳定。
+        """
+        if max_per_round <= 0 or not candidate_uids:
+            return []
+        freq: dict[int, int] = {}
+        for lots in entity_sets.values():
+            for dyn_id in lots:
+                freq[dyn_id] = freq.get(dyn_id, 0) + 1
+        remaining = {
+            uid
+            for uid in candidate_uids
+            if len(entity_sets.get(uid) or set()) >= min_lots
+        }
+        removed: list[tuple[int, int]] = []
+        while remaining and len(removed) < max_per_round:
+            best_uid = -1
+            best_unique = 0
+            best_key: tuple[int, int] | None = None
+            for uid in remaining:
+                lots = entity_sets.get(uid) or set()
+                unique_count = sum(1 for dyn_id in lots if freq.get(dyn_id, 0) == 1)
+                key = (unique_count, uid)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_uid = uid
+                    best_unique = unique_count
+            if best_key is None or best_unique > max_unique_lots:
+                break
+            removed.append((best_uid, best_unique))
+            remaining.remove(best_uid)
+            lots = entity_sets.pop(best_uid, set())
+            for dyn_id in lots:
+                freq[dyn_id] = max(0, freq.get(dyn_id, 0) - 1)
+        return removed
 
     @staticmethod
     def _jaccard(left: set[int], right: set[int]) -> float:
@@ -426,10 +548,13 @@ class LotUserPoolService:
             max(1, settings.get_others_lot.supplement_max_per_round),
         )
         summary.exploration_count = exploration_count
-        if exploration_count > 0:
+        # 剔除产生的空缺也要补满，不再只补探索配额
+        gap_count = max(0, max_size - len(uid_list))
+        pick_count = max(exploration_count, gap_count)
+        if pick_count > 0:
             existing = {item.uid for item in uid_list}
             new_users = await self._collect_supplement_users(
-                pick_count=exploration_count, exclude_uids=existing
+                pick_count=pick_count, exclude_uids=existing
             )
             # 先拿到候选再腾位置：没有候选就不要白淘汰一批用户
             # （来源全挂时把池子砍空，比「本轮没换血」糟糕得多）。
@@ -1038,6 +1163,9 @@ class LotUserPoolService:
             f"探索换血(配额{summary.exploration_count}): "
             f"淘汰{len(summary.evicted_for_exploration)}个 "
             f"{summary.evicted_for_exploration}",
+            f"重叠剔除(转发号): {len(summary.overlap_removed)}个 "
+            f"{[(uid, summary.overlap_removed_unique.get(uid, 0)) for uid in summary.overlap_removed]} "
+            f"覆盖损失{summary.overlap_lost_lots}条",
             f"新补充: {len(summary.added)}个 {summary.added}",
         ]
         if summary.low_active_uids:
