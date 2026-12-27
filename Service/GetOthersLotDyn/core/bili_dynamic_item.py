@@ -579,12 +579,19 @@ class BiliDynamicItem:
                     orig_official_verify = dynamic_detail.orig_official_verify
                     dynamic_orig = dynamic_detail.dynamic_orig
                     orig_ret_url = f"https://t.bilibili.com/{orig_dynamic_id}"
+                    # 源动态必须写原动态发布者 uid（orig.modules.module_author.mid），
+                    # 写转发者 uid 会让一个转发号对应多个作者名，污染 UP 覆盖统计与源池。
+                    orig_author_uid = (
+                        dynamic_detail.orig_author_uid
+                        if dynamic_detail.orig_author_uid is not None
+                        else dynamic_detail.orig_mid
+                    )
                     # need_repost 为非立即需要的数据，LLM 提取由 MQ 消费者异步处理
                     orig_dynamic = TLotdyninfo(
                         dynId=orig_dynamic_id,
                         dynamicUrl=orig_ret_url,
                         authorName=orig_name,
-                        up_uid=author_uid,
+                        up_uid=orig_author_uid,
                         pubTime=datetime.datetime.fromtimestamp(int(orig_pub_ts or 0)),
                         dynContent=orig_dynamic_content,
                         commentCount=orig_comment_count,

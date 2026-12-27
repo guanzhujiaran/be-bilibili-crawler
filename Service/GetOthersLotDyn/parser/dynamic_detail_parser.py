@@ -146,10 +146,12 @@ def _parse_orig_dynamic(orig_item: dict | None) -> dict:
     orig_relation = module_author.get("following")
     orig_relation = 1 if orig_relation else 0
 
+    orig_author_uid = module_author.get("mid")
     return {
         "orig_dynamic_id": orig_item.get("id_str"),
         "dynamic_orig": orig_item,
-        "orig_mid": module_author.get("mid"),
+        "orig_mid": orig_author_uid,
+        "orig_author_uid": orig_author_uid,
         "orig_name": module_author.get("name"),
         "orig_pub_ts": module_author.get("pub_ts"),
         "orig_official_verify": orig_official_verify,

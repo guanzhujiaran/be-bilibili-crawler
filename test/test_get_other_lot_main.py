@@ -208,6 +208,12 @@ class TestDynamicItemDetailParsing:
         if result.orig_dynamic_id:
             assert result.orig_name is not None, "转发动态应包含 orig_name"
             assert result.orig_mid is not None, "转发动态应包含 orig_mid"
+            assert result.orig_author_uid == result.orig_mid, (
+                "orig_author_uid 应暴露原动态发布者 uid"
+            )
+            assert result.orig_author_uid != result.author_uid, (
+                "原动态发布者 uid 不应等于转发者 uid"
+            )
             assert result.orig_pub_ts is not None, "转发动态应包含 orig_pub_ts"
             assert result.orig_dynamic_content is not None, (
                 "转发动态应包含 orig_dynamic_content"
@@ -1522,6 +1528,191 @@ class TestTargetUserItemLegacyJson:
         assert ups.LotUserPoolService._is_valid_user(123456789, "用户") is True
         # 超过 int64 范围 / 位数异常的 uid 直接丢弃
         assert ups.LotUserPoolService._is_valid_user(10**20, "用户") is False
+
+
+# ============================================================================
+# 源动态 up_uid / 轮次新鲜度指标 / 源池转发号排除
+# ============================================================================
+
+
+class TestSourceDynamicUpUidAndFreshnessMetrics:
+    def test_judge_lottery_orig_dynamic_uses_orig_author_uid(self, monkeypatch):
+        """转发动态的「源动态」行必须写原作者 uid，不能写转发者 uid。"""
+        from Service.GetOthersLotDyn.core import bili_dynamic_item as bdi_module
+
+        resp = deepcopy(MOCK_FORWARDED_DYNAMIC_RESP)
+        dyn_id = _extract_dynamic_id_from_mock(resp)
+        assert dyn_id, "MOCK_FORWARDED_DYNAMIC_RESP 应包含真实转发动态"
+
+        saved: list[TLotdyninfo] = []
+
+        async def _fake_add_dyn_info(dyn, need_comment=0):
+            saved.append(dyn)
+
+        monkeypatch.setattr(bdi_module.SqlHelper, "getDynInfoByDynamicId", _async_none)
+        monkeypatch.setattr(bdi_module.SqlHelper, "addDynInfo", _fake_add_dyn_info)
+        monkeypatch.setattr(manual_reply_judge, "call", lambda *args, **kwargs: False)
+
+        item = BiliDynamicItem(dynamic_id=dyn_id, dynamic_raw_resp=resp)
+        asyncio.run(item.judge_lottery(lotRound_id=635))
+
+        assert len(saved) == 2
+        forward_row, orig_row = saved
+        assert orig_row.up_uid == 1340190821  # 原动态发布者（崩坏星穹铁道）
+        assert orig_row.authorName == "崩坏星穹铁道"
+        assert forward_row.up_uid == 1268155263  # 转发者
+        assert orig_row.up_uid != forward_row.up_uid
+
+    @pytest.mark.asyncio
+    async def test_add_lot_main_info_persists_novelty_metrics(self):
+        """addLotMainInfo 更新已有轮次时必须持久化 3 个新鲜度指标。"""
+        from sqlalchemy import text as sa_text
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from Service.GetOthersLotDyn.Sql import sql_helper as sh
+        from Service.GetOthersLotDyn.Sql.models import TLotmaininfo
+
+        engine = create_async_engine("sqlite+aiosqlite://")
+        async with engine.begin() as conn:
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lotmaininfo (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        lotRound_id INTEGER, allNum INTEGER, lotNum INTEGER,
+                        uselessNum INTEGER, isRoundFinished INTEGER,
+                        newOrigNum INTEGER, dupRatio REAL, avgLagHours REAL,
+                        created_at TIMESTAMP, updated_at TIMESTAMP
+                    )"""
+                )
+            )
+        helper = type(sh.SqlHelper).__new__(type(sh.SqlHelper))
+        helper.async_session = async_sessionmaker(engine, expire_on_commit=False)
+        now = datetime.datetime.now()
+        try:
+            await helper.addLotMainInfo(
+                TLotmaininfo(
+                    lotRound_id=635,
+                    allNum=150,
+                    lotNum=150,
+                    uselessNum=0,
+                    isRoundFinished=0,
+                    newOrigNum=0,
+                    dupRatio=0.0,
+                    avgLagHours=0.0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await helper.addLotMainInfo(
+                TLotmaininfo(
+                    lotRound_id=635,
+                    allNum=150,
+                    lotNum=150,
+                    uselessNum=0,
+                    isRoundFinished=1,
+                    newOrigNum=31,
+                    dupRatio=0.7933,
+                    avgLagHours=12.5,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            async with helper.async_session() as session:
+                row = (
+                    await session.execute(
+                        sa_text(
+                            "SELECT newOrigNum, dupRatio, avgLagHours, isRoundFinished "
+                            "FROM t_lotmaininfo WHERE lotRound_id=635"
+                        )
+                    )
+                ).one()
+            assert row[0] == 31
+            assert row[1] == pytest.approx(0.7933)
+            assert row[2] == pytest.approx(12.5)
+            assert row[3] == 1
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_get_recent_lot_up_uids_excludes_repost_accounts(self):
+        """同一 up_uid 近 7 天出现多个 authorName（转发号）不得补进源池。"""
+        from sqlalchemy import text as sa_text
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from Service.GetOthersLotDyn.Sql import sql_helper as sh
+
+        engine = create_async_engine("sqlite+aiosqlite://")
+        async with engine.begin() as conn:
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lotdyninfo (
+                        dynId INTEGER PRIMARY KEY, dynamicUrl TEXT, authorName TEXT,
+                        up_uid INTEGER, pubTime TIMESTAMP, dynContent TEXT,
+                        commentCount INTEGER, repostCount INTEGER, likeCount INTEGER,
+                        officialLotType TEXT, officialLotId TEXT, isOfficialAccount INTEGER,
+                        dynLotRound_id INTEGER, rawJsonStr TEXT,
+                        created_at TIMESTAMP, updated_at TIMESTAMP
+                    )"""
+                )
+            )
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lot_extra_info (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, ref_id INTEGER NOT NULL,
+                        lot_type TEXT NOT NULL, is_lot INTEGER NOT NULL DEFAULT 0,
+                        is_grand_prize INTEGER NOT NULL DEFAULT 0,
+                        need_comment INTEGER NOT NULL DEFAULT 0,
+                        need_repost INTEGER NOT NULL DEFAULT 0,
+                        required_topic_text TEXT, prize_names TEXT, lottery_time TEXT,
+                        predicted_at TIMESTAMP, created_at TIMESTAMP, updated_at TIMESTAMP
+                    )"""
+                )
+            )
+        helper = type(sh.SqlHelper).__new__(type(sh.SqlHelper))
+        helper.async_session = async_sessionmaker(engine, expire_on_commit=False)
+        now = datetime.datetime.now()
+        try:
+            async with engine.begin() as conn:
+                older = now - datetime.timedelta(days=5)
+                rows = [
+                    # 真实发布者：近 7 天只有一个作者名
+                    (1, "原作者A", 100001, now, "官方抽奖"),
+                    (2, "原作者A", 100001, now, "官方抽奖"),
+                    # 转发号：历史源动态把不同原作者写到同一个 up_uid 上；
+                    # 其中一条落在 3~7 天前，验证 7 天检测窗口独立于候选窗口
+                    (3, "原作者B", 6435997, now, "官方抽奖"),
+                    (4, "原作者C", 6435997, older, "官方抽奖"),
+                    # 真实发布者：只有一个作者名
+                    (5, "原作者D", 200002, now, "官方抽奖"),
+                ]
+                for dyn_id, author_name, uid, pub_time, lot_type in rows:
+                    await conn.execute(
+                        sa_text(
+                            "INSERT INTO t_lotdyninfo "
+                            "(dynId, authorName, up_uid, pubTime, officialLotType) "
+                            "VALUES (:dyn_id, :author_name, :uid, :pub_time, :lot_type)"
+                        ),
+                        dict(
+                            dyn_id=dyn_id,
+                            author_name=author_name,
+                            uid=uid,
+                            pub_time=pub_time,
+                            lot_type=lot_type,
+                        ),
+                    )
+                await conn.execute(
+                    sa_text(
+                        "INSERT INTO t_lot_extra_info (ref_id, lot_type, is_lot) "
+                        "VALUES (1, 'common', 1)"
+                    )
+                )
+            result = await helper.getRecentLotUpUids(days=3, limit=10)
+            assert {uid for uid, _ in result} == {100001, 200002}
+            assert 6435997 not in {uid for uid, _ in result}
+        finally:
+            await engine.dispose()
+
+
+async def _async_none(*args, **kwargs):
+    return None
 
 
 # ============================================================================

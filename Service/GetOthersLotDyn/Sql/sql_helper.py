@@ -245,6 +245,9 @@ class __SqlHelper(SqlHelperBase):
                     ret.lotNum = LotMainInfo.lotNum
                     ret.allNum = LotMainInfo.allNum
                     ret.uselessNum = LotMainInfo.uselessNum
+                    ret.newOrigNum = LotMainInfo.newOrigNum
+                    ret.dupRatio = LotMainInfo.dupRatio
+                    ret.avgLagHours = LotMainInfo.avgLagHours
                     ret.isRoundFinished = LotMainInfo.isRoundFinished
                     await session.flush()
                 else:
@@ -677,8 +680,26 @@ class __SqlHelper(SqlHelperBase):
         源池长期封闭的直接原因是「只抓转发者」：一处抽奖被 60 个源账号共同转发，
         翻来翻去都是同一批原动态。直接把「抽奖发布者」加入源池，才能引入新的
         up_uid 覆盖。返回 ``[(up_uid, author_name), ...]``。
+
+        「同一 up_uid 近 7 天出现多个 authorName」说明该 uid 是转发号（历史源动态
+        误写转发者 uid，其 authorName 是各原作者名），按转发号排除，避免补进源池。
         """
-        cutoff_time = datetime.fromtimestamp(int(time.time()) - days * 86400)
+        now_ts = int(time.time())
+        cutoff_time = datetime.fromtimestamp(now_ts - days * 86400)
+        repost_check_cutoff = datetime.fromtimestamp(now_ts - 7 * 86400)
+        repost_uids = (
+            select(TLotdyninfo.up_uid)
+            .filter(
+                and_(
+                    TLotdyninfo.pubTime >= repost_check_cutoff,
+                    TLotdyninfo.up_uid.isnot(None),
+                    TLotdyninfo.up_uid > 0,
+                )
+            )
+            .group_by(TLotdyninfo.up_uid)
+            .having(func.count(func.distinct(TLotdyninfo.authorName)) > 1)
+            .scalar_subquery()
+        )
         async with self.async_session() as session:
             stmt = (
                 select(
@@ -692,6 +713,7 @@ class __SqlHelper(SqlHelperBase):
                         TLotdyninfo.pubTime >= cutoff_time,
                         TLotdyninfo.up_uid.isnot(None),
                         TLotdyninfo.up_uid > 0,
+                        TLotdyninfo.up_uid.notin_(repost_uids),
                     )
                 )
                 .group_by(TLotdyninfo.up_uid)

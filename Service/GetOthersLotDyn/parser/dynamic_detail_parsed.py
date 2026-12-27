@@ -65,8 +65,10 @@ class DynamicDetailParsed(CustomBaseModel):
     orig_dynamic_id: str | None = None
     # 原动态原始 item（dynamic_item.orig）
     dynamic_orig: dict | None = None
-    # 原动态作者 uid
+    # 原动态作者 uid（保留旧字段名以兼容既有调用方）
     orig_mid: int | None = None
+    # 原动态作者 uid（源动态入库 up_uid 用，避免误写转发者 uid）
+    orig_author_uid: int | None = None
     # 原动态作者昵称
     orig_name: str | None = None
     # 原动态发布时间戳（秒）
