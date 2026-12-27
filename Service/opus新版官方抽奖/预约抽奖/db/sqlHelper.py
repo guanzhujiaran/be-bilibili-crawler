@@ -196,8 +196,11 @@ class _SqlHelper(SqlHelperBase):
         永远空扫；查不到 / 异常由调用方兜底。
         """
         async with self.async_session() as session:
-            sql = select(func.max(TUpReserveRelationInfo.ids)).where(
-                TUpReserveRelationInfo.code == 0
+            # 取真实预约 id（sid），不能用 ids 主键：库里存在 ids 很大但 sid 为空的
+            # 历史脏占位行（如 ids=7176799, sid=NULL），会把水位初始化到头部之外。
+            sql = select(func.max(TUpReserveRelationInfo.sid)).where(
+                TUpReserveRelationInfo.code == 0,
+                TUpReserveRelationInfo.sid.is_not(None),
             )
             result = await session.execute(sql)
             value = result.scalar()

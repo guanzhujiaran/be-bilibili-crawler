@@ -456,6 +456,10 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             window_end, hits = await self._scan_window(
                 start, max(1, int(self.scan_batch_size))
             )
+            # 每完成一个扫描窗口刷新心跳：空窗扫描期间没有 worker 完成，
+            # 不刷新会让 health_status 因 10 分钟无更新误判 stuck
+            if self.stats_plugin is not None:
+                self.stats_plugin.touch_progress()
             if hits is None:
                 return
             scanned = window_end - start + 1

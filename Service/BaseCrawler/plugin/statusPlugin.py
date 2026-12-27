@@ -278,6 +278,15 @@ class StatsPlugin(CrawlerPlugin[ParamsType]):
         self._running_params_set.add(worker_model)
         await super().on_worker_start(worker_model)
 
+    def touch_progress(self) -> None:
+        """轻量心跳：刷新最后更新时间（同步、无 IO）。
+
+        用于「本轮还在推进但暂时没有 worker 完成」的阶段（如批量扫描空窗窗口），
+        避免 health_status 因 last_update_time 超过 10 分钟而误判 STUCK。
+        """
+        if self._is_running:
+            self._last_update_time = time.time()
+
     def reset_status(self) -> None:
         """同步复位运行状态（取消 / 杀旧开新路径的兜底，无任何 IO）。
 

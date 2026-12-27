@@ -497,3 +497,34 @@ async def test_generator_empty_window_updates_cursor_clamp_flow(monkeypatch) -> 
     )
     assert cursor <= 5968029
     assert cursor == 5968029
+
+
+@pytest.mark.asyncio
+async def test_generator_touches_stats_heartbeat_per_window(monkeypatch) -> None:
+    """空窗扫描期间每个窗口都刷新 StatsPlugin 心跳，避免 health_status 误判 stuck。"""
+    _stub_redis(monkeypatch, {})
+    robot = _new_robot(window=6, batch=3)
+
+    class _Stats:
+        def __init__(self) -> None:
+            self.touches = 0
+
+        def touch_progress(self) -> None:
+            self.touches += 1
+
+    robot.stats_plugin = _Stats()
+
+    async def _multi(ids):
+        return {}
+
+    monkeypatch.setattr(reserve_mod, "reserve_relation_info_multi", _multi)
+
+    _ = [
+        item
+        async for item in robot.key_params_gen(
+            reserve_mod.ReserveParams(reserve_id=1000)
+        )
+    ]
+
+    assert robot._scanned_ids == 6
+    assert robot.stats_plugin.touches == 2, "两个空窗窗口各刷新一次心跳"
