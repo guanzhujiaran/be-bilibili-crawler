@@ -673,16 +673,19 @@ class __SqlHelper(SqlHelperBase):
 
     @staticmethod
     def _overlap_lot_condition():
-        """覆盖冗余剔除口径：is_lot=1 的抽奖（含官方抽奖类型）。
+        """覆盖冗余剔除口径：只认真正的抽奖动态。
 
-        - 官方抽奖：``t_lotdyninfo.officialLotType`` 非空（不限具体类型）；
+        - 官方/预约/充电抽奖：``officialLotType`` 属于这三种枚举值；
+          ``抽奖动态的源动态`` 只是转发来源标记，不代表抽奖，必须排除；
         - 普通抽奖：``t_lot_extra_info`` 中 ``lot_type='common'`` 且 ``is_lot=1``。
         """
+        official_types = [
+            OfficialLotType.reserve_lot.value,
+            OfficialLotType.charge_lot.value,
+            OfficialLotType.official_lot.value,
+        ]
         return or_(
-            and_(
-                TLotdyninfo.officialLotType.isnot(None),
-                TLotdyninfo.officialLotType != "",
-            ),
+            TLotdyninfo.officialLotType.in_(official_types),
             exists()
             .correlate_except(TLotExtraInfo)
             .where(

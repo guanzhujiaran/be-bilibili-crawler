@@ -1952,6 +1952,135 @@ class TestSourceDynamicUpUidAndFreshnessMetrics:
         finally:
             await engine.dispose()
 
+    @pytest.mark.asyncio
+    async def test_overlap_sets_exclude_lot_dyn_origin_dyn(self):
+        """officialLotType='抽奖动态的源动态' 且 is_lot=0 的 dyn 不得进入覆盖集合。"""
+        from sqlalchemy import text as sa_text
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from Service.GetOthersLotDyn.Sql import sql_helper as sh
+
+        engine = create_async_engine("sqlite+aiosqlite://")
+        # sqlite 没有 MySQL 的 json_unquote，测试里注册一个同名函数对齐生产语法
+        from sqlalchemy import event
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _register_json_unquote(dbapi_conn, _):
+            dbapi_conn.create_function("json_unquote", 1, lambda v: v)
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lotmaininfo (
+                        lotRound_id INTEGER PRIMARY KEY, created_at TIMESTAMP
+                    )"""
+                )
+            )
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lotuserspaceresp (
+                        spaceOffset INTEGER PRIMARY KEY, spaceUid INTEGER,
+                        spaceRespJson JSON, dynLotRound_id INTEGER
+                    )"""
+                )
+            )
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lotdyninfo (
+                        dynId INTEGER PRIMARY KEY, up_uid INTEGER,
+                        officialLotType TEXT, created_at TIMESTAMP
+                    )"""
+                )
+            )
+            await conn.execute(
+                sa_text(
+                    """CREATE TABLE t_lot_extra_info (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, ref_id INTEGER,
+                        lot_type TEXT, is_lot INTEGER
+                    )"""
+                )
+            )
+        helper = type(sh.SqlHelper).__new__(type(sh.SqlHelper))
+        helper.async_session = async_sessionmaker(engine, expire_on_commit=False)
+        now = datetime.datetime.now()
+        forwarder_uid = 900001
+        publisher_uid = 900002
+        origin_dyn = 102
+        common_dyn = 103
+        official_dyn = 104
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    sa_text(
+                        "INSERT INTO t_lotmaininfo (lotRound_id, created_at) "
+                        "VALUES (700, :now)"
+                    ),
+                    dict(now=now),
+                )
+                # 每条转发记录对应一个被转发的原动态
+                for offset, dyn_id in enumerate(
+                    (origin_dyn, common_dyn, official_dyn), start=1
+                ):
+                    await conn.execute(
+                        sa_text(
+                            "INSERT INTO t_lotuserspaceresp "
+                            "(spaceOffset, spaceUid, spaceRespJson, dynLotRound_id) "
+                            "VALUES (:offset, :uid, :json, 700)"
+                        ),
+                        dict(
+                            offset=offset,
+                            uid=forwarder_uid,
+                            json=f'{{"orig": {{"id_str": "{dyn_id}"}}}}',
+                        ),
+                    )
+                rows = [
+                    # 转发来源标记：非抽奖，必须排除
+                    (origin_dyn, publisher_uid, "抽奖动态的源动态"),
+                    # 普通抽奖：is_lot=1，应保留
+                    (common_dyn, publisher_uid, ""),
+                    # 官方抽奖：应保留
+                    (official_dyn, publisher_uid, "官方抽奖"),
+                ]
+                for dyn_id, uid, official_type in rows:
+                    await conn.execute(
+                        sa_text(
+                            "INSERT INTO t_lotdyninfo "
+                            "(dynId, up_uid, officialLotType, created_at) "
+                            "VALUES (:dyn_id, :uid, :official_type, :now)"
+                        ),
+                        dict(
+                            dyn_id=dyn_id,
+                            uid=uid,
+                            official_type=official_type,
+                            now=now,
+                        ),
+                    )
+                await conn.execute(
+                    sa_text(
+                        "INSERT INTO t_lot_extra_info (ref_id, lot_type, is_lot) "
+                        "VALUES (:ref_id, 'common', 1)"
+                    ),
+                    dict(ref_id=common_dyn),
+                )
+                await conn.execute(
+                    sa_text(
+                        "INSERT INTO t_lot_extra_info (ref_id, lot_type, is_lot) "
+                        "VALUES (:ref_id, 'common', 0)"
+                    ),
+                    dict(ref_id=origin_dyn),
+                )
+            orig_sets = await helper.getUserLotOrigIdSetsByWindow(
+                [forwarder_uid], days=7
+            )
+            authored_sets = await helper.getAuthoredLotIdSetsByWindow(
+                [publisher_uid], days=7
+            )
+            assert orig_sets[forwarder_uid] == {common_dyn, official_dyn}
+            assert origin_dyn not in orig_sets[forwarder_uid]
+            assert authored_sets[publisher_uid] == {common_dyn, official_dyn}
+            assert origin_dyn not in authored_sets[publisher_uid]
+        finally:
+            await engine.dispose()
+
 
 async def _async_none(*args, **kwargs):
     return None
