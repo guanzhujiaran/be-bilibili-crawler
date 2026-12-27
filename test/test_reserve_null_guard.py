@@ -364,3 +364,136 @@ async def test_generator_ends_round_without_advancing_when_batch_fails(monkeypat
     assert robot._committed_pos == 1000, "失败轮次不能推进游标"
     assert robot._scanned_ids == 0
     assert calls == [[1001, 1002, 1003]]
+
+
+# ---------------------------------------------------------------------------
+# 历史最大命中水位（2026-12-14 后 0 产出：游标被空扫推过真实头部）
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_next_cursor_clamps_to_watermark() -> None:
+    """游标写回不得越过历史最大命中水位；正常密集区仍能照常推进。"""
+    # seed 已越过头部、窗口全空：游标必须封顶到水位，而不是停在扫描位
+    cursor, note = reserve_mod.resolve_next_cursor(
+        seed_id=11239689,
+        scanned_to=11244689,
+        pending_min=None,
+        rollback=100,
+        watermark=5968029,
+    )
+    assert (cursor, note) == (5968029, "clamped")
+    assert cursor <= 5968029, "整轮 0 命中时游标不得越过历史最大命中 id"
+
+    # 正常密集区：扫描位刚超过水位，封顶后仍保留 rollback 语义（不倒退）
+    cursor, note = reserve_mod.resolve_next_cursor(
+        seed_id=5966000,
+        scanned_to=5966100,
+        pending_min=None,
+        rollback=100,
+        watermark=5968029,
+    )
+    assert cursor == 5966000
+    assert note == ""
+
+    # 正常推进（未超过水位）：cursor = scanned_to - rollback 不变
+    cursor, note = reserve_mod.resolve_next_cursor(
+        seed_id=1000,
+        scanned_to=3000,
+        pending_min=None,
+        rollback=100,
+        watermark=5000,
+    )
+    assert (cursor, note) == (2900, "")
+
+
+@pytest.mark.asyncio
+async def test_generator_stops_at_base_window_when_seed_beyond_head(
+    monkeypatch,
+) -> None:
+    """seed 已越过头部且批量窗口全空：按基础窗口判停，不按翻倍窗口硬扫。"""
+    store: dict = {}
+    _stub_redis(monkeypatch, store)
+    robot = _new_robot(window=6, batch=3)
+    robot._gap_streak = 4  # 空洞窗口已被翻倍到 96，但追平后只认基础窗口 6
+    store[reserve_mod.comm_storage_redis_obj.RedisMap.reserve_last_hit_id] = "5968029"
+
+    async def _multi(ids):
+        return {}
+
+    monkeypatch.setattr(reserve_mod, "reserve_relation_info_multi", _multi)
+
+    params = [
+        item
+        async for item in robot.key_params_gen(
+            reserve_mod.ReserveParams(reserve_id=5970000)
+        )
+    ]
+
+    assert params == []
+    assert robot._scanned_ids == 6, "追平后按基础窗口 6 结束，而不是 96"
+    assert robot._caught_up is True
+    assert "追平" in robot._stop_reason
+
+    cursor, note = reserve_mod.resolve_next_cursor(
+        seed_id=5970000,
+        scanned_to=robot._committed_pos,
+        pending_min=None,
+        rollback=100,
+        watermark=robot._watermark,
+    )
+    assert cursor == 5968029
+    assert note == "clamped"
+
+    # 整轮 0 命中且已在水位之上：gap_streak 不再翻倍（清零）
+    robot._hit_ids = 0
+    await robot._update_gap_streak()
+    assert store[reserve_mod.GAP_STREAK_REDIS_KEY] == "0"
+
+
+@pytest.mark.asyncio
+async def test_gap_streak_still_doubles_before_reaching_watermark(
+    monkeypatch,
+) -> None:
+    """未追平水位（离头部还很远）时整轮 0 命中仍可翻倍空洞窗口。"""
+    store: dict = {}
+    _stub_redis(monkeypatch, store)
+    robot = _new_robot(window=100, batch=3)
+    robot._watermark = 9000000
+    robot._seed_id = 1000
+    robot._gap_streak = 1
+    robot._scanned_ids = 300
+    robot._hit_ids = 0
+
+    await robot._update_gap_streak()
+    assert store[reserve_mod.GAP_STREAK_REDIS_KEY] == "2"
+
+
+@pytest.mark.asyncio
+async def test_generator_empty_window_updates_cursor_clamp_flow(monkeypatch) -> None:
+    """seed 越过头部 + 批量窗口全空：写回游标不大于历史最大命中 id。"""
+    store: dict = {}
+    _stub_redis(monkeypatch, store)
+    robot = _new_robot(window=6, batch=3)
+    store[reserve_mod.comm_storage_redis_obj.RedisMap.reserve_last_hit_id] = "5968029"
+
+    async def _multi(ids):
+        return {}
+
+    monkeypatch.setattr(reserve_mod, "reserve_relation_info_multi", _multi)
+
+    _ = [
+        item
+        async for item in robot.key_params_gen(
+            reserve_mod.ReserveParams(reserve_id=11239689)
+        )
+    ]
+
+    cursor, _note = reserve_mod.resolve_next_cursor(
+        seed_id=11239689,
+        scanned_to=robot._committed_pos,
+        pending_min=None,
+        rollback=100,
+        watermark=robot._watermark,
+    )
+    assert cursor <= 5968029
+    assert cursor == 5968029

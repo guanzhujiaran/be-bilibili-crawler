@@ -6,6 +6,7 @@ from Utils.redisTool.RedisManager import RedisManagerBase, redis_client_factory
 class CommStorageRedisObj(RedisManagerBase):
     class RedisMap(StrEnumAutoDoc):
         reserve_scrapy_bot_rid_ls = "reserve_scrapy_bot_rid_ls"
+        reserve_last_hit_id = "reserve_last_hit_id"
 
     def __init__(self):
         super().__init__(

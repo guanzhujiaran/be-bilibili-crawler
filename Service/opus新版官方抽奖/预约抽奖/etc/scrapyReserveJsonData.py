@@ -109,7 +109,12 @@ def single_resp_of(record: dict, sid: int) -> dict:
 
 
 def resolve_next_cursor(
-    *, seed_id: int, scanned_to: int, pending_min: int | None, rollback: int
+    *,
+    seed_id: int,
+    scanned_to: int,
+    pending_min: int | None,
+    rollback: int,
+    watermark: int | None = None,
 ) -> tuple[int, str]:
     """计算下一轮游标（纯函数，便于单测）。
 
@@ -119,20 +124,30 @@ def resolve_next_cursor(
     - 留 ``rollback`` 条重叠（merge 幂等），且不后退到种子之前；
     - 只有当 pending 落在 ``(seed, scanned_to]`` 区间内时才用它压制游标 ——
       pending 比扫描位还大（人工回滚游标后的旧 pending）绝不能据此把游标推到
-      ``pending-1``，那会跳过中间所有 id；pending 在种子之前则交给补跑批次。
+      ``pending-1``，那会跳过中间所有 id；pending 在种子之前则交给补跑批次；
+    - 历史最大命中水位 ``watermark``（>0 时生效）是游标上限：扫描位 / 种子落到
+      真实头部之外时，游标必须停在 ``watermark``，绝不能被空扫一路推着走。
 
     :return: (下一轮游标, 备注)：备注 ``blocked`` = 被 pending 压制；
-        ``ahead`` = pending 在扫描位之后（已忽略）；``""`` = 正常推进。
+        ``clamped`` = 被历史最大命中水位封顶；``ahead`` = pending 在扫描位之后
+        （已忽略）；``""`` = 正常推进。
     """
     seed_id = int(seed_id)
     scanned_to = max(int(scanned_to), seed_id)
     next_cursor = max(seed_id, scanned_to - max(0, int(rollback)))
+    note = ""
     if pending_min is not None:
         if seed_id < pending_min <= scanned_to:
-            return int(pending_min) - 1, "blocked"
-        if pending_min > scanned_to:
-            return next_cursor, "ahead"
-    return next_cursor, ""
+            next_cursor, note = int(pending_min) - 1, "blocked"
+        elif pending_min > scanned_to:
+            note = "ahead"
+    if watermark is not None and int(watermark) > 0:
+        cap = int(watermark)
+        if next_cursor > cap:
+            next_cursor = cap
+            if note != "blocked":
+                note = "clamped"
+    return next_cursor, note
 
 
 class SuccCounter(BaseSuccCounter):
@@ -240,6 +255,10 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         self._scan_started_ts = 0.0
         self._stop_reason = ""
         self._gap_streak = 0
+        # 历史最大命中 id 水位（Redis 持久化）：游标上限 + 追平判定基准
+        self._watermark = 0
+        self._seed_id = 0
+        self._caught_up = False
         # 批量探测命中的原始响应：worker 取数时直接复用，不再单独请求一次
         self._batch_resp_cache: dict[int, dict] = {}
         # endregion
@@ -448,7 +467,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
                 continue
             self._ids_since_hit = 0
             self._hit_ids += len(hits)
-            self._note_batch_hits(hits)
+            await self._note_batch_hits(hits)
             for sid in sorted(hits):
                 self._batch_resp_cache[sid] = single_resp_of(hits[sid], sid)
             for sid in sorted(hits):
@@ -461,13 +480,16 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         """重置本轮扫描状态；续扫点就是上一轮游标（seed 本身已处理过）。"""
         self._scan_pos = seed
         self._committed_pos = seed
+        self._seed_id = seed
         self._scanned_ids = 0
         self._hit_ids = 0
         self._ids_since_hit = 0
         self._scan_started_ts = time.time()
         self._stop_reason = ""
+        self._caught_up = False
         self._batch_resp_cache.clear()
         self._gap_streak = await self._load_gap_streak()
+        self._watermark = await self._load_watermark()
 
     def _current_null_window(self) -> int:
         """本轮的空洞窗口 = 基础窗口 × 2^gap_streak（上限 cap，且不小于基础窗口）。"""
@@ -502,6 +524,19 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
                 f"{self.max_round_seconds}s），游标停在 {self._committed_pos}，下轮续扫"
             )
         window = self._current_null_window()
+        base = max(1, int(self.null_time_quit))
+        if (
+            self._watermark > 0
+            and self._scan_pos >= self._watermark
+            and self._ids_since_hit >= base
+        ):
+            # 已追平真实头部：按基础窗口判停，不再按翻倍后的空洞窗口硬扫到头部之外
+            self._caught_up = True
+            return (
+                f"已追平历史最大命中水位 {self._watermark}（已扫到 {self._scan_pos}），"
+                f"连续 {self._ids_since_hit} 个 id 无有效预约（基础窗口 {base}），"
+                f"游标停在 {self._committed_pos}，不再前进"
+            )
         if self._ids_since_hit >= window:
             return (
                 f"连续 {self._ids_since_hit} 个 id 无有效预约（本轮窗口 {window}），"
@@ -563,15 +598,68 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         while queue.qsize() > 0:
             await asyncio.sleep(0.05)
 
-    def _note_batch_hits(self, hits: dict[int, dict]) -> None:
-        """用批量命中更新「最新预约」水位（取最大 stime，供停止判定与日志使用）。"""
+    async def _note_batch_hits(self, hits: dict[int, dict]) -> None:
+        """用批量命中更新「最新预约」水位与历史最大命中 id 水位。"""
+        max_hit_id = 0
         for sid, record in hits.items():
+            max_hit_id = max(max_hit_id, int(sid))
             stime = record.get("stime")
             if not isinstance(stime, int) or stime <= 0:
                 continue
             if stime > self.dynamic_timestamp.dynamic_timestamp:
                 self.dynamic_timestamp.dynamic_timestamp = stime
                 self.dynamic_timestamp.ids = max(self.dynamic_timestamp.ids, sid)
+        if max_hit_id > self._watermark:
+            self._watermark = max_hit_id
+            await self._save_watermark(max_hit_id)
+
+    async def _load_watermark(self) -> int:
+        """读历史最大命中 id 水位（Redis 持久化；缺失 / 异常按 0 处理 = 不封顶）。"""
+        try:
+            raw = await comm_storage_redis_obj.get_val(
+                comm_storage_redis_obj.RedisMap.reserve_last_hit_id
+            )
+            if not raw or not str(raw).strip():
+                return 0
+            return max(0, int(str(raw).strip()))
+        except (TypeError, ValueError) as error:
+            reserve_lot_logger.warning(f"历史最大命中水位解析失败，按 0 处理：{error}")
+            return 0
+        except Exception as error:
+            reserve_lot_logger.warning(f"读取历史最大命中水位失败，按 0 处理：{error}")
+            return 0
+
+    async def _save_watermark(self, watermark: int) -> None:
+        """持久化历史最大命中 id 水位（跨进程重启保留）。"""
+        try:
+            await comm_storage_redis_obj.set_val(
+                comm_storage_redis_obj.RedisMap.reserve_last_hit_id,
+                str(int(watermark)),
+            )
+        except Exception as error:
+            reserve_lot_logger.warning(f"写入历史最大命中水位失败：{error}")
+
+    async def _ensure_watermark_seeded(self) -> None:
+        """Redis 无水位键时，用库内历史最大 sid 兜底初始化水位。
+
+        用于修复「游标已经被推到真实头部之外」的存量状态：否则水位为 0 时
+        不封顶，空扫仍会把游标一路推高。
+        """
+        if self._watermark > 0:
+            return
+        try:
+            max_sid = await self.sqlHelper.get_max_reserve_sid()
+        except Exception as error:
+            reserve_lot_logger.warning(
+                f"读取库内历史最大预约 sid 失败（水位按 0 处理）：{error}"
+            )
+            return
+        if max_sid and int(max_sid) > 0:
+            self._watermark = int(max_sid)
+            await self._save_watermark(self._watermark)
+            reserve_lot_logger.info(
+                f"历史最大命中水位初始化：reserve_last_hit_id={self._watermark}"
+            )
 
     async def _load_gap_streak(self) -> int:
         """读「连续整轮 0 命中」的轮数（决定本轮空洞窗口翻几倍）。"""
@@ -588,11 +676,21 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             return 0
 
     async def _update_gap_streak(self) -> None:
-        """整轮 0 命中 → 下一轮窗口翻倍；有命中 → 清零。"""
+        """整轮 0 命中 → 下一轮窗口翻倍；有命中 / 已追平水位 → 清零。
+
+        只有「未追平且整轮 0 命中」才翻倍：追平之后（种子已在水位之上，或本轮
+        命中「已追平」停止条件）仍翻倍会把窗口越推越大，白白空扫头部之外。
+        """
         if self._scanned_ids <= 0:
             # 本轮没有扫描（例如只跑补跑批次的 sweep）：不动计数
             return
-        streak = 0 if self._hit_ids > 0 else min(self._gap_streak + 1, GAP_STREAK_MAX)
+        reached_head = self._caught_up or (
+            self._watermark > 0 and self._seed_id >= self._watermark
+        )
+        if self._hit_ids > 0 or reached_head:
+            streak = 0
+        else:
+            streak = min(self._gap_streak + 1, GAP_STREAK_MAX)
         try:
             await comm_storage_redis_obj.set_val(GAP_STREAK_REDIS_KEY, str(streak))
         except Exception as error:
@@ -603,6 +701,10 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
                 f"本轮扫描 {self._scanned_ids} 个 id 但 0 命中，下一轮空洞窗口翻 "
                 f"{2 ** streak} 倍（{self.null_time_quit} → "
                 f"{min(self.null_time_quit * 2 ** streak, self.null_stop_window_cap)}）"
+            )
+        elif reached_head:
+            reserve_lot_logger.info(
+                f"已追平历史最大命中水位 {self._watermark}，空洞窗口不翻倍（保持基础值）"
             )
         elif self._gap_streak:
             reserve_lot_logger.info("本轮有命中，空洞窗口恢复到基础值")
@@ -855,6 +957,8 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         # 先取「上一轮没写成功」的 sid：它们在任务生成器之前入队，不依赖游标位置
         retry_params = await self.load_retry_params()
         await self._params_init()
+        self._watermark = await self._load_watermark()
+        await self._ensure_watermark_seeded()
         now_round: TReserveRoundInfo = await self.sqlHelper.get_latest_reserve_round()
         self.round_start_ts = (
             int(time.time()) if now_round.is_finished else now_round.round_start_ts
@@ -892,12 +996,18 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             scanned_to=scanned_to,
             pending_min=pending_min,
             rollback=self.rollback_num,
+            watermark=self._watermark,
         )
         finnal_rid = str(cursor)
         if cursor_note == "blocked":
             reserve_lot_logger.warning(
                 f"重试队列还有未写入成功的 sid（最小 pending={pending_min}），"
                 f"本轮游标回退到 {finnal_rid}，下一轮从该位置继续（不越过失败 sid）"
+            )
+        elif cursor_note == "clamped":
+            reserve_lot_logger.warning(
+                f"扫描位 {scanned_to} 超出历史最大命中水位 {self._watermark}，"
+                f"本轮游标封顶到 {finnal_rid}（不再空扫推进）"
             )
         elif cursor_note == "ahead":
             reserve_lot_logger.warning(
@@ -906,7 +1016,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             )
         reserve_lot_logger.info(
             f"本轮扫描 {self._scanned_ids} 个 id、命中 {self._hit_ids} 个，"
-            f"扫描位 {scanned_to}，游标 {finnal_rid}；"
+            f"扫描位 {scanned_to}，历史最大命中水位 {self._watermark}，游标 {finnal_rid}；"
             f"停止原因：{self._stop_reason or '未记录'}；"
             f"空洞窗口 {self._current_null_window()}（翻倍档位 {self._gap_streak}）\n"
             f"最终成功的ids：http://api.bilibili.com/x/activity/up/reserve/relation/info?ids={self.stats_plugin.end_success_worker_model}\n"

@@ -189,6 +189,21 @@ class _SqlHelper(SqlHelperBase):
             return result
 
     @lock_wrapper
+    async def get_max_reserve_sid(self) -> int | None:
+        """库内已成功入库预约的最大 sid（历史最大命中水位）。
+
+        仅用于 Redis 水位键缺失时初始化游标上限，避免历史上游标被推过头部后
+        永远空扫；查不到 / 异常由调用方兜底。
+        """
+        async with self.async_session() as session:
+            sql = select(func.max(TUpReserveRelationInfo.ids)).where(
+                TUpReserveRelationInfo.code == 0
+            )
+            result = await session.execute(sql)
+            value = result.scalar()
+            return int(value) if value else None
+
+    @lock_wrapper
     async def get_reserve_by_ids(self, ids) -> Union[TUpReserveRelationInfo, None]:
         async with self.async_session() as session:
             sql = (
