@@ -13,8 +13,8 @@ from Models.v1.background_service.background_service_model import (
 from CONFIG import CONFIG
 from Service.BaseCrawler.CrawlerType import IncrementalIdCrawler
 from Service.BaseCrawler.config import LotteryApiRobotConfig
-from Service.BaseCrawler.model.base import WorkerStatus
-from Service.BaseCrawler.retry_queue import RetryTaskType
+from Service.BaseCrawler.model.base import WorkerModel, WorkerStatus
+from Service.BaseCrawler.retry_queue import RetryTaskStatus, RetryTaskType
 
 from Service.MQ.base.MQClient.BiliLotDataPublisher import BiliLotDataPublisher
 from Service.GrpcModule.Grpc.Bapi.BiliApi import reserve_relation_info, get_lot_notice
@@ -305,7 +305,13 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
     include_seed_in_key_params = False
 
     async def _get_known_head(self) -> int:
-        """本轮开始前的已知水位（Lotdata / 失败任务表 / 动态详情 rid 最大 id）。"""
+        """本轮开始前的已知水位（Lotdata / 待重试失败任务 / 动态详情 rid 最大 id）。
+
+        失败任务表只取 ``status='pending'``：历史 ``done`` 记录可能带有旧版脏 id
+        （如 lottery_reserve 的 6095795，远超真实预约头部 597xxxx），全状态取 max
+        会把 known_head 抬高十几万，导致本轮空扫数小时。pending 代表尚未写入成功的
+        真实 id，才是可信的水位下界。
+        """
         try:
             async with grpc_sql_helper.async_session() as session:
                 lot_max = await session.execute(
@@ -315,7 +321,8 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                 )
                 task_max = await session.execute(
                     select(func.max(CrawlFailedTask.business_id)).where(
-                        CrawlFailedTask.task_type == self.retry_task_type
+                        CrawlFailedTask.task_type == self.retry_task_type,
+                        CrawlFailedTask.status == RetryTaskStatus.PENDING.value,
                     )
                 )
                 lot_value = lot_max.scalar()
@@ -383,16 +390,75 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
         """冻结游标推进（补数脚本用：重跑历史 id 时不能把生产游标拉回去）。"""
         self._cursor_frozen = True
 
-    async def _advance_cursor(self, redis_map: RedisHelper.RedisMap, business_id: int):
-        """只在「该 id 及之前没有 pending」时推进游标（连续水位）。
+    @property
+    def _redis_cursor_map(self) -> RedisHelper.RedisMap:
+        return (
+            self.redis_helper.RedisMap.dyn_rid
+            if self.__business_type == 2
+            else self.redis_helper.RedisMap.reserve_sid
+        )
+
+    async def _advance_cursor(
+        self, redis_map: RedisHelper.RedisMap, business_id: int
+    ) -> bool:
+        """只在「该 id 及之前没有 pending」时推进游标（连续水位，且单调不回退）。
 
         旧实现无条件 ``set_id``：失败 id 被后续成功越过，永远补不回来。
         """
         if self._cursor_frozen:
+            return False
+        async with self._cursor_lock:
+            current = await self.redis_helper.get_id(redis_map)
+            if business_id <= current:
+                return False
+            if not await self.can_advance_cursor(business_id):
+                return False
+            await self.redis_helper.set_id(redis_map, business_id)
+            return True
+
+    async def _flush_cursor(self) -> None:
+        """把已确认的连续扫描位写回 Redis；异常只记日志，不影响 worker 池。"""
+        target = self._scanned_up_to
+        self._last_flush_attempt = target
+        if target <= 0:
             return
-        if not await self.can_advance_cursor(business_id):
+        try:
+            await self._advance_cursor(self._redis_cursor_map, target)
+        except Exception as e:  # noqa: BLE001 on_worker_end 异常会打死 worker 协程
+            self.log.exception(f"推进抽奖 BAPI 游标失败：{e!r}")
+
+    async def on_worker_end(self, worker_model: WorkerModel):
+        """所有任务（命中 / 空 id / 预筛跳过 / 限流跳过）统一推进连续扫描水位。
+
+        按「每 N 个已确认 id」节流写 Redis，轮末由 ``on_run_end`` 补写最终扫描位；
+        只累计连续前缀，避免并发下先完成的大 id 越过未完成的空洞。失败任务已由
+        ``_settle_retry_task`` 落 pending，由 ``can_advance_cursor`` 压制推进。
+        """
+        await super().on_worker_end(worker_model)
+        business_id = self.business_id_of(worker_model.params)
+        if (
+            business_id is None
+            or self._cursor_frozen
+            or business_id <= self._scanned_up_to
+        ):
             return
-        await self.redis_helper.set_id(redis_map, business_id)
+        self._completed_ids.add(business_id)
+        while (self._scanned_up_to + 1) in self._completed_ids:
+            self._completed_ids.discard(self._scanned_up_to + 1)
+            self._scanned_up_to += 1
+        if (
+            self._scanned_up_to - self._last_flush_attempt
+            >= self._cursor_advance_interval
+        ):
+            await self._flush_cursor()
+
+    async def on_run_end(self, end_param: WorkerModel):
+        await super().on_run_end(end_param)
+        await self._flush_cursor()
+        # 只补跑轮次（only_pre_params）不设游标起点，复位避免复用上一轮的扫描位
+        self._scanned_up_to = 0
+        self._completed_ids.clear()
+        self._last_flush_attempt = 0
 
     async def handle_fetch(self, params: BusinessParams) -> WorkerStatus:
         return await self.pipeline(params.business_type, params.business_id)
@@ -426,6 +492,12 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
         self.redis_helper = RedisHelper()
         # True = 不推进游标（补数脚本重跑历史 id 时用，见 freeze_cursor）
         self._cursor_frozen = False
+        # 连续扫描水位：从本轮 Redis 游标（seed）起，只有前缀全部处理完才推进
+        self._scanned_up_to = 0
+        self._completed_ids: set[int] = set()
+        self._last_flush_attempt = 0
+        self._cursor_advance_interval = 100
+        self._cursor_lock = asyncio.Lock()
 
         self._cur_stop_times = 0
         self.latest_ts = 0
@@ -440,7 +512,6 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
             if int(time.time()) - dynamic_ts < self.min_dyn_sep_ts:
                 self._cur_stop_times += 1
                 self.latest_ts = dynamic_ts
-            await self._advance_cursor(self.redis_helper.RedisMap.dyn_rid, rid)
             return WorkerStatus.complete
         else:
             self.log.warning(f"origin dyn data: {data} \n获取动态时间失败！")
@@ -453,7 +524,6 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
         reserve_resp = await reserve_relation_info(ids=reserve_sid)
         da = reserve_resp.get("data")
         if reserve_sid is not None and da:
-            reserve_sid_int = int(reserve_sid)
             stime = da.get("list", {}).get(str(reserve_sid), {}).get("stime")
             if isinstance(stime, int):
                 if int(time.time()) - stime < self.min_reserve_sep_ts:
@@ -463,9 +533,6 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                 self.log.warning(
                     f"business_id：{data} 获取预约时间失败：{reserve_resp}"
                 )
-            await self._advance_cursor(
-                self.redis_helper.RedisMap.reserve_sid, reserve_sid_int
-            )
             return WorkerStatus.complete
         else:
             self.log.warning(
@@ -536,32 +603,22 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                 f"抽奖 BAPI 本轮开始：business_type={self.__business_type} "
                 f"known_head={self._known_head}"
             )
+            # 本轮连续扫描水位从上一轮 Redis 游标起步（生成器从 +1 开始）
+            seed_id = await self.redis_helper.get_id(self._redis_cursor_map) or (
+                self.default_dyn_rid
+                if self.__business_type == 2
+                else self.default_reserve_sid
+            )
+            self._scanned_up_to = seed_id
+            self._completed_ids.clear()
+            self._last_flush_attempt = seed_id
             # 先取「上一轮没写成功」的 business_id：它们在任务生成器之前入队，
             # 不依赖 Redis 游标位置（游标只在它之前没有 pending 时才会推进）
             retry_params = await self.load_retry_params()
-            match self.__business_type:
-                case 2:
-                    await self.run(
-                        BusinessParams(
-                            business_type=2,
-                            business_id=await self.redis_helper.get_id(
-                                self.redis_helper.RedisMap.dyn_rid
-                            )
-                            or self.default_dyn_rid,
-                        ),
-                        pre_params=retry_params,
-                    )
-                case 10:
-                    await self.run(
-                        BusinessParams(
-                            business_type=10,
-                            business_id=await self.redis_helper.get_id(
-                                self.redis_helper.RedisMap.reserve_sid
-                            )
-                            or self.default_reserve_sid,
-                        ),
-                        pre_params=retry_params,
-                    )
+            await self.run(
+                BusinessParams(business_type=self.__business_type, business_id=seed_id),
+                pre_params=retry_params,
+            )
         except Exception as e:
             self.log.exception(f"[{__name__}] 发生异常！{e}")
             await a_push_error(
