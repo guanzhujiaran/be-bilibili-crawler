@@ -180,6 +180,7 @@ def _new_robot(window: int = 9, batch: int = 3) -> reserve_mod.ReserveScrapyRobo
     robot.scan_batch_size = batch
     robot.max_scan_ids_per_round = 0  # 测试里关掉硬预算
     robot.max_round_seconds = 0
+    robot.recheck_span = 0  # 既有用例只测前进扫描；回扫由专门用例覆盖
     robot._gap_streak = 0
     return robot
 
@@ -528,3 +529,106 @@ async def test_generator_touches_stats_heartbeat_per_window(monkeypatch) -> None
 
     assert robot._scanned_ids == 6
     assert robot.stats_plugin.touches == 2, "两个空窗窗口各刷新一次心跳"
+
+
+# ---------------------------------------------------------------------------
+# 尾部空洞回扫（2026-12-28：B 站新预约补号到已扫过的低号段）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_recheck_rediscovers_lower_holes_and_skips_existing(monkeypatch) -> None:
+    """水位下方去年空洞里的新预约会被回扫出来；库内已有 id 不再重复请求。"""
+    store: dict = {}
+    _stub_redis(monkeypatch, store)
+    robot = _new_robot(window=3, batch=3)
+    robot.recheck_span = 10
+    store[reserve_mod.comm_storage_redis_obj.RedisMap.reserve_last_hit_id] = "1000"
+
+    existing = {995, 1000}
+    queried_existing: list[int] = []
+
+    async def _existing_range(start_id: int, end_id: int) -> set[int]:
+        assert (start_id, end_id) == (991, 1000)
+        return existing
+
+    monkeypatch.setattr(
+        robot.sqlHelper, "get_valid_reserve_sids_in_range", _existing_range
+    )
+
+    calls: list[list[int]] = []
+
+    async def _multi(ids):
+        calls.append(list(ids))
+        queried_existing.extend(i for i in ids if i in existing)
+        hits: dict[int, dict] = {}
+        if 992 in ids:
+            hits[992] = {"sid": 992, "stime": 1700000100}
+        if 1002 in ids:
+            hits[1002] = {"sid": 1002, "stime": 1700000101}
+        return hits
+
+    monkeypatch.setattr(reserve_mod, "reserve_relation_info_multi", _multi)
+
+    params = [
+        item.reserve_id
+        async for item in robot.key_params_gen(
+            reserve_mod.ReserveParams(reserve_id=1000)
+        )
+    ]
+
+    assert params[0] == 992, "回扫阶段应先产出低号段空洞命中"
+    assert params == [992, 1002], "回扫命中 + 前进阶段命中都产出，库内已有不重复产出"
+    assert queried_existing == [], "库内已有有效 sid 不应出现在批量探测里"
+    assert [991, 992, 993] in calls, "回扫按批量探测缺失 id"
+    assert 992 in robot._batch_resp_cache
+    assert robot._recheck_hit_ids == 1
+    assert robot._hit_ids == 1, "前进阶段命中计数不被回扫混入"
+    assert robot._committed_pos == 1006, "回扫命中不改变前进游标"
+
+
+@pytest.mark.asyncio
+async def test_recheck_span_zero_disables_phase(monkeypatch) -> None:
+    """RESERVE_RECHECK_SPAN=0 时完全跳过回扫，保持旧行为。"""
+    store: dict = {}
+    _stub_redis(monkeypatch, store)
+    robot = _new_robot(window=3, batch=3)
+    robot.recheck_span = 0
+    store[reserve_mod.comm_storage_redis_obj.RedisMap.reserve_last_hit_id] = "1000"
+
+    async def _not_called(*_args, **_kwargs):
+        raise AssertionError("关闭回扫时不应查询回扫区间")
+
+    monkeypatch.setattr(
+        robot.sqlHelper, "get_valid_reserve_sids_in_range", _not_called
+    )
+
+    calls: list[list[int]] = []
+
+    async def _multi(ids):
+        calls.append(list(ids))
+        return {}
+
+    monkeypatch.setattr(reserve_mod, "reserve_relation_info_multi", _multi)
+
+    _ = [
+        item
+        async for item in robot.key_params_gen(
+            reserve_mod.ReserveParams(reserve_id=1000)
+        )
+    ]
+    assert calls == [[1001, 1002, 1003]]
+    assert robot._recheck_scanned_ids == 0
+
+
+def test_recheck_span_reads_env(monkeypatch) -> None:
+    """RESERVE_RECHECK_SPAN 可配置，0 表示关闭。"""
+    monkeypatch.setenv("RESERVE_RECHECK_SPAN", "0")
+    assert reserve_mod.ReserveScrapyRobot().recheck_span == 0
+    monkeypatch.setenv("RESERVE_RECHECK_SPAN", "12345")
+    assert reserve_mod.ReserveScrapyRobot().recheck_span == 12345
+    monkeypatch.setenv("RESERVE_RECHECK_SPAN", "-1")
+    assert (
+        reserve_mod.ReserveScrapyRobot().recheck_span
+        == reserve_mod.DEFAULT_RECHECK_SPAN
+    )

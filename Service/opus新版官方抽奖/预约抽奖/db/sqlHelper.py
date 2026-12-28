@@ -207,6 +207,32 @@ class _SqlHelper(SqlHelperBase):
             return int(value) if value else None
 
     @lock_wrapper
+    async def get_valid_reserve_sids_in_range(
+        self, start_id: int, end_id: int
+    ) -> set[int]:
+        """区间 ``[start_id, end_id]`` 内库内已有且有效（code=0）的预约 sid 集合。
+
+        走主键 ``ids BETWEEN`` 范围扫描（正常入库行 ``ids == sid``）；供预约爬虫
+        尾部空洞回扫剔除已入库记录，避免对老号段重复请求/重复产出任务。
+        """
+        if int(end_id) < int(start_id):
+            return set()
+        async with self.async_session() as session:
+            sql = select(
+                TUpReserveRelationInfo.ids,
+                TUpReserveRelationInfo.sid,
+            ).where(
+                TUpReserveRelationInfo.ids.between(int(start_id), int(end_id)),
+                TUpReserveRelationInfo.code == 0,
+                TUpReserveRelationInfo.sid.is_not(None),
+            )
+            result = await session.execute(sql)
+            return {
+                int(sid if sid is not None else ids)
+                for ids, sid in result.all()
+            }
+
+    @lock_wrapper
     async def get_reserve_by_ids(self, ids) -> Union[TUpReserveRelationInfo, None]:
         async with self.async_session() as session:
             sql = (

@@ -19,7 +19,9 @@ from sqlalchemy import (
     or_,
     exists,
     case,
+    column,
     literal_column,
+    table,
 )
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import load_only
@@ -1952,6 +1954,25 @@ class __SqlHelper(SqlHelperBase):
             rows = res.all()
             return {row[0]: row[1] for row in rows if row[1]}
 
+    @staticmethod
+    def _exclude_lotdata_condition():
+        """排除已收录进 ``dyndetail.lotdata`` 的动态，避免与官方/预约/充电统计重复。
+
+        用轻量 ``table()`` 而非导入 dyndetail 的 ORM 模型，跨库反查 ``business_id``
+        （lotdata 有 ``UQ_business_id`` 唯一索引；官方/预约/充电抽奖在 lotdata 侧
+        另有 official/reserve/charge 统计）。
+        """
+        lotdata_table = table(
+            "lotdata",
+            column("business_id", BigInteger),
+            schema="dyndetail",
+        )
+        return (
+            ~exists()
+            .where(lotdata_table.c.business_id == TLotdyninfo.dynId)
+            .correlate(TLotdyninfo)
+        )
+
     @log_sql_retry_wrapper()
     async def get_others_lot_summary(
         self,
@@ -1962,50 +1983,104 @@ class __SqlHelper(SqlHelperBase):
         week_start: datetime,
         month_start: datetime,
     ) -> dict:
-        """第三方抽奖动态（t_lotdyninfo）整体统计：总量 + 昨日/前日/本周/本月新增。
+        """第三方动态抽奖统计：总量 + 昨日/前日/本周/本月新增。
 
-        该表无「开奖时间」数值列（开奖时间只在 t_lot_extra_info 里以文本存放），
-        故不统计未开奖数，仅按 created_at 统计新增。
-
-        拆成 5 个走 idx_created_at 的标量子查询，一次往返拿回：
-        总行数是一次索引全扫（无法避免，但只有 44MB 索引），其余 4 个是索引范围
-        count，比原先「扫全表 + 逐行算 4 个 CASE」快一个量级。
+        口径与 ``get_others_lot_daily_new_trend`` 对齐：
+        - ``total``：``t_lot_extra_info`` 中 ``lot_type='common' AND is_lot=1`` 的数量
+          （走 ``idx_lot_type_is_lot`` 索引 count，与第三方抽奖列表默认 total 一致）；
+        - 各时间窗新增：只统计真正的抽奖动态（common is_lot=1），排除官方 / 预约 /
+          充电抽奖及已收录进 ``dyndetail.lotdata`` 的动态，避免与 lotdata 行重复，
+          按 ``created_at``（首次入库时间）落入窗口统计，``COUNT(DISTINCT dynId)`` 去重。
         """
+        total = (
+            select(func.count())
+            .select_from(TLotExtraInfo)
+            .where(
+                TLotExtraInfo.lot_type == "common",
+                TLotExtraInfo.is_lot == 1,
+            )
+        )
 
-        def _range_count(start: datetime, end: datetime | None = None):
+        def _window_count(start: datetime, end: datetime | None = None):
             conditions = [TLotdyninfo.created_at >= start]
             if end is not None:
                 conditions.append(TLotdyninfo.created_at < end)
-            return (
-                select(func.count())
-                .select_from(TLotdyninfo)
-                .where(*conditions)
-                .scalar_subquery()
+            return func.count(
+                func.distinct(
+                    case((and_(*conditions), TLotdyninfo.dynId))
+                )
             )
 
-        stmt = select(
-            select(func.count())
+        # 窗口起点取最早的一个（月初可能晚于前日/昨日）
+        scan_start = min(prev_day_start, yesterday_start, week_start, month_start)
+        windows_stmt = (
+            select(
+                _window_count(prev_day_start, yesterday_start).label("new_prev_day"),
+                _window_count(yesterday_start, today_start).label("new_yesterday"),
+                _window_count(week_start).label("new_this_week"),
+                _window_count(month_start).label("new_this_month"),
+            )
             .select_from(TLotdyninfo)
-            .scalar_subquery()
-            .label("total"),
-            _range_count(prev_day_start, yesterday_start).label("new_prev_day"),
-            _range_count(yesterday_start, today_start).label("new_yesterday"),
-            _range_count(week_start).label("new_this_week"),
-            _range_count(month_start).label("new_this_month"),
+            .join(
+                TLotExtraInfo,
+                and_(
+                    TLotExtraInfo.ref_id == TLotdyninfo.dynId,
+                    TLotExtraInfo.lot_type == "common",
+                    TLotExtraInfo.is_lot == 1,
+                ),
+            )
+            .where(
+                TLotdyninfo.created_at >= scan_start,
+                self._exclude_official_lot_condition(),
+                self._exclude_lotdata_condition(),
+            )
         )
         async with self.async_session() as session:
-            res = await session.execute(stmt)
-            return dict(res.mappings().first() or {})
+            total_rows = int((await session.execute(total)).scalar() or 0)
+            res = await session.execute(windows_stmt)
+            row = res.mappings().first() or {}
+        return {
+            "total": total_rows,
+            "new_prev_day": int(row.get("new_prev_day") or 0),
+            "new_yesterday": int(row.get("new_yesterday") or 0),
+            "new_this_week": int(row.get("new_this_week") or 0),
+            "new_this_month": int(row.get("new_this_month") or 0),
+        }
 
     @log_sql_retry_wrapper()
     async def get_others_lot_daily_new_trend(
         self, start_dt: datetime
     ) -> list[tuple[str, int]]:
-        """第三方抽奖动态近 N 天每日新增：返回 (日期字符串 YYYY-MM-DD, 数量)。"""
+        """第三方抽奖动态近 N 天每日新增：返回 (日期字符串 YYYY-MM-DD, 数量)。
+
+        口径：
+        - 只统计真正的抽奖动态：`t_lot_extra_info` 中 `lot_type='common' AND is_lot=1`
+          （非抽奖动态、仅作转发来源标记的源动态都不计入）；
+        - 排除官方 / 预约 / 充电抽奖（`officialLotType` 为这三类之一），并反查
+          `dyndetail.lotdata.business_id` 排除已收录进 lotdata 的动态：它们已由
+          lotdata 侧的 official/reserve/charge 三条趋势统计，避免同一动态重复计入；
+        - 按 `created_at`（首次入库时间，重复 merge 不刷新）分天，
+          `COUNT(DISTINCT dynId)` 保证同一动态只计一次、跨天不重复。
+        """
         day_expr = func.date_format(TLotdyninfo.created_at, "%Y-%m-%d")
         stmt = (
-            select(day_expr.label("d"), func.count())
-            .where(TLotdyninfo.created_at >= start_dt)
+            select(
+                day_expr.label("d"),
+                func.count(func.distinct(TLotdyninfo.dynId)),
+            )
+            .join(
+                TLotExtraInfo,
+                and_(
+                    TLotExtraInfo.ref_id == TLotdyninfo.dynId,
+                    TLotExtraInfo.lot_type == "common",
+                    TLotExtraInfo.is_lot == 1,
+                ),
+            )
+            .where(
+                TLotdyninfo.created_at >= start_dt,
+                self._exclude_official_lot_condition(),
+                self._exclude_lotdata_condition(),
+            )
             .group_by(day_expr)
         )
         async with self.async_session() as session:

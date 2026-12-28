@@ -66,6 +66,8 @@ ZERO_VALID_ROUNDS_REDIS_KEY = "reserve_zero_valid_rounds"
 GAP_STREAK_REDIS_KEY = "reserve_scan_gap_streak"
 #: 空洞窗口最多翻几倍（2**6 = 64 倍，防止长期异常时窗口失控）
 GAP_STREAK_MAX = 6
+#: 尾部空洞回扫窗口：每轮回看水位下方最近多少个 id（B 站新预约可能分配在低号段空洞）
+DEFAULT_RECHECK_SPAN = 10000
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -87,6 +89,26 @@ def _env_positive_int(name: str, default: int) -> int:
     if value <= 0:
         reserve_lot_logger.warning(
             f"环境变量 {name}={value} 不是正整数，回退默认值 {default}"
+        )
+        return default
+    return value
+
+
+def _env_non_negative_int(name: str, default: int) -> int:
+    """读非负整数 env（0 表示关闭功能）；缺失 / 非法 / <0 时回退默认值。"""
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        reserve_lot_logger.warning(
+            f"环境变量 {name}={raw!r} 不是整数，回退默认值 {default}"
+        )
+        return default
+    if value < 0:
+        reserve_lot_logger.warning(
+            f"环境变量 {name}={value} 不能为负数，回退默认值 {default}"
         )
         return default
     return value
@@ -225,6 +247,10 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         self.pending_block_max_attempts = _env_positive_int(
             "RESERVE_PENDING_BLOCK_MAX_ATTEMPTS", DEFAULT_PENDING_BLOCK_MAX_ATTEMPTS
         )
+        # 尾部空洞回扫窗口（0 关闭）：B 站新预约 sid 可能补进已扫过的低号段空洞
+        self.recheck_span = _env_non_negative_int(
+            "RESERVE_RECHECK_SPAN", DEFAULT_RECHECK_SPAN
+        )
         # 连续 n 轮「0 有效」就 pushme 告警（env ``RESERVE_ZERO_VALID_ALERT_ROUNDS``，默认 2）
         self.zero_valid_alert_rounds = _env_positive_int(
             "RESERVE_ZERO_VALID_ALERT_ROUNDS", DEFAULT_ZERO_VALID_ALERT_ROUNDS
@@ -255,6 +281,8 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         self._scan_started_ts = 0.0
         self._stop_reason = ""
         self._gap_streak = 0
+        self._recheck_scanned_ids = 0
+        self._recheck_hit_ids = 0
         # 历史最大命中 id 水位（Redis 持久化）：游标上限 + 追平判定基准
         self._watermark = 0
         self._seed_id = 0
@@ -341,6 +369,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
             await self.file_remove_repeat_contents(self.getfail)
         reserve_lot_logger.info(
             f"本轮扫描 {self._scanned_ids} 个 id（{self._hit_ids} 个命中），"
+            f"尾部回扫 {self._recheck_scanned_ids} 个 id（{self._recheck_hit_ids} 个补回命中），"
             f"取数 {self.stats_plugin.processed_items_count} 次、"
             f"其中 {self.stats_plugin.valid_count} 条有效；"
             f"扫描位 {self._committed_pos}；停止原因：{self._stop_reason or '未记录'}"
@@ -443,6 +472,10 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         if seed is None:
             return
         await self._reset_scan_state(int(seed))
+        # 先回扫水位下方最近一段 id 的空洞（B 站新预约会补进已扫过的低号段），
+        # 再做原有的向前续扫；回扫命中不推进前进游标。
+        async for item in self._recheck_recent_holes():
+            yield item
         while True:
             reason = self._scan_stop_reason()
             if reason:
@@ -480,6 +513,72 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
                 self._committed_pos = max(self._committed_pos, sid)
             self._committed_pos = max(self._committed_pos, window_end)
 
+    async def _recheck_recent_holes(self) -> AsyncGenerator[ReserveParams, None]:
+        """回扫水位下方最近一段 id 中「库内缺失」的空洞，捕获补号到低号段的新预约。
+
+        B 站预约 sid 不保证按创建时间单调递增：游标扫过之后，新预约仍可能分配在
+        已扫过的低号段（实测 5970011/5970015 等出现在水位 5971851 之后）。
+        单向前进 + 水位封顶永远不会回看这些 id，因此每轮先查
+        ``[head - recheck_span + 1, head]``（``head = min(seed, watermark)``），
+        剔除库内已有有效记录后只对缺失 id 批量探测；命中即产出任务走既有写库/MQ 流程。
+        回扫命中不推进前进阶段的 ``_scan_pos`` / ``_committed_pos`` / 连续空窗计数。
+        """
+        span = int(self.recheck_span)
+        if span <= 0 or self._watermark <= 0:
+            return
+        head = min(int(self._seed_id), int(self._watermark))
+        if head <= 0:
+            return
+        floor = max(1, head - span + 1)
+        try:
+            existing = await self.sqlHelper.get_valid_reserve_sids_in_range(
+                floor, head
+            )
+        except Exception as error:
+            reserve_lot_logger.warning(
+                f"尾部空洞回扫读取库内已有 sid 失败，跳过回扫：{error}"
+            )
+            return
+        candidates = [sid for sid in range(floor, head + 1) if sid not in existing]
+        if not candidates:
+            return
+        reserve_lot_logger.info(
+            f"尾部空洞回扫：区间 {floor}~{head}，库内已有 {len(existing)} 条，"
+            f"待补查 {len(candidates)} 个 id"
+        )
+        offset = 0
+        while offset < len(candidates):
+            if (
+                self.max_round_seconds > 0
+                and time.time() - self._scan_started_ts >= self.max_round_seconds
+            ):
+                reserve_lot_logger.warning(
+                    f"尾部空洞回扫因本轮时长到点提前结束"
+                    f"（已补查 {self._recheck_scanned_ids}/{len(candidates)} 个 id）"
+                )
+                return
+            batch_size = max(1, int(self.scan_batch_size))
+            ids = candidates[offset : offset + batch_size]
+            offset += len(ids)
+            await self._wait_lane_idle()
+            hits = await self._scan_ids(ids)
+            if self.stats_plugin is not None:
+                self.stats_plugin.touch_progress()
+            if hits is None:
+                reserve_lot_logger.warning(
+                    "尾部空洞回扫批量查询失败，剩余回扫留待下轮（不影响前进游标）"
+                )
+                return
+            self._recheck_scanned_ids += len(ids)
+            if not hits:
+                continue
+            self._recheck_hit_ids += len(hits)
+            await self._note_batch_hits(hits)
+            for sid in sorted(hits):
+                self._batch_resp_cache[sid] = single_resp_of(hits[sid], sid)
+            for sid in sorted(hits):
+                yield ReserveParams(reserve_id=sid)
+
     async def _reset_scan_state(self, seed: int) -> None:
         """重置本轮扫描状态；续扫点就是上一轮游标（seed 本身已处理过）。"""
         self._scan_pos = seed
@@ -491,6 +590,8 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         self._scan_started_ts = time.time()
         self._stop_reason = ""
         self._caught_up = False
+        self._recheck_scanned_ids = 0
+        self._recheck_hit_ids = 0
         self._batch_resp_cache.clear()
         self._gap_streak = await self._load_gap_streak()
         self._watermark = await self._load_watermark()
@@ -558,41 +659,57 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         续扫，不会有 id 被跳过。
         """
         end = start + max(1, int(size)) - 1
-        window = list(range(start, end + 1))
+        hits = await self._scan_ids(list(range(start, end + 1)))
+        if hits is None:
+            return start - 1, None
+        return end, hits
+
+    async def _scan_ids(self, ids: list[int]) -> dict[int, dict] | None:
+        """批量探测任意 id 列表（≤30）；返回 ``{sid: record}``，失败重试后返回 None。"""
+        if not ids:
+            return {}
+        id_list = [int(i) for i in ids]
+        id_set = set(id_list)
         last_error: Exception | None = None
         for attempt in range(1, SCAN_BATCH_RETRY + 1):
             try:
-                hits = await reserve_relation_info_multi(window)
-                # 只认窗口内的 id：接口若回显了窗口外的 id，绝不能让它把游标带偏
-                return end, {
+                hits = await reserve_relation_info_multi(id_list)
+                # 只认本批次请求的 id：接口若回显了窗口外的 id，绝不能让它把游标带偏
+                return {
                     sid: record
                     for sid, record in hits.items()
-                    if start <= sid <= end
+                    if sid in id_set
                 }
             except ReserveRelationInfoResponseError as error:
                 last_error = error
                 text = str(error)
-                if "数量过多" in text and len(window) > 1:
-                    # 接口上限判断比配置更严：把批量调小后重扫这个窗口（绝不少扫 id）
-                    new_size = max(1, len(window) // 2)
-                    if new_size < int(self.scan_batch_size):
-                        self.scan_batch_size = new_size
+                if "数量过多" in text and len(id_list) > 1:
+                    # 接口上限判断比配置更严：把批量调小后拆分重扫（绝不少扫 id）
+                    half = max(1, len(id_list) // 2)
+                    if half < int(self.scan_batch_size):
+                        self.scan_batch_size = half
                         reserve_lot_logger.warning(
-                            f"预约批量查询被判定数量过多（{len(window)} 个 id），"
-                            f"批量大小降到 {new_size}"
+                            f"预约批量查询被判定数量过多（{len(id_list)} 个 id），"
+                            f"批量大小降到 {half}"
                         )
-                        return await self._scan_window(start, new_size)
+                    left = await self._scan_ids(id_list[:half])
+                    if left is None:
+                        return None
+                    right = await self._scan_ids(id_list[half:])
+                    if right is None:
+                        return None
+                    return {**left, **right}
             except Exception as error:  # 代理 / 网络 / 超时等：统一按可重试处理
                 last_error = error
             reserve_lot_logger.warning(
-                f"预约批量查询失败（{start}~{end}，第 {attempt}/{SCAN_BATCH_RETRY} 次）：{last_error}"
+                f"预约批量查询失败（{id_list[0]}~{id_list[-1]}，"
+                f"第 {attempt}/{SCAN_BATCH_RETRY} 次）：{last_error}"
             )
             await asyncio.sleep(min(5 * attempt, 15))
         reserve_lot_logger.error(
-            f"预约批量查询连续失败，本轮结束（游标停在 {self._committed_pos}，"
-            f"下一轮从 {self._committed_pos + 1} 续扫）：{last_error}"
+            f"预约批量查询连续失败（{id_list[0]}~{id_list[-1]}）：{last_error}"
         )
-        return start - 1, None
+        return None
 
     async def _wait_lane_idle(self) -> None:
         """等本车道队列清空（预约接口要求串行，避免与 worker 的取数并发）。"""
@@ -691,7 +808,7 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         reached_head = self._caught_up or (
             self._watermark > 0 and self._seed_id >= self._watermark
         )
-        if self._hit_ids > 0 or reached_head:
+        if self._hit_ids > 0 or self._recheck_hit_ids > 0 or reached_head:
             streak = 0
         else:
             streak = min(self._gap_streak + 1, GAP_STREAK_MAX)
@@ -1035,6 +1152,8 @@ class ReserveScrapyRobot(IncrementalIdCrawler[ReserveParams]):
         self._scanned_ids = 0
         self._hit_ids = 0
         self._ids_since_hit = 0
+        self._recheck_scanned_ids = 0
+        self._recheck_hit_ids = 0
         self._stop_reason = ""
 
     async def generate_update_reserve_lotterys_by_round_id(
