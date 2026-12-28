@@ -4,7 +4,7 @@ import time
 from typing import Any, AsyncGenerator, Literal, Annotated
 
 from pydantic import Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 
 from Models.base.custom_pydantic import CustomBaseModelHashable
 from Models.v1.background_service.background_service_model import (
@@ -30,9 +30,19 @@ from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 from Utils.推送.PushMe import a_push_error
 from Utils.redisTool.RedisManager import RedisManagerBase
 from Service.GrpcModule.Grpc.Bapi.Constants import URL_RESERVE_RELATION_INFO
+from Service.opus新版官方抽奖.预约抽奖.db.models import TUpReserveRelationInfo
+from Service.opus新版官方抽奖.预约抽奖.db.sqlHelper import bili_reserve_sqlhelper
+from dao.commStorageRedisObj import comm_storage_redis_obj
 from log.base_log import myfastapi_logger
 
 BusinessIdType = Annotated[int, Field(gt=0)]  # 正整数
+#: DYN 已知水位来源中，失败任务表只取最近 N 天更新的 lottery_dyn（done + pending），
+#: 避免历史脏 id 把水位抬高；RESERVE 不取 done（历史 done 有 6095795 这种远超真实头部的脏 id）。
+_KNOWN_HEAD_TASK_DAYS = 30
+#: 噪声来源（Lotdata / crawl_failed_task）相对可信锚点的最大允许超前量：
+#: 防历史长轮空扫在失败任务表里留下远超真实头部的脏 id。约为数周的自然增长量。
+_DYN_HEAD_MAX_DRIFT = 200_000
+_RESERVE_HEAD_MAX_DRIFT = 20_000
 BusinessType = Annotated[
     Literal[2, 10], Field(description="业务类型。2:官方抽奖；10：预约抽奖")
 ]
@@ -287,6 +297,8 @@ class RedisHelper(RedisManagerBase):
     class RedisMap(RedisManagerBase.RedisMap):
         dyn_rid = "LotteryApiRobot:setting:dyn_rid"
         reserve_sid = "LotteryApiRobot:setting:reserve_sid"
+        dyn_known_head = "LotteryApiRobot:setting:dyn_known_head"
+        reserve_known_head = "LotteryApiRobot:setting:reserve_known_head"
 
     async def get_id(self, _type: RedisMap) -> int:
         if result := await self._get(_type.value):
@@ -304,44 +316,173 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
     # 历史语义：传入的是「上一轮游标」，本轮从 +1 开始，不重复产出 seed
     include_seed_in_key_params = False
 
-    async def _get_known_head(self) -> int:
-        """本轮开始前的已知水位（Lotdata / 待重试失败任务 / 动态详情 rid 最大 id）。
+    @property
+    def _known_head_redis_map(self) -> RedisHelper.RedisMap:
+        return (
+            self.redis_helper.RedisMap.dyn_known_head
+            if self.__business_type == 2
+            else self.redis_helper.RedisMap.reserve_known_head
+        )
 
-        失败任务表只取 ``status='pending'``：历史 ``done`` 记录可能带有旧版脏 id
-        （如 lottery_reserve 的 6095795，远超真实预约头部 597xxxx），全状态取 max
-        会把 known_head 抬高十几万，导致本轮空扫数小时。pending 代表尚未写入成功的
-        真实 id，才是可信的水位下界。
+    async def _resolve_seed_id(self) -> int:
+        """本轮扫描起点（上一轮 Redis 游标 / 默认起点）。"""
+        return await self.redis_helper.get_id(self._redis_cursor_map) or (
+            self.default_dyn_rid
+            if self.__business_type == 2
+            else self.default_reserve_sid
+        )
+
+    async def _get_known_head(self, seed_id: int | None = None) -> int:
+        """本轮开始前的可信已知水位，供 ``is_stop`` 追平停止使用。
+
+        不同业务取各自可信头部：
+
+        - ``business_type=2``（DYN）：``Bilidyndetail.rid_int`` max + 最近
+          ``_KNOWN_HEAD_TASK_DAYS`` 天 ``crawl_failed_task.lottery_dyn``
+          （done + pending）max + ``Lotdata(business_type=2)`` max + Redis 水位键。
+          Bilidyndetail 为空（冷归档清表）时由失败任务 / Redis 水位兜底，绝不退化成 0。
+        - ``business_type=10``（RESERVE）：跨库查 ``bili_reserve.t_up_reserve_relation_info``
+          的 ``max(sid)``（真实预约头部）+ ``reserve_last_hit_id`` 水位 +
+          ``Lotdata(business_type=10)`` max + pending 失败任务 max。
+          **不取 done 失败任务**：历史 done 有 6095795 这种远超真实头部的脏 id。
+
+        噪声来源（``Lotdata`` / ``crawl_failed_task``）超过可信锚点一定漂移量时判为脏 id 忽略；
+        查询失败或来源全空时回退到「上一轮已知值 → 本轮 seed」并打 WARNING，
+        不再返回 0 放行长扫。
         """
         try:
+            seed = seed_id if seed_id is not None else await self._resolve_seed_id()
+        except Exception as e:  # noqa: BLE001 游标读取失败不能拖垮水位判定
+            self.log.warning(f"event=lottery_api_known_head action=seed_failed error={e!r}")
+            seed = 0
+        try:
+            redis_head = await self.redis_helper.get_id(self._known_head_redis_map)
+        except Exception as e:  # noqa: BLE001
+            self.log.warning(
+                f"event=lottery_api_known_head action=redis_read_failed error={e!r}"
+            )
+            redis_head = 0
+        prev_head = max(self._last_known_head, redis_head)
+        # 可信锚点：上一轮水位 / 动态详情头部 / 真实预约表头部；噪声来源不得大幅越过它
+        anchor = prev_head
+        candidates: list[tuple[str, int]] = []
+        noisy_sources = {"lotdata", "failed_task"}
+        query_errors: list[str] = []
+
+        try:
             async with grpc_sql_helper.async_session() as session:
-                lot_max = await session.execute(
+                lot_res = await session.execute(
                     select(func.max(Lotdata.business_id)).where(
                         Lotdata.business_type == self.__business_type
                     )
                 )
-                task_max = await session.execute(
-                    select(func.max(CrawlFailedTask.business_id)).where(
+                if lot_value := lot_res.scalar():
+                    candidates.append(("lotdata", int(lot_value)))
+
+                if self.__business_type == 2:
+                    task_stmt = select(func.max(CrawlFailedTask.business_id)).where(
+                        CrawlFailedTask.task_type == self.retry_task_type,
+                        CrawlFailedTask.status.in_(
+                            [
+                                RetryTaskStatus.PENDING.value,
+                                RetryTaskStatus.DONE.value,
+                            ]
+                        ),
+                        CrawlFailedTask.updated_at
+                        >= func.now() - text(f"INTERVAL {_KNOWN_HEAD_TASK_DAYS} DAY"),
+                    )
+                else:
+                    task_stmt = select(func.max(CrawlFailedTask.business_id)).where(
                         CrawlFailedTask.task_type == self.retry_task_type,
                         CrawlFailedTask.status == RetryTaskStatus.PENDING.value,
                     )
-                )
-                lot_value = lot_max.scalar()
-                task_value = task_max.scalar()
-                dyn_value = None
+                task_res = await session.execute(task_stmt)
+                if task_value := task_res.scalar():
+                    candidates.append(("failed_task", int(task_value)))
+
                 if self.__business_type == 2:
-                    dyn_row = await session.execute(
+                    dyn_res = await session.execute(
                         select(func.max(Bilidyndetail.rid_int))
                     )
-                    dyn_value = dyn_row.scalar()
-        except Exception as e:
-            self.log.warning(f"获取抽奖 BAPI 已知水位失败，本轮不启用追平停止：{e}")
-            return 0
-        candidates = [
-            int(value)
-            for value in (lot_value, task_value, dyn_value)
-            if value is not None and int(value) > 0
-        ]
-        return max(candidates, default=0)
+                    if dyn_value := dyn_res.scalar():
+                        dyn_value = int(dyn_value)
+                        candidates.append(("bilidyndetail", dyn_value))
+                        anchor = max(anchor, dyn_value)
+        except Exception as e:  # noqa: BLE001
+            query_errors.append(f"dyndetail:{type(e).__name__}:{e}")
+            self.log.warning(
+                f"event=lottery_api_known_head action=dyndetail_failed error={e!r}"
+            )
+
+        if self.__business_type == 10:
+            try:
+                async with bili_reserve_sqlhelper.async_session() as session:
+                    sid_res = await session.execute(
+                        select(func.max(TUpReserveRelationInfo.sid)).where(
+                            TUpReserveRelationInfo.code == 0,
+                            TUpReserveRelationInfo.sid.is_not(None),
+                        )
+                    )
+                if sid_value := sid_res.scalar():
+                    sid_value = int(sid_value)
+                    candidates.append(("bili_reserve_sid", sid_value))
+                    anchor = max(anchor, sid_value)
+            except Exception as e:  # noqa: BLE001
+                query_errors.append(f"bili_reserve:{type(e).__name__}:{e}")
+                self.log.warning(
+                    f"event=lottery_api_known_head action=bili_reserve_failed error={e!r}"
+                )
+            try:
+                raw = await comm_storage_redis_obj.get_val(
+                    comm_storage_redis_obj.RedisMap.reserve_last_hit_id
+                )
+                if raw and (hit_value := int(str(raw).strip())) > 0:
+                    candidates.append(("reserve_last_hit_id", hit_value))
+                    anchor = max(anchor, hit_value)
+            except Exception as e:  # noqa: BLE001
+                query_errors.append(f"reserve_last_hit_id:{type(e).__name__}:{e}")
+                self.log.warning(
+                    f"event=lottery_api_known_head action=reserve_watermark_failed "
+                    f"error={e!r}"
+                )
+
+        drift = (
+            _DYN_HEAD_MAX_DRIFT
+            if self.__business_type == 2
+            else _RESERVE_HEAD_MAX_DRIFT
+        )
+        head = prev_head
+        for source, value in candidates:
+            if (
+                source in noisy_sources
+                and anchor > 0
+                and value > anchor + drift
+            ):
+                self.log.warning(
+                    f"event=lottery_api_known_head action=ignore_outlier "
+                    f"business_type={self.__business_type} source={source} "
+                    f"value={value} anchor={anchor}"
+                )
+                continue
+            head = max(head, value)
+
+        if head <= 0:
+            head = max(prev_head, seed)
+            self.log.warning(
+                f"event=lottery_api_known_head action=fallback "
+                f"business_type={self.__business_type} seed={seed} "
+                f"prev_head={prev_head} known_head={head} "
+                f"reason={';'.join(query_errors) or 'empty_sources'}"
+            )
+        elif head > redis_head:
+            try:
+                await self.redis_helper.set_id(self._known_head_redis_map, head)
+            except Exception as e:  # noqa: BLE001
+                self.log.warning(
+                    f"event=lottery_api_known_head action=persist_failed error={e!r}"
+                )
+        self._last_known_head = head
+        return head
 
     async def key_params_gen(
         self, params: BusinessParams | None
@@ -487,6 +628,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
         # 追平已知头部后连续多少个 id 无命中即停止本轮
         self._catch_up_buffer = 1000
         self._known_head = 0
+        self._last_known_head = 0
         self._generated_business_id = 0
         self._last_hit_business_id = 0
         self.redis_helper = RedisHelper()
@@ -598,17 +740,34 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
             self._cur_stop_times = 0
             self._generated_business_id = 0
             self._last_hit_business_id = 0
-            self._known_head = await self._get_known_head()
+            # 本轮连续扫描水位从上一轮 Redis 游标起步（生成器从 +1 开始）
+            seed_id = await self._resolve_seed_id()
+            self._known_head = await self._get_known_head(seed_id)
             self.log.info(
                 f"抽奖 BAPI 本轮开始：business_type={self.__business_type} "
-                f"known_head={self._known_head}"
+                f"seed_id={seed_id} known_head={self._known_head}"
             )
-            # 本轮连续扫描水位从上一轮 Redis 游标起步（生成器从 +1 开始）
-            seed_id = await self.redis_helper.get_id(self._redis_cursor_map) or (
-                self.default_dyn_rid
-                if self.__business_type == 2
-                else self.default_reserve_sid
-            )
+            # 历史长轮空扫可能把游标推过真实头部：复位到可信水位，避免每轮立刻空跑
+            if (
+                not self._cursor_frozen
+                and self._known_head > 0
+                and seed_id > self._known_head + self._catch_up_buffer
+            ):
+                try:
+                    if await self.can_advance_cursor(self._known_head):
+                        self.log.warning(
+                            f"event=lottery_api_cursor action=repair_overshoot "
+                            f"business_type={self.__business_type} seed_id={seed_id} "
+                            f"known_head={self._known_head}（游标越过已知水位，复位）"
+                        )
+                        await self.redis_helper.set_id(
+                            self._redis_cursor_map, self._known_head
+                        )
+                        seed_id = self._known_head
+                except Exception as e:  # noqa: BLE001 复位失败只告警，不影响本轮追平停止
+                    self.log.warning(
+                        f"event=lottery_api_cursor action=repair_failed error={e!r}"
+                    )
             self._scanned_up_to = seed_id
             self._completed_ids.clear()
             self._last_flush_attempt = seed_id
