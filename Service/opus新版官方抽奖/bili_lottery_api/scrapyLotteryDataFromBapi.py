@@ -36,13 +36,10 @@ from dao.commStorageRedisObj import comm_storage_redis_obj
 from log.base_log import myfastapi_logger
 
 BusinessIdType = Annotated[int, Field(gt=0)]  # 正整数
-#: DYN 已知水位来源中，失败任务表只取最近 N 天更新的 lottery_dyn（done + pending），
-#: 避免历史脏 id 把水位抬高；RESERVE 不取 done（历史 done 有 6095795 这种远超真实头部的脏 id）。
+#: 已知水位中 crawl_failed_task 只取最近 N 天更新的记录（按 updated_at 时间窗过滤脏 id）：
+#: DYN 取 done + pending；RESERVE 只取 pending（历史 done 有 6095795 这种远超真实头部的脏 id）。
+#: 不用固定漂移量判离群：Bilidyndetail 只是动态详情回填进度，可能远落后于真实 rid 头部。
 _KNOWN_HEAD_TASK_DAYS = 30
-#: 噪声来源（Lotdata / crawl_failed_task）相对可信锚点的最大允许超前量：
-#: 防历史长轮空扫在失败任务表里留下远超真实头部的脏 id。约为数周的自然增长量。
-_DYN_HEAD_MAX_DRIFT = 200_000
-_RESERVE_HEAD_MAX_DRIFT = 20_000
 BusinessType = Annotated[
     Literal[2, 10], Field(description="业务类型。2:官方抽奖；10：预约抽奖")
 ]
@@ -335,18 +332,18 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
     async def _get_known_head(self, seed_id: int | None = None) -> int:
         """本轮开始前的可信已知水位，供 ``is_stop`` 追平停止使用。
 
-        不同业务取各自可信头部：
+        取各来源的 **max**，不用固定漂移量判离群（离群只按 ``updated_at`` 时间窗过滤）：
 
-        - ``business_type=2``（DYN）：``Bilidyndetail.rid_int`` max + 最近
-          ``_KNOWN_HEAD_TASK_DAYS`` 天 ``crawl_failed_task.lottery_dyn``
-          （done + pending）max + ``Lotdata(business_type=2)`` max + Redis 水位键。
-          Bilidyndetail 为空（冷归档清表）时由失败任务 / Redis 水位兜底，绝不退化成 0。
+        - ``business_type=2``（DYN）：最近 ``_KNOWN_HEAD_TASK_DAYS`` 天的
+          ``crawl_failed_task.lottery_dyn``（done + pending）max +
+          ``Bilidyndetail.rid_int`` max + ``Lotdata(business_type=2)`` max + Redis 水位键。
+          ``Bilidyndetail`` 只是动态详情回填进度，可能远落后于真实 rid 头部，不能当上限；
+          失败任务表才是本机器人真正触达过的 id 头部，空表时也绝不退化成 0。
         - ``business_type=10``（RESERVE）：跨库查 ``bili_reserve.t_up_reserve_relation_info``
           的 ``max(sid)``（真实预约头部）+ ``reserve_last_hit_id`` 水位 +
-          ``Lotdata(business_type=10)`` max + pending 失败任务 max。
+          ``Lotdata(business_type=10)`` max + 最近 N 天 pending 失败任务 max。
           **不取 done 失败任务**：历史 done 有 6095795 这种远超真实头部的脏 id。
 
-        噪声来源（``Lotdata`` / ``crawl_failed_task``）超过可信锚点一定漂移量时判为脏 id 忽略；
         查询失败或来源全空时回退到「上一轮已知值 → 本轮 seed」并打 WARNING，
         不再返回 0 放行长扫。
         """
@@ -363,10 +360,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
             )
             redis_head = 0
         prev_head = max(self._last_known_head, redis_head)
-        # 可信锚点：上一轮水位 / 动态详情头部 / 真实预约表头部；噪声来源不得大幅越过它
-        anchor = prev_head
-        candidates: list[tuple[str, int]] = []
-        noisy_sources = {"lotdata", "failed_task"}
+        candidates: list[int] = []
         query_errors: list[str] = []
 
         try:
@@ -377,37 +371,40 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                     )
                 )
                 if lot_value := lot_res.scalar():
-                    candidates.append(("lotdata", int(lot_value)))
+                    candidates.append(int(lot_value))
 
+                task_conditions = [
+                    CrawlFailedTask.task_type == self.retry_task_type,
+                    CrawlFailedTask.updated_at
+                    >= func.now() - text(f"INTERVAL {_KNOWN_HEAD_TASK_DAYS} DAY"),
+                ]
                 if self.__business_type == 2:
-                    task_stmt = select(func.max(CrawlFailedTask.business_id)).where(
-                        CrawlFailedTask.task_type == self.retry_task_type,
+                    task_conditions.append(
                         CrawlFailedTask.status.in_(
                             [
                                 RetryTaskStatus.PENDING.value,
                                 RetryTaskStatus.DONE.value,
                             ]
-                        ),
-                        CrawlFailedTask.updated_at
-                        >= func.now() - text(f"INTERVAL {_KNOWN_HEAD_TASK_DAYS} DAY"),
+                        )
                     )
                 else:
-                    task_stmt = select(func.max(CrawlFailedTask.business_id)).where(
-                        CrawlFailedTask.task_type == self.retry_task_type,
-                        CrawlFailedTask.status == RetryTaskStatus.PENDING.value,
+                    task_conditions.append(
+                        CrawlFailedTask.status == RetryTaskStatus.PENDING.value
                     )
-                task_res = await session.execute(task_stmt)
+                task_res = await session.execute(
+                    select(func.max(CrawlFailedTask.business_id)).where(
+                        *task_conditions
+                    )
+                )
                 if task_value := task_res.scalar():
-                    candidates.append(("failed_task", int(task_value)))
+                    candidates.append(int(task_value))
 
                 if self.__business_type == 2:
                     dyn_res = await session.execute(
                         select(func.max(Bilidyndetail.rid_int))
                     )
                     if dyn_value := dyn_res.scalar():
-                        dyn_value = int(dyn_value)
-                        candidates.append(("bilidyndetail", dyn_value))
-                        anchor = max(anchor, dyn_value)
+                        candidates.append(int(dyn_value))
         except Exception as e:  # noqa: BLE001
             query_errors.append(f"dyndetail:{type(e).__name__}:{e}")
             self.log.warning(
@@ -424,9 +421,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                         )
                     )
                 if sid_value := sid_res.scalar():
-                    sid_value = int(sid_value)
-                    candidates.append(("bili_reserve_sid", sid_value))
-                    anchor = max(anchor, sid_value)
+                    candidates.append(int(sid_value))
             except Exception as e:  # noqa: BLE001
                 query_errors.append(f"bili_reserve:{type(e).__name__}:{e}")
                 self.log.warning(
@@ -437,8 +432,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                     comm_storage_redis_obj.RedisMap.reserve_last_hit_id
                 )
                 if raw and (hit_value := int(str(raw).strip())) > 0:
-                    candidates.append(("reserve_last_hit_id", hit_value))
-                    anchor = max(anchor, hit_value)
+                    candidates.append(hit_value)
             except Exception as e:  # noqa: BLE001
                 query_errors.append(f"reserve_last_hit_id:{type(e).__name__}:{e}")
                 self.log.warning(
@@ -446,25 +440,7 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                     f"error={e!r}"
                 )
 
-        drift = (
-            _DYN_HEAD_MAX_DRIFT
-            if self.__business_type == 2
-            else _RESERVE_HEAD_MAX_DRIFT
-        )
-        head = prev_head
-        for source, value in candidates:
-            if (
-                source in noisy_sources
-                and anchor > 0
-                and value > anchor + drift
-            ):
-                self.log.warning(
-                    f"event=lottery_api_known_head action=ignore_outlier "
-                    f"business_type={self.__business_type} source={source} "
-                    f"value={value} anchor={anchor}"
-                )
-                continue
-            head = max(head, value)
+        head = max([prev_head, *candidates])
 
         if head <= 0:
             head = max(prev_head, seed)
@@ -558,9 +534,16 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
             return True
 
     async def _flush_cursor(self) -> None:
-        """把已确认的连续扫描位写回 Redis；异常只记日志，不影响 worker 池。"""
+        """把已确认的连续扫描位写回 Redis；异常只记日志，不影响 worker 池。
+
+        游标写回不超过 ``known_head``：追平停止会多扫 ``_catch_up_buffer`` 个 id
+        用于判空，若把这 1000 个 id 也写进游标，下一轮会立刻 is_stop=True（0 条空跑），
+        且落到这段窗口里的新 id 会被永久跳过。clamp 到水位后下一轮从水位 +1 续扫覆盖窗口。
+        """
         target = self._scanned_up_to
         self._last_flush_attempt = target
+        if self._known_head > 0:
+            target = min(target, self._known_head)
         if target <= 0:
             return
         try:
@@ -712,6 +695,17 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                 self._last_hit_business_id = max(
                     self._last_hit_business_id, business_id
                 )
+                # BAPI 命中即证明真实头部至少到该 id，供 _flush_cursor 的 clamp 使用
+                if business_id > self._known_head:
+                    self._known_head = business_id
+                    try:
+                        await self.redis_helper.set_id(
+                            self._known_head_redis_map, business_id
+                        )
+                    except Exception as e:  # noqa: BLE001 水位持久化失败不影响命中落库
+                        self.log.warning(
+                            f"event=lottery_api_known_head action=persist_failed error={e!r}"
+                        )
                 await BiliLotDataPublisher.pub_upsert_official_reserve_charge_lot(
                     da=data, extra_routing_key=self.crawler_name
                 )
@@ -747,27 +741,8 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
                 f"抽奖 BAPI 本轮开始：business_type={self.__business_type} "
                 f"seed_id={seed_id} known_head={self._known_head}"
             )
-            # 历史长轮空扫可能把游标推过真实头部：复位到可信水位，避免每轮立刻空跑
-            if (
-                not self._cursor_frozen
-                and self._known_head > 0
-                and seed_id > self._known_head + self._catch_up_buffer
-            ):
-                try:
-                    if await self.can_advance_cursor(self._known_head):
-                        self.log.warning(
-                            f"event=lottery_api_cursor action=repair_overshoot "
-                            f"business_type={self.__business_type} seed_id={seed_id} "
-                            f"known_head={self._known_head}（游标越过已知水位，复位）"
-                        )
-                        await self.redis_helper.set_id(
-                            self._redis_cursor_map, self._known_head
-                        )
-                        seed_id = self._known_head
-                except Exception as e:  # noqa: BLE001 复位失败只告警，不影响本轮追平停止
-                    self.log.warning(
-                        f"event=lottery_api_cursor action=repair_failed error={e!r}"
-                    )
+            # 游标只允许单调前进：滞后来源不得把游标回退，越界部分由 _flush_cursor
+            # 的 known_head clamp 阻止继续推进，待真实水位追上后自然续扫。
             self._scanned_up_to = seed_id
             self._completed_ids.clear()
             self._last_flush_attempt = seed_id
