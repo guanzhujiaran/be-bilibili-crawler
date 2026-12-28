@@ -260,8 +260,9 @@ class GetOthersLotDynConfig(BaseModel):
     # 补充用户时优先从转发列表挖人（转发用户才是真实参与者），失败回退评论区。
     # 转发者是「还在参与」的活水，不开启候选只剩评论区。
     repost_user_fetch: bool = True
-    # 转发列表分页上限（1 = 只取首页，历史行为）：源池封闭时单页 20 条转发者远远不够
-    repost_page_limit: int = 2
+    # 转发列表分页上限（1 = 只取首页，历史行为）：源池封闭时单页 20 条转发者远远不够；
+    # 清理存量发布者后缺口可能上百，3 页 × 5 条高互动动态才能补满
+    repost_page_limit: int = 3
 
     # ===== 源池新鲜度指标（30 天目标：dup_ratio<=0.5、当天发布占比>=0.5）=====
     # 每轮固定探索配额占比：池子满容量时也要「换血」，按容量 × 本比例替换尾部用户。
@@ -316,15 +317,15 @@ class GetOthersLotDynConfig(BaseModel):
     # 最坏滞后 24h，「当天发布占比 >=50%」很难达标。
     cron_incremental: str = "0 9-23/2 * * *"
 
-    # ===== 候选来源：有效抽奖动态的 up_uid（第一优先，按 up_uid 直接建用户）=====
-    lot_up_source_enabled: bool = True
-    # 源池封闭的根因是「同一批 UP 被几十个源账号重复转发」，这条是唯一能引入新 up_uid 的路径，
-    # 给足量；实现内部还会按 pick_count×3 再放大一次
-    lot_up_source_count: int = 40
-    # 3 天前的抽奖 UP 大概率已抽完/进冷却，新增覆盖价值低于近期
-    lot_up_source_days: int = 3
-    # 这些 UP 的空间按「发布抽奖用户」口径解析（收集其全部动态，不只转发）
-    lot_up_source_as_pub: bool = True
+    # ===== 候选来源：有效抽奖动态的 up_uid（已废弃）=====
+    # 第三方抽奖源池只收「转发抽奖的用户」：抽奖发布者只是被转发对象，不是采集账号
+    # （其空间最新页基本都是几个月前的老动态），禁止再把 up_uid 作为源池来源。
+    # 字段仅为兼容旧 env / 序列化保留，默认关闭且实现不再读取。
+    lot_up_source_enabled: bool = False
+    lot_up_source_count: int = 0
+    lot_up_source_days: int = 0
+    # 已废弃：池内账号不再按发布者口径解析空间（阶段二 pub_lot_users 不写入 Redis 池）
+    lot_up_source_as_pub: bool = False
 
     # ===== 过滤阈值（lottery_filter.is_need_lot）=====
     # 刚发布的最短时间内一律不过滤（历史上是 2h，但时间基准错用 get_dyn_ts 恒真）

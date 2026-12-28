@@ -6,7 +6,7 @@
 - 裁剪：把超过 ``max_user_list_size`` 的列表按 ``new_orig`` 降序 + 「与已选账号的
   up_uid 覆盖集合 Jaccard」多样性惩罚裁剪到容量上限；
 - 补充：每轮固定探索配额（``exploration_ratio``）换血，候选来源优先级为
-  「有效抽奖动态的 up_uid」→ 转发列表 → 评论区；
+  「转发列表 → 评论区」；禁止把抽奖发布者 ``up_uid`` 作为源池来源；
 - 推送：把本轮采集与用户池变动情况推送到 PushMe。
 
 容量上限是硬约束：``total == 0`` 豁免剔除只决定「谁被剔除」，不能让列表超过上限。
@@ -55,8 +55,9 @@ from Utils.代理.redisProxyRequest.RedisRequestProxy import request_with_proxy_
 _REPOST_LIST_URL = (
     "https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/RepostList"
 )
-# 转发列表来源的整体硬预算：接口抖动 / 代理池恢复都不能把补充阶段（甚至整轮）拖住
-_REPOST_FETCH_TIMEOUT_SECONDS = 60.0
+# 转发列表来源的整体硬预算：接口抖动 / 代理池恢复都不能把补充阶段（甚至整轮）拖住。
+# 清理存量发布者后缺口可能上百，60s 不够翻完 5 条动态 × 3 页，放宽到 120s。
+_REPOST_FETCH_TIMEOUT_SECONDS = 120.0
 # 生成 metadata 的超时：metadata 涉及多次外部请求，必须有超时兜底
 _REPOST_METADATA_TIMEOUT_SECONDS = 20.0
 # 单条动态的转发列表请求重试次数（每次重试由代理层重新选一条代理）
@@ -204,17 +205,32 @@ class LotUserPoolService:
             get_others_lot_log.warning("[剔除阶段] 列表为空，跳过")
             return summary
 
+        # 存量清理：历史版本把抽奖发布者（up_uid）作为源池来源，标记了 is_lot_up=True。
+        # 源池只收「转发抽奖的用户」，这些发布者空间里没有转发、只会翻到老动态，
+        # 统一在剔除阶段无条件清掉（即使本轮因代理池不可用被豁免），由补充阶段补位。
+        legacy_publishers = [item for item in uid_list if item.is_lot_up]
+        if legacy_publishers:
+            legacy_uids = [item.uid for item in legacy_publishers]
+            uid_list = [item for item in uid_list if not item.is_lot_up]
+            summary.removed.extend(legacy_uids)
+            get_others_lot_log.info(
+                f"[剔除阶段] 清理存量抽奖发布者账号{len(legacy_uids)}个"
+                f"(is_lot_up=True): {legacy_uids}"
+            )
+            if not uid_list:
+                await get_other_lot_redis_manager.set_target_uid_list([])
+                summary.after_count = 0
+                get_others_lot_log.info(
+                    f"[剔除阶段] 完成: {summary.before_count} -> 0个用户 "
+                    f"(已清理全部发布者，等待补充阶段补位)"
+                )
+                return summary
+
         uids = [item.uid for item in uid_list]
         latest_round: TLotmaininfo | None = await SqlHelper.getLatestFinishedRound()
         stats: list[LotUserFetchStat] = []
-        authored_map: dict[int, int] = {}
         if latest_round is not None:
             stats = await SqlHelper.getUserOrigNoveltyStatsByRound(
-                uids, latest_round.lotRound_id
-            )
-            # 发布者口径：按 up_uid 直接入池的 UP 空间里没有转发，
-            # orig 统计恒为 0，要单独统计「自己发布且本轮首次入库的抽奖」。
-            authored_map = await SqlHelper.getUserAuthoredNewLotStatsByRound(
                 uids, latest_round.lotRound_id
             )
         else:
@@ -241,9 +257,7 @@ class LotUserPoolService:
                 continue
             stat = stat_map.get(item.uid)
             total_orig = stat.total_orig if stat is not None else 0
-            authored_new = authored_map.get(item.uid, 0)
-            new_orig = (stat.new_orig if stat is not None else 0) + authored_new
-            # 分母兜底：发布者没有 orig 记录，但自己产出了新抽奖，不能算重复
+            new_orig = stat.new_orig if stat is not None else 0
             total = max(total_orig, new_orig)
             item.new_orig_count = new_orig
             item.dup_ratio = (
@@ -314,7 +328,6 @@ class LotUserPoolService:
             [item.uid for item in uid_list],
             days=settings.get_others_lot.up_coverage_days,
         )
-        # 裁剪用「已合并发布者产出」的口径，否则按 up_uid 入池的 UP 会被当成 0 产出裁掉
         rank_stats = [
             LotUserFetchStat(uid=item.uid, new_orig=item.new_orig_count)
             for item in uid_list
@@ -349,38 +362,24 @@ class LotUserPoolService:
     ) -> list[tuple[int, int]]:
         """抽奖覆盖冗余剔除：返回 ``[(被删 uid, 独有抽奖数), ...]``。
 
-        覆盖来源 = 其他保留转发号的抽奖原动态集合 ∪ 池内发布者已入库的抽奖集合。
-        只做贪心选择（独有抽奖数最少者优先，且 <= 阈值才删），不改动发布者口径；
+        源池只含转发号（存量发布者已在剔除阶段清理），覆盖集合 = 其他保留转发号的
+        抽奖原动态集合。只做贪心选择（独有抽奖数最少者优先，且 <= 阈值才删）；
         ``exclude_uids``（代理池不可用豁免）不参与剔除。
         """
         cfg = settings.get_others_lot
         if not cfg.overlap_cull_enabled or not uid_list:
             return []
         excluded = exclude_uids or set()
-        forwarder_items = [item for item in uid_list if not item.is_lot_up]
-        publisher_items = [item for item in uid_list if item.is_lot_up]
-        candidate_items = (
-            forwarder_items if cfg.overlap_only_forwarders else uid_list
-        )
-        candidate_uids = [
-            item.uid for item in candidate_items if item.uid not in excluded
-        ]
+        candidate_uids = [item.uid for item in uid_list if item.uid not in excluded]
         if not candidate_uids:
             return []
 
         days = max(0, int(cfg.overlap_window_days))
-        forwarder_sets = await SqlHelper.getUserLotOrigIdSetsByWindow(
-            [item.uid for item in forwarder_items], days
-        )
-        publisher_sets: dict[int, set[int]] = {}
-        if publisher_items:
-            publisher_sets = await SqlHelper.getAuthoredLotIdSetsByWindow(
-                [item.uid for item in publisher_items], days
-            )
-        entity_sets: dict[int, set[int]] = {}
-        for item in uid_list:
-            source = publisher_sets if item.is_lot_up else forwarder_sets
-            entity_sets[item.uid] = set(source.get(item.uid) or set())
+        all_uids = [item.uid for item in uid_list]
+        lot_sets = await SqlHelper.getUserLotOrigIdSetsByWindow(all_uids, days)
+        entity_sets: dict[int, set[int]] = {
+            item.uid: set(lot_sets.get(item.uid) or set()) for item in uid_list
+        }
         return self._greedy_cull_by_overlap(
             entity_sets=entity_sets,
             candidate_uids=candidate_uids,
@@ -528,6 +527,17 @@ class LotUserPoolService:
             trimmed=[],
         )
         get_others_lot_log.info(f"[补充阶段] 当前列表: {summary.before_count}个用户")
+
+        # 防御性清理：若绕过剔除阶段直接补充，同样不允许存量发布者（is_lot_up=True）
+        # 留在池内；正常路径下剔除阶段已清理并写回，这里为空操作。
+        legacy_publishers = [item for item in uid_list if item.is_lot_up]
+        if legacy_publishers:
+            legacy_uids = [item.uid for item in legacy_publishers]
+            uid_list = [item for item in uid_list if not item.is_lot_up]
+            get_others_lot_log.info(
+                f"[补充阶段] 清理存量抽奖发布者账号{len(legacy_uids)}个"
+                f"(is_lot_up=True): {legacy_uids}"
+            )
 
         latest_round: TLotmaininfo | None = await SqlHelper.getLatestFinishedRound()
         if latest_round:
@@ -706,45 +716,27 @@ class LotUserPoolService:
         latest_round: TLotmaininfo | None = await SqlHelper.getLatestFinishedRound()
         if latest_round is None or not uid_list:
             return []
-        stats = await SqlHelper.getUserOrigNoveltyStatsByRound(
+        return await SqlHelper.getUserOrigNoveltyStatsByRound(
             uid_list, latest_round.lotRound_id
         )
-        authored_map = await SqlHelper.getUserAuthoredNewLotStatsByRound(
-            uid_list, latest_round.lotRound_id
-        )
-        if not authored_map:
-            return stats
-        stat_map = {stat.uid: stat for stat in stats}
-        merged: list[LotUserFetchStat] = []
-        for uid in uid_list:
-            stat = stat_map.get(uid) or LotUserFetchStat(uid=uid)
-            authored = authored_map.get(uid, 0)
-            merged.append(
-                LotUserFetchStat(
-                    uid=uid,
-                    total=stat.total,
-                    lot=stat.lot,
-                    total_orig=max(stat.total_orig, stat.new_orig + authored),
-                    new_orig=stat.new_orig + authored,
-                )
-            )
-        return merged
 
     async def _collect_supplement_users(
         self, pick_count: int, exclude_uids: set[int] | None = None
     ) -> list[TargetUserItem]:
-        """按「抽奖发布者 UP → 转发列表 → 评论区」的优先级收集新用户。
+        """按「转发列表 → 评论区」的优先级收集新用户。
 
-        第一优先是「有效抽奖动态的 up_uid」：直接按 up_uid 建用户（不经过转发 /
-        评论），这是打破「只抓转发者」闭环的关键来源；转发列表 / 评论区只做补充。
+        源池只收「转发抽奖的用户」：转发列表是真实参与者，排在评论区之前；
+        禁止再把近期抽奖发布者（``up_uid``）作为账号池来源——发布者只是被转发对象，
+        其空间最新页多为老动态，会把源池换血成全量低产出的发布者。
         任一来源失败都不会抛错，直接由下一个来源把剩余名额补齐。
         """
         seen: set[int] = set(exclude_uids or ())
         result: list[TargetUserItem] = []
-        sources = [self._get_users_from_lot_up, self._get_users_from_latest_lot_dyn_comment]
+        sources: list = []
         if settings.get_others_lot.repost_user_fetch:
-            # 转发用户才是真实参与者：转发列表排在评论区之前
-            sources.insert(1, self._get_users_from_latest_lot_dyn_repost)
+            # 转发用户才是真实参与者：转发列表优先级高于评论区
+            sources.append(self._get_users_from_latest_lot_dyn_repost)
+        sources.append(self._get_users_from_latest_lot_dyn_comment)
 
         for source in sources:
             remaining = pick_count - len(result)
@@ -759,44 +751,6 @@ class LotUserPoolService:
                 if len(result) >= pick_count:
                     break
         return result[:pick_count]
-
-    async def _get_users_from_lot_up(
-        self, pick_count: int = 5, exclude_uids: set[int] | None = None
-    ) -> list[TargetUserItem]:
-        """第一优先候选来源：近期有效抽奖动态的发布者（up_uid）。
-
-        直接按 up_uid 建 ``TargetUserItem(is_lot_up=True)``，不经过转发 / 评论：
-        源池封闭的根因是「一处抽奖被 60 个源账号共同转发」，继续从转发列表挖人
-        只会挖到同一批账号翻同一批 UP。把 UP 本身加入源池才能引入新的 up_uid。
-        """
-        if not settings.get_others_lot.lot_up_source_enabled:
-            return []
-        seen = set(exclude_uids or ())
-        # 多取一批：返回值里很多 UP 已经在池子里，按 pick_count 取会补不满
-        limit = max(
-            int(pick_count) * 3,
-            int(settings.get_others_lot.lot_up_source_count),
-        )
-        rows = await SqlHelper.getRecentLotUpUids(
-            days=int(settings.get_others_lot.lot_up_source_days), limit=limit
-        )
-        result: list[TargetUserItem] = []
-        for uid, uname in rows:
-            if uid in seen:
-                continue
-            # 发布者可能还没抓过用户名：这里放宽 uname 校验，由 _enrich_user_info 回填
-            if not self._is_valid_user(uid, uname or " "):
-                continue
-            seen.add(uid)
-            result.append(TargetUserItem(uid=uid, uname=uname, is_lot_up=True))
-            if len(result) >= pick_count:
-                break
-        if result:
-            get_others_lot_log.info(
-                f"[补充阶段] 从近期有效抽奖动态的发布者中收集到{len(result)}个UP: "
-                f"{[f'{u.uid}({u.uname})' for u in result]}"
-            )
-        return result
 
     async def _get_users_from_latest_lot_dyn_repost(
         self, pick_count: int = 5, exclude_uids: set[int] | None = None

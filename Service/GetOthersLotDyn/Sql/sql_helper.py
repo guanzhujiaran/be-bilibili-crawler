@@ -61,7 +61,9 @@ class TargetUserItem(BaseModel):
     # 连续多少轮 new_orig=0 / dup_ratio 过高（连续到阈值即下线）
     zero_new_orig_rounds: int = 0
     high_dup_rounds: int = 0
-    # 是否「有效抽奖动态的 UP」：按其 up_uid 直接建的用户，空间按发布者口径解析
+    # 已废弃：历史版本按 up_uid 直接入池的「抽奖发布者」标记；源池只收转发用户，
+    # 存量 True 条目会在下一轮剔除阶段清理，新入池用户恒为 False。
+    # 字段保留仅为兼容旧 Redis JSON 反序列化。
     is_lot_up: bool = False
 
 

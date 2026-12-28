@@ -807,12 +807,13 @@ class TestConstants:
         # 裁剪：0.5 是「明显后排」而不是「判死」
         assert cfg.diversity_penalty == pytest.approx(0.5)
         assert cfg.up_coverage_days == 7
-        # 来源：UP 直采是第一优先，给足量；转发列表开启并翻 2 页
-        assert cfg.lot_up_source_enabled is True
-        assert cfg.lot_up_source_count >= 40
-        assert cfg.lot_up_source_days == 3
+        # 来源：源池只收转发用户，发布者 up_uid 来源已废弃；转发列表开启并翻 3 页
+        assert cfg.lot_up_source_enabled is False
+        assert cfg.lot_up_source_count == 0
+        assert cfg.lot_up_source_days == 0
+        assert cfg.lot_up_source_as_pub is False
         assert cfg.repost_user_fetch is True
-        assert cfg.repost_page_limit == 2
+        assert cfg.repost_page_limit == 3
         # 调度：全量 07:00、增量 09:00-24:00 每 2h
         assert cfg.cron_full == "0 7 * * *"
         assert cfg.cron_incremental == "0 9-23/2 * * *"
@@ -1314,10 +1315,13 @@ class TestUserPoolZeroOutputCull:
         }
 
     @pytest.mark.asyncio
-    async def test_cull_keeps_publisher_with_authored_new_lot(self, monkeypatch):
-        """按 up_uid 入池的发布者：空间里没有转发，但自己发布的抽奖算产出。"""
-        publisher = TargetUserItem(uid=1_101, is_lot_up=True, zero_new_orig_rounds=5)
-        item_list = [publisher]
+    async def test_cull_purges_legacy_lot_up_publishers(self, monkeypatch):
+        """存量发布者（is_lot_up=True）无条件清理；转发号保留且不被发布者口径加权。"""
+        publisher = TargetUserItem(
+            uid=1_101, is_lot_up=True, zero_new_orig_rounds=5
+        )
+        forwarder = TargetUserItem(uid=1_102)
+        item_list = [publisher, forwarder]
         round_obj = SimpleNamespace(
             lotRound_id=404, allNum=10, lotNum=8, uselessNum=2
         )
@@ -1326,16 +1330,40 @@ class TestUserPoolZeroOutputCull:
             monkeypatch,
             redis,
             latest_round=round_obj,
-            novelty_stats=[LotUserFetchStat(uid=1_101, total_orig=0, new_orig=0)],
+            novelty_stats=[
+                LotUserFetchStat(uid=1_101, total_orig=0, new_orig=0),
+                LotUserFetchStat(uid=1_102, total_orig=10, new_orig=5),
+            ],
             authored={1_101: 2},
         )
 
         summary = await service.cull_users()
 
-        assert summary.removed == []
-        assert redis.items[0].new_orig_count == 2
-        assert redis.items[0].dup_ratio == 0.0
-        assert redis.items[0].zero_new_orig_rounds == 0
+        assert 1_101 in summary.removed
+        assert [item.uid for item in redis.items] == [1_102]
+        assert all(not item.is_lot_up for item in redis.items)
+        # 转发号仍按空间原动态口径统计，不合并发布者 authored 产出
+        assert redis.items[0].new_orig_count == 5
+
+    @pytest.mark.asyncio
+    async def test_cull_purges_all_legacy_publishers_leaving_empty_pool(
+        self, monkeypatch
+    ):
+        """池内只有存量发布者时：清理后写回空列表，由补充阶段补位。"""
+        redis = _FakeTargetUidRedisManager(
+            [
+                TargetUserItem(uid=1_201, is_lot_up=True),
+                TargetUserItem(uid=1_202, is_lot_up=True),
+            ]
+        )
+        service = _patch_user_pool(monkeypatch, redis)
+
+        summary = await service.cull_users()
+
+        assert set(summary.removed) == {1_201, 1_202}
+        assert summary.after_count == 0
+        assert redis.items == []
+        assert redis.write_count == 1
 
     @pytest.mark.asyncio
     async def test_enrich_counts_zero_output_rounds(self, monkeypatch):
@@ -1474,36 +1502,39 @@ class TestUserPoolOverlapCull:
         assert {item.uid for item in redis.items} == {u_more.uid, u_most.uid}
 
     @pytest.mark.asyncio
-    async def test_overlap_only_culls_forwarders_and_counts_publishers(
-        self, monkeypatch
-    ):
+    async def test_overlap_purges_legacy_publisher_before_coverage(self, monkeypatch):
+        """存量发布者先被清理，不再计入转发号覆盖集合。"""
         monkeypatch.setattr(settings.get_others_lot, "overlap_cull_enabled", True)
         monkeypatch.setattr(settings.get_others_lot, "overlap_min_lots", 4)
-        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 10)
+        monkeypatch.setattr(settings.get_others_lot, "overlap_max_unique_lots", 1)
         monkeypatch.setattr(
             settings.get_others_lot, "overlap_cull_max_per_round", 5
         )
-        monkeypatch.setattr(
-            settings.get_others_lot, "overlap_only_forwarders", True
-        )
         lots = {1, 2, 3, 4}
         publisher = TargetUserItem(uid=13_001, is_lot_up=True)
-        forwarder = TargetUserItem(uid=13_002, is_lot_up=False)
-        items = [publisher, forwarder]
+        forwarder_a = TargetUserItem(uid=13_002, is_lot_up=False)
+        forwarder_b = TargetUserItem(uid=13_003, is_lot_up=False)
+        items = [publisher, forwarder_a, forwarder_b]
         redis = _FakeTargetUidRedisManager(items)
         service = _patch_user_pool(
             monkeypatch,
             redis,
-            orig_lot_sets={forwarder.uid: lots},
-            authored_lot_sets={publisher.uid: lots},
+            orig_lot_sets={
+                forwarder_a.uid: set(lots),
+                forwarder_b.uid: set(lots),
+            },
+            authored_lot_sets={publisher.uid: set(lots)},
         )
 
         summary = await service.cull_users()
 
-        # 转发号的抽奖全被发布者覆盖 → 独有 0，可剔除；发布者不参与重叠剔除
-        assert summary.overlap_removed == [forwarder.uid]
+        # 发布者被无条件清理（不算重叠剔除、不计入覆盖）；剩下的转发号互相覆盖，
+        # 删掉一个（独有 0）后另一个独有 4 > 阈值 1，保留
+        assert publisher.uid in summary.removed
+        assert publisher.uid not in summary.overlap_removed
+        assert summary.overlap_removed == [forwarder_a.uid]
         assert summary.overlap_lost_lots == 0
-        assert [item.uid for item in redis.items] == [publisher.uid]
+        assert [item.uid for item in redis.items] == [forwarder_b.uid]
 
     @pytest.mark.asyncio
     async def test_overlap_skips_excluded_uids_and_min_lots(self, monkeypatch):
@@ -1583,7 +1614,7 @@ class TestUserPoolOverlapCull:
 
 
 class TestUserPoolSupplementSources:
-    """补充来源：UP 发布者优先、转发列表次之、评论区兜底、合并去重后截断。"""
+    """补充来源：转发列表优先、评论区兜底、禁止发布者入池、合并去重后截断。"""
 
     @pytest.mark.asyncio
     async def test_supplement_prefers_repost_then_comment(self, monkeypatch):
@@ -1622,7 +1653,7 @@ class TestUserPoolSupplementSources:
 
         summary = await service.supplement_users()
 
-        # UP 来源为空 → 转发列表先跑满补充配额，评论区只拿剩余名额
+        # 转发列表先跑满补充配额，评论区只拿剩余名额
         max_size = settings.get_others_lot.max_user_list_size
         expected_pick = max(summary.exploration_count, max_size)
         assert [c[0] for c in calls] == ["repost", "comment"]
@@ -1636,22 +1667,38 @@ class TestUserPoolSupplementSources:
         assert all(item.added_ts > 0 for item in redis.items)
 
     @pytest.mark.asyncio
-    async def test_supplement_prefers_lot_up_publishers(self, monkeypatch):
-        """第一优先来源是「有效抽奖动态的 up_uid」，且标记为发布者口径。"""
+    async def test_supplement_never_adds_lot_up_publishers(self, monkeypatch):
+        """禁止把近期抽奖发布者 up_uid 作为源池来源，新用户不再标记 is_lot_up。"""
+        # 即使旧配置被打开，实现也不再读取发布者来源
         monkeypatch.setattr(settings.get_others_lot, "lot_up_source_enabled", True)
         redis = _FakeTargetUidRedisManager([])
         service = _patch_user_pool(
             monkeypatch,
             redis,
             lot_up_uids=[(5_001, "抽奖UP1"), (5_002, "抽奖UP2")],
-            comment_users=[TargetUserItem(uid=5_002, uname="重复")],
+            comment_users=[
+                TargetUserItem(uid=5_002, uname="重复"),
+                TargetUserItem(uid=5_003, uname="评论转发用户"),
+            ],
         )
         calls: list[str] = []
 
-        async def _fake_comment(self, pick_count=5, exclude_uids=None):
-            calls.append("comment")
+        async def _fake_repost(self, pick_count=5, exclude_uids=None):
+            calls.append("repost")
             return []
 
+        async def _fake_comment(self, pick_count=5, exclude_uids=None):
+            calls.append("comment")
+            return [
+                TargetUserItem(uid=5_002, uname="重复"),
+                TargetUserItem(uid=5_003, uname="评论转发用户"),
+            ]
+
+        monkeypatch.setattr(
+            ups.LotUserPoolService,
+            "_get_users_from_latest_lot_dyn_repost",
+            _fake_repost,
+        )
         monkeypatch.setattr(
             ups.LotUserPoolService,
             "_get_users_from_latest_lot_dyn_comment",
@@ -1660,11 +1707,29 @@ class TestUserPoolSupplementSources:
 
         summary = await service.supplement_users()
 
-        assert summary.added == [5_001, 5_002]
-        # UP 出来 2 个、配额 12 个，评论区作为兜底仍会被调用（这里返回空）
-        assert calls == ["comment"]
-        up_items = [item for item in redis.items if item.is_lot_up]
-        assert {item.uid for item in up_items} == {5_001, 5_002}
+        assert not hasattr(ups.LotUserPoolService, "_get_users_from_lot_up")
+        assert calls == ["repost", "comment"]
+        assert summary.added == [5_002, 5_003]
+        assert {5_001, 5_002}.isdisjoint({item.uid for item in redis.items if item.is_lot_up})
+        assert all(not item.is_lot_up for item in redis.items)
+
+    @pytest.mark.asyncio
+    async def test_supplement_purges_legacy_lot_up_entries(self, monkeypatch):
+        """直接进入补充阶段时，存量 is_lot_up=True 条目也会被清理并由转发号补位。"""
+        legacy = TargetUserItem(uid=6_001, uname="老发布者", is_lot_up=True)
+        forwarder = TargetUserItem(uid=6_002, uname="老转发号")
+        redis = _FakeTargetUidRedisManager([legacy, forwarder])
+        service = _patch_user_pool(
+            monkeypatch,
+            redis,
+            comment_users=[TargetUserItem(uid=6_003, uname="新评论用户")],
+        )
+
+        await service.supplement_users()
+
+        uids = [item.uid for item in redis.items]
+        assert 6_001 not in uids
+        assert all(not item.is_lot_up for item in redis.items)
 
     @pytest.mark.asyncio
     async def test_repost_failure_falls_back_to_comment(self, monkeypatch):

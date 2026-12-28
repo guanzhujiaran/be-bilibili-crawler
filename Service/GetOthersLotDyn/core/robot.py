@@ -114,8 +114,8 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
     async def handle_fetch(self, params: RobotTaskParams) -> WorkerStatus:
         if self._phase in (1, 2):
             obj: BiliSpaceUserItem = params.obj  # ty:ignore[invalid-assignment]
-            # 阶段二固定按「发布抽奖用户」口径；阶段一里按 up_uid 直接入池的
-            # 抽奖发布者（is_pub_lot）同样要按这个口径解析，否则其空间永远解析不出内容
+            # 阶段二固定按「发布抽奖用户」口径（转发文本 @ 出来的发布者）；
+            # 阶段一源池账号只收转发用户，统一按转发口径解析空间
             is_pub = self._phase == 2 or obj.is_pub_lot
             await obj.get_user_space_dynamic_id(
                 isPubLotUser=is_pub,
@@ -252,11 +252,6 @@ class GetOthersLotDynRobot(UnlimitedCrawler[RobotTaskParams]):
                             lot_round_id=self.nowRound.lotRound_id,
                             # 档位统一来自 Config，抓取器内不再硬编码
                             proxy_tier=self.proxy_tier,
-                            # 按 up_uid 直接入池的抽奖发布者：空间按发布者口径解析
-                            is_pub_lot=(
-                                x.is_lot_up
-                                and settings.get_others_lot.lot_up_source_as_pub
-                            ),
                         )
                         for x in redis_data
                     ]
