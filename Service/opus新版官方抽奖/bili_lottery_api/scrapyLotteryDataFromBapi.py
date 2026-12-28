@@ -1,10 +1,10 @@
 import asyncio
 import json
 import time
-from typing import Any, Literal, Annotated
+from typing import Any, AsyncGenerator, Literal, Annotated
 
 from pydantic import Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from Models.base.custom_pydantic import CustomBaseModelHashable
 from Models.v1.background_service.background_service_model import (
@@ -21,7 +21,11 @@ from Service.GrpcModule.Grpc.Bapi.BiliApi import reserve_relation_info, get_lot_
 from Service.GrpcModule.GrpcSrc.SQLObject.DynDetailSqlHelperMysqlVer import (
     grpc_sql_helper,
 )
-from Service.GrpcModule.GrpcSrc.SQLObject.models import Bilidyndetail, Lotdata
+from Service.GrpcModule.GrpcSrc.SQLObject.models import (
+    Bilidyndetail,
+    CrawlFailedTask,
+    Lotdata,
+)
 from Utils.通用.dynamic_id_caculate import dynamic_id_2_ts
 from Utils.推送.PushMe import a_push_error
 from Utils.redisTool.RedisManager import RedisManagerBase
@@ -208,26 +212,41 @@ class BapiLotteryGuard:
 bapi_lottery_guard = BapiLotteryGuard()
 
 
+# 动态详情表为空（如冷归档被清表）时，短时缓存「放行」结论，避免每条 id 都额外查询；
+# 表恢复后最多 60 秒即重新走正常预筛。
+_BILIDYNDETAIL_EMPTY_CACHE_SECONDS = 60.0
+_BILIDYNDETAIL_EMPTY_WARN_SECONDS = 300.0
+_bilidyndetail_empty_until = 0.0
+_bilidyndetail_empty_warn_until = 0.0
+
+
 async def _has_lottery_feature(business_type: int, business_id: int) -> bool:
     """预筛：用已落库的动态详情 / Lotdata 判断该 business_id 是否真的带抽奖特征。
 
-    优先查 ``Lotdata`` 的已知抽奖记录，再查 ``Bilidyndetail.dynData`` 的抽奖节点；
-    库里没有动态详情时返回 False（跳过 BAPI），避免对自增空 id 盲扫打穿出口。
-    动态详情由 DynDetailScrapy 负责拉取并触发 BAPI，因此不会漏掉新抽奖。
+    - ``business_type=10``（预约）：先查 ``Lotdata`` 的已知抽奖记录；
+    - ``business_type=2``（官方动态抽奖）：落库是 ``business_type=1`` + 雪花 id，
+      机器人扫的是 rid，Lotdata 查不到，改按 ``rid`` 查 ``Bilidyndetail.dynData``；
+    - 动态详情表为空（冷归档等）时不能静默把所有 id 拦死：放行并打 WARNING，
+      由 BAPI QPS / 退避闸门兜住出口；表恢复后自动回到正常预筛。
     """
+    global _bilidyndetail_empty_until, _bilidyndetail_empty_warn_until
     if not CONFIG.bapi_lottery_guard.prefilter_enabled:
         return True
+    now = time.monotonic()
+    if now < _bilidyndetail_empty_until:
+        return True
     async with grpc_sql_helper.async_session() as session:
-        known = await session.execute(
-            select(Lotdata.lottery_id)
-            .where(
-                Lotdata.business_type == business_type,
-                Lotdata.business_id == business_id,
+        if business_type != 2:
+            known = await session.execute(
+                select(Lotdata.lottery_id)
+                .where(
+                    Lotdata.business_type == business_type,
+                    Lotdata.business_id == business_id,
+                )
+                .limit(1)
             )
-            .limit(1)
-        )
-        if known.scalar_one_or_none() is not None:
-            return True
+            if known.scalar_one_or_none() is not None:
+                return True
         bid = str(business_id)
         row = await session.execute(
             select(Bilidyndetail.dynData)
@@ -240,8 +259,23 @@ async def _has_lottery_feature(business_type: int, business_id: int) -> bool:
             .limit(1)
         )
         raw = row.scalar_one_or_none()
-    if not raw:
-        return False
+        if not raw:
+            # 区分「表整体为空（冷归档）」与「表有数据但该 id 尚无详情」
+            any_row = await session.execute(select(Bilidyndetail.rid).limit(1))
+            if any_row.scalar_one_or_none() is None:
+                _bilidyndetail_empty_until = now + _BILIDYNDETAIL_EMPTY_CACHE_SECONDS
+                if now >= _bilidyndetail_empty_warn_until:
+                    _bilidyndetail_empty_warn_until = (
+                        now + _BILIDYNDETAIL_EMPTY_WARN_SECONDS
+                    )
+                    myfastapi_logger.warning(
+                        f"event=bapi_lottery_prefilter action=empty_dyn_detail "
+                        f"Bilidyndetail 表为空，预筛临时放行（{int(_BILIDYNDETAIL_EMPTY_CACHE_SECONDS)}s）"
+                        f"：business_type={business_type} business_id={business_id}"
+                    )
+                return True
+            _bilidyndetail_empty_until = 0.0
+            return False
     try:
         detail = json.loads(raw) if isinstance(raw, str) else raw
     except (TypeError, ValueError):
@@ -270,7 +304,72 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
     # 历史语义：传入的是「上一轮游标」，本轮从 +1 开始，不重复产出 seed
     include_seed_in_key_params = False
 
+    async def _get_known_head(self) -> int:
+        """本轮开始前的已知水位（Lotdata / 失败任务表 / 动态详情 rid 最大 id）。"""
+        try:
+            async with grpc_sql_helper.async_session() as session:
+                lot_max = await session.execute(
+                    select(func.max(Lotdata.business_id)).where(
+                        Lotdata.business_type == self.__business_type
+                    )
+                )
+                task_max = await session.execute(
+                    select(func.max(CrawlFailedTask.business_id)).where(
+                        CrawlFailedTask.task_type == self.retry_task_type
+                    )
+                )
+                lot_value = lot_max.scalar()
+                task_value = task_max.scalar()
+                dyn_value = None
+                if self.__business_type == 2:
+                    dyn_row = await session.execute(
+                        select(func.max(Bilidyndetail.rid_int))
+                    )
+                    dyn_value = dyn_row.scalar()
+        except Exception as e:
+            self.log.warning(f"获取抽奖 BAPI 已知水位失败，本轮不启用追平停止：{e}")
+            return 0
+        candidates = [
+            int(value)
+            for value in (lot_value, task_value, dyn_value)
+            if value is not None and int(value) > 0
+        ]
+        return max(candidates, default=0)
+
+    async def key_params_gen(
+        self, params: BusinessParams | None
+    ) -> AsyncGenerator[BusinessParams, None]:
+        """从游标逐条 +1 生成；记录扫描位供 is_stop 判断是否追平已知头部。"""
+        if params is None:
+            return
+        current = self.business_id_of(params)
+        if current is None:
+            return
+        while True:
+            current += 1
+            self._generated_business_id = current
+            yield self.make_params(current)
+
     async def is_stop(self) -> bool:
+        """停止生成新任务。
+
+        除「近期命中 N 次」外，再加一道追平水位判据：扫描位已越过本轮开始前
+        查到的已知头部，且之后连续 ``_catch_up_buffer`` 个 id 都没有命中，
+        说明已追平真实头部，主动结束本轮（不再空扫到轮次截止）。
+        """
+        if (
+            self._known_head > 0
+            and self._generated_business_id > self._known_head
+            and self._generated_business_id
+            - max(self._known_head, self._last_hit_business_id)
+            > self._catch_up_buffer
+        ):
+            self.log.warning(
+                f"扫描位 {self._generated_business_id} 已越过已知水位 "
+                f"{self._known_head} 并连续 {self._catch_up_buffer} 个 id 无命中，"
+                "判定已追平头部，停止生成新任务。"
+            )
+            return True
         return self._cur_stop_times >= self.__max_stop_times
 
     def make_params(self, business_id: int) -> BusinessParams:
@@ -319,6 +418,11 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
         self.min_reserve_sep_ts = 8 * 3600  # 最小的间隔时间
         self.min_dyn_sep_ts = 12 * 3600
         self.__max_stop_times = 5  # 遇到超过时间的次数
+        # 追平已知头部后连续多少个 id 无命中即停止本轮
+        self._catch_up_buffer = 1000
+        self._known_head = 0
+        self._generated_business_id = 0
+        self._last_hit_business_id = 0
         self.redis_helper = RedisHelper()
         # True = 不推进游标（补数脚本重跑历史 id 时用，见 freeze_cursor）
         self._cursor_frozen = False
@@ -376,15 +480,15 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
     async def pipeline(
         self, business_type: BusinessType, business_id: BusinessIdType
     ) -> WorkerStatus:
-        # 闸门 1：连续 null 退避 / 全局 QPS 上限
+        # 闸门 1：动态详情抽奖特征预筛（无抽奖特征的 id 不再打 BAPI，也不占 QPS 配额）
+        if not await _has_lottery_feature(business_type, business_id):
+            bapi_lottery_guard.record_prefilter_skip()
+            return WorkerStatus.nullData
+        # 闸门 2：连续 null 退避 / 全局 QPS 上限（只约束真实 BAPI 调用）
         if not await bapi_lottery_guard.acquire():
             self.log.debug(
                 f"BAPI 限流/退避跳过：params 【{business_type},{business_id}】"
             )
-            return WorkerStatus.nullData
-        # 闸门 2：动态详情抽奖特征预筛（无抽奖特征的 id 不再打 BAPI）
-        if not await _has_lottery_feature(business_type, business_id):
-            bapi_lottery_guard.record_prefilter_skip()
             return WorkerStatus.nullData
         try:
             resp_dict = await get_lot_notice(business_type, business_id)
@@ -396,6 +500,9 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
             )
             if data := resp_dict.get("data"):
                 bapi_lottery_guard.record_hit()
+                self._last_hit_business_id = max(
+                    self._last_hit_business_id, business_id
+                )
                 await BiliLotDataPublisher.pub_upsert_official_reserve_charge_lot(
                     da=data, extra_routing_key=self.crawler_name
                 )
@@ -420,6 +527,15 @@ class LotteryApiRobot(IncrementalIdCrawler[BusinessParams]):
 
     async def main(self):
         try:
+            # 每轮重置停止计数与本轮结束判据状态，避免上一轮的计数让本轮 0 条空跑
+            self._cur_stop_times = 0
+            self._generated_business_id = 0
+            self._last_hit_business_id = 0
+            self._known_head = await self._get_known_head()
+            self.log.info(
+                f"抽奖 BAPI 本轮开始：business_type={self.__business_type} "
+                f"known_head={self._known_head}"
+            )
             # 先取「上一轮没写成功」的 business_id：它们在任务生成器之前入队，
             # 不依赖 Redis 游标位置（游标只在它之前没有 pending 时才会推进）
             retry_params = await self.load_retry_params()
