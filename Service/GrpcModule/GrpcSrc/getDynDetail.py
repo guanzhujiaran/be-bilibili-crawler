@@ -26,6 +26,9 @@ from Service.GrpcModule.GrpcSrc.DynObjectClass import dynAllDetail
 from Service.GrpcModule.GrpcSrc.SQLObject.DynDetailSqlHelperMysqlVer import (
     grpc_sql_helper,
 )
+from Service.GetOthersLotDyn.Sql.sql_helper import (
+    SqlHelper as OtherLotSqlHelper,
+)
 from Service.opus新版官方抽奖.Model.BaseLotModel import BaseSuccCounter, BaseStopCounter
 from Service.opus新版官方抽奖.预约抽奖.db.sqlHelper import bili_reserve_sqlhelper
 from Utils.通用.Common import sem_gen, asyncio_gather
@@ -74,9 +77,16 @@ _CURSOR_SOURCE_BACKFILL = "backfill"
 #: 每处理多少条 rid 或间隔多少秒把游标落盘一次（两个条件任一满足即写）
 _CURSOR_PERSIST_EVERY_RIDS = 200
 _CURSOR_PERSIST_INTERVAL_SECONDS = 30.0
+#: 最新动态水位刷新间隔：避免每扫一条 rid 就查一次库 / 反查 gRPC
+_WATERMARK_REFRESH_INTERVAL_SECONDS = 300.0
+_WATERMARK_REFRESH_EVERY_RIDS = 5000
+#: 单次解析最多用 gRPC 反查多少个候选（避免风控期逐个重试拖慢启动）
+_WATERMARK_GRPC_REVERSE_MAX_ATTEMPTS = 2
+#: 水位解析失败的告警聚合（故障期避免每轮刷 WARNING）
+_watermark_resolve_fail_agg = LogAggregator(interval=3600.0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DynDetailCursor:
     """持久化扫描游标（值对象）。
 
@@ -89,6 +99,21 @@ class DynDetailCursor:
     rid: int
     updated_at: int
     source: str = _CURSOR_SOURCE_CURSOR
+
+
+@dataclass(frozen=True, slots=True)
+class DynDetailWatermark:
+    """GET_DYN「追平最新动态」的水位值对象。
+
+    Attributes:
+        rid: 最新抽奖动态对应的 rid（扫描游标 > 该值即视为追平）。
+        pub_time: 最新动态的发布时间（秒级 int，0 = 未知）。
+        dynamic_id: 最新动态 id（0 = 未知）。
+    """
+
+    rid: int
+    pub_time: int = 0
+    dynamic_id: int = 0
 
 
 class StopCounter(BaseStopCounter):
@@ -127,13 +152,26 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
     _cursor_pending_rid: int = 0
     _cursor_pending_count: int = 0
     _cursor_last_persist_monotonic: float = 0.0
+    # 追平状态（类属性兜底，兼容不走 __init__ 的单测对象）
+    OtherLotSqlhelper = None
+    _latest_watermark_rid: int = 0
+    _latest_watermark_pub_time: int = 0
+    _latest_watermark_dynamic_id: int = 0
+    _scan_cursor_rid: int = 0
+    _watermark_last_refresh_mono: float = 0.0
+    _watermark_scan_since_refresh: int = 0
+    # 本轮水位是否已成功解析（类属性 True 兼容直接构造的单测对象；__init__/main 会复位）
+    _watermark_round_valid: bool = True
 
     def make_params(self, business_id: int) -> DynDetailParams:
         return DynDetailParams(rid=business_id)
 
     async def key_params_gen(self, params: DynDetailParams):
-        """按 rid 递增生成任务，并把「下一条待扫描 rid」节流落盘。
+        """按 rid 递增生成任务，追平最新动态水位后正常退出。
 
+        退出条件：当前待扫描 rid > 本轮/刷新得到的最新动态水位 rid（``caught up``）。
+        扫描期间按时间 / rid 数周期刷新水位（出口恢复后新动态不断出现时也会持续
+        向前推进，直到追平最新）；水位未知时继续扫描，不提前退出（不丢失待扫区间）。
         游标在任务被消费方（run → 入队）接收后推进到 ``rid + 1``：
         失败 / 未完成任务仍由 ``crawl_failed_task``（worker 失败写回、
         残留队列恢复）兜底，因此游标前进不会丢失任务（至少一次）。
@@ -141,11 +179,35 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
         current = self.business_id_of(params)
         if current is None:
             return
+        self._scan_cursor_rid = int(current)
+        self._watermark_scan_since_refresh = 0
         try:
             while True:
+                target_rid = (
+                    int(getattr(self, "_latest_watermark_rid", 0) or 0)
+                    if bool(getattr(self, "_watermark_round_valid", True))
+                    else 0
+                )
+                if target_rid > 0 and current > target_rid:
+                    self.log.info(
+                        self.format_log(
+                            "event=get_dyn_caught_up 已追平最新动态水位，本轮正常退出："
+                            f"cursor_rid={current} watermark_rid={target_rid} "
+                            "watermark_pub_time="
+                            f"{int(getattr(self, '_latest_watermark_pub_time', 0) or 0)}"
+                        )
+                    )
+                    break
                 yield self.make_params(current)
                 current += 1
+                self._scan_cursor_rid = current
                 self._note_scan_progress(current)
+                # 游标推进是进度评估点的进展信号（即使出口受限推进缓慢也不被误判卡死）
+                self.note_round_progress(desc=f"cursor_rid={current}")
+                self._watermark_scan_since_refresh += 1
+                if self._should_refresh_watermark(target_rid):
+                    await self._maybe_refresh_watermark()
+                    self._watermark_scan_since_refresh = 0
         finally:
             self._flush_cursor_progress()
 
@@ -177,6 +239,14 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
         self._cursor_pending_rid = 0
         self._cursor_pending_count = 0
         self._cursor_last_persist_monotonic = 0.0
+        self.OtherLotSqlhelper = OtherLotSqlHelper
+        self._latest_watermark_rid = 0
+        self._latest_watermark_pub_time = 0
+        self._latest_watermark_dynamic_id = 0
+        self._scan_cursor_rid = 0
+        self._watermark_last_refresh_mono = 0.0
+        self._watermark_scan_since_refresh = 0
+        self._watermark_round_valid = False
         # 配置（logger / 超时 / 重试 / 插件等）统一由 DynDetailScrapyConfig 控制
         super().__init__()
 
@@ -196,6 +266,10 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
         return WorkerStatus.complete
 
     async def is_stop(self) -> bool:
+        # 水位已知时，退出条件只由 key_params_gen 的「追平最新水位」控制；
+        # 旧的「连续 30 条近 2h 动态」停止条件可能在水位前提前截断扫描。
+        if self.latest_watermark_rid > 0:
+            return False
         return self.stop_counter.stop_flag
 
     @property
@@ -773,6 +847,176 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
                 continue
         return None
 
+    # region 最新动态水位 / 追平判定
+
+    @property
+    def scan_cursor_rid(self) -> int:
+        """当前扫描游标（下一条待扫描 rid，状态接口用）。"""
+        for attr in ("_scan_cursor_rid", "_cursor_pending_rid", "_cursor_last_persisted_rid"):
+            value = int(getattr(self, attr, 0) or 0)
+            if value > 0:
+                return value
+        return 0
+
+    @property
+    def latest_watermark_rid(self) -> int:
+        """最新动态水位 rid（0 = 尚未解析到）。"""
+        return int(getattr(self, "_latest_watermark_rid", 0) or 0)
+
+    @property
+    def latest_watermark_pub_time(self) -> int:
+        """最新动态水位发布时间（秒级 int，0 = 未知）。"""
+        return int(getattr(self, "_latest_watermark_pub_time", 0) or 0)
+
+    @property
+    def is_caught_up(self) -> bool:
+        """扫描游标是否已追平最新动态水位（水位未知时视为未追平）。"""
+        if not bool(getattr(self, "_watermark_round_valid", True)):
+            return False
+        watermark_rid = self.latest_watermark_rid
+        if watermark_rid <= 0:
+            return False
+        return self.scan_cursor_rid > watermark_rid
+
+    def _round_can_wind_down(self) -> bool:
+        """GET_DYN 未追平最新水位前，即使误开时间截止也不收尾。"""
+        return self.is_caught_up
+
+    def _remember_watermark(self, watermark: DynDetailWatermark) -> None:
+        """记录水位（只增不减，避免偶发旧数据让目标回退）。"""
+        if int(watermark.rid) > int(getattr(self, "_latest_watermark_rid", 0) or 0):
+            self._latest_watermark_rid = int(watermark.rid)
+        if int(watermark.pub_time) > int(
+            getattr(self, "_latest_watermark_pub_time", 0) or 0
+        ):
+            self._latest_watermark_pub_time = int(watermark.pub_time)
+        if int(watermark.dynamic_id) > 0:
+            self._latest_watermark_dynamic_id = int(watermark.dynamic_id)
+        self._watermark_last_refresh_mono = time.monotonic()
+        self._watermark_round_valid = True
+
+    async def _reverse_dynamic_id_to_rid(self, dynamic_id: int) -> int:
+        """通过 gRPC 动态详情反查 ``extend.businessId``（即 rid）；失败返回 0。"""
+        try:
+            resp = await self.BiliGrpc.grpc_get_dynamic_detail_by_dynamic_id(
+                dynamic_id=dynamic_id
+            )
+        except Exception as e:  # noqa: BLE001 反查失败只降级，不阻断本轮扫描
+            self.log.warning(f"最新动态 {dynamic_id} 反查 rid 失败：{e!r}")
+            return 0
+        item = resp.get("item") if isinstance(resp, dict) else None
+        rid = ((item or {}).get("extend") or {}).get("businessId")
+        try:
+            return int(rid) if rid else 0
+        except (TypeError, ValueError):
+            return 0
+
+    async def _resolve_latest_watermark(self) -> DynDetailWatermark | None:
+        """解析最新动态水位：``t_lotdyninfo`` 最新 pubTime → 动态 id → rid。
+
+        优先级：
+        1. ``t_lotdyninfo`` 按 ``pubTime DESC`` 取最新若干条，优先用 ``t_riddynid``
+           的 dynamic_id→rid 映射（不依赖 gRPC 出口）；
+        2. 映射缺失时用 gRPC 按 dynamic_id 反查 ``extend.businessId``；
+        3. 全部失败 / 查询异常时状态字段保留上次成功水位（仅观测，不用于本轮
+           追平判定），打聚合 WARNING 后返回 None（调用方继续扫描，不提前退出）。
+        """
+        cached_rid = int(getattr(self, "_latest_watermark_rid", 0) or 0)
+        helper = getattr(self, "OtherLotSqlhelper", None)
+        if helper is None:
+            return None
+        self._watermark_last_refresh_mono = time.monotonic()
+        candidates = ()
+        try:
+            candidates = await helper.get_latest_lot_dyn_candidates()
+        except Exception as e:  # noqa: BLE001 读库失败按水位未知处理，不影响扫描
+            self._log_watermark_resolve_failure(
+                f"读取 t_lotdyninfo 最新动态水位失败：{e!r}"
+            )
+        grpc_attempts = 0
+        for cand in candidates or ():
+            rid = int(getattr(cand, "rid", 0) or 0)
+            if rid <= 0:
+                dynamic_id = int(getattr(cand, "dynamic_id", 0) or 0)
+                if dynamic_id <= 0:
+                    continue
+                if grpc_attempts >= _WATERMARK_GRPC_REVERSE_MAX_ATTEMPTS:
+                    break
+                grpc_attempts += 1
+                rid = await self._reverse_dynamic_id_to_rid(dynamic_id)
+            if rid <= 0:
+                continue
+            watermark = DynDetailWatermark(
+                rid=rid,
+                pub_time=int(getattr(cand, "pub_time", 0) or 0),
+                dynamic_id=int(getattr(cand, "dynamic_id", 0) or 0),
+            )
+            self._remember_watermark(watermark)
+            return watermark
+        # 解析失败：不返回旧缓存作为「已追平」依据，避免陈旧水位让本轮直接退出；
+        # 旧水位仍保留在状态字段供观测，key_params_gen 按「水位未知」继续扫描。
+        self._log_watermark_resolve_failure(
+            "未能解析最新动态水位（t_lotdyninfo 无候选或反查 rid 失败），"
+            "本轮继续扫描但暂不判定追平"
+            + (f"（上次水位 rid={cached_rid}，仅供参考）" if cached_rid > 0 else "")
+        )
+        return None
+
+    def _log_watermark_resolve_failure(self, message: str) -> None:
+        decision = _watermark_resolve_fail_agg.hit("latest_watermark")
+        if decision.allowed:
+            self.log.warning(self.format_log(message))
+        else:
+            self.log.debug(self.format_log(f"{message}（日志已聚合）"))
+
+    def _should_refresh_watermark(self, target_rid: int) -> bool:
+        """是否到刷新水位的时机（无 helper 时禁用，避免测试/离线场景空转）。"""
+        if getattr(self, "OtherLotSqlhelper", None) is None:
+            return False
+        if int(self._watermark_scan_since_refresh) >= _WATERMARK_REFRESH_EVERY_RIDS:
+            return True
+        last = float(getattr(self, "_watermark_last_refresh_mono", 0.0) or 0.0)
+        if last <= 0:
+            return int(target_rid) <= 0
+        return time.monotonic() - last >= _WATERMARK_REFRESH_INTERVAL_SECONDS
+
+    async def _maybe_refresh_watermark(self) -> int:
+        """刷新水位（失败保留旧值），返回当前生效的水位 rid。"""
+        if getattr(self, "OtherLotSqlhelper", None) is not None:
+            await self._resolve_latest_watermark()
+        return int(getattr(self, "_latest_watermark_rid", 0) or 0)
+
+    async def _current_scan_cursor_rid(self) -> int | None:
+        """读取当前扫描游标（持久化游标优先，否则库内断点）。"""
+        cursor = self._load_persisted_cursor()
+        if cursor is not None:
+            return int(cursor.rid)
+        try:
+            breakpoint = await self.Sqlhelper.get_latest_rid_breakpoint()
+        except Exception as e:  # noqa: BLE001 读不到断点时按未知处理
+            self.log.warning(f"读取当前扫描游标失败：{e!r}")
+            return None
+        rid = getattr(breakpoint, "rid", None)
+        try:
+            return int(rid) if rid is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    async def needs_catchup_round(self) -> bool:
+        """调度层 / 补跑 sweep 判断：扫描游标是否仍落后于最新动态水位。
+
+        水位解析失败时返回 False（不盲目放行），由主轮 cron 或下次解析成功后再追平。
+        """
+        cursor_rid = await self._current_scan_cursor_rid()
+        if cursor_rid is None:
+            return False
+        watermark = await self._resolve_latest_watermark()
+        if watermark is None:
+            return False
+        return int(cursor_rid) <= int(watermark.rid)
+
+    # endregion
+
     async def _resolve_latest_rid(self) -> int | None:
         """确定本轮动态详情爬取的起始 rid。
 
@@ -910,6 +1154,11 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
                 self.log.info("重新获取有lot_id，但是lotdata没存进去的抽奖！")
                 task2 = asyncio.create_task(self.get_lost_lottery_notice())
                 task_list.append(task2)
+            self._scan_cursor_rid = int(latest_rid)
+            # 解析最新动态水位：主轮扫描追平该水位后由 key_params_gen 正常退出。
+            # 出口风控期可能拿不到水位，此时本轮继续按无限扫描推进（不提前退出）。
+            self._watermark_round_valid = False
+            await self._resolve_latest_watermark()
             self.stop_counter = StopCounter()
             self.succ_counter = SuccCounter()
             self.succ_counter.is_running = True
@@ -920,7 +1169,16 @@ class DynDetailScrapy(IncrementalIdCrawler[DynDetailParams]):
             )
             task_list.append(task3)
             await asyncio_gather(*task_list, log=self.log)
-            self.log.error("爬取动态任务全部完成！")
+            if self.is_caught_up:
+                self.log.info(
+                    self.format_log(
+                        "event=get_dyn_round_caught_up 主轮已追平最新动态水位并退出："
+                        f"cursor_rid={self.scan_cursor_rid} "
+                        f"watermark_rid={self.latest_watermark_rid} "
+                        f"watermark_pub_time={self.latest_watermark_pub_time}"
+                    )
+                )
+            self.log.info("爬取动态任务全部完成！")
             # 抽奖信息导出不再跟在爬取任务尾部做：它属于「每日 dyn_backup」的一环，
             # 由 DYN_DETAIL_DATABASE_CLEANER 定时任务统一产出 csv.gz
             # （见 scripts/database/clean_backup_outdated_dynamic/cleaner.py）。

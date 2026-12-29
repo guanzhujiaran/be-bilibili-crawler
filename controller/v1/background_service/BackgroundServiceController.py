@@ -44,9 +44,9 @@ _control_tasks: set[asyncio.Task] = set()
 def _run_scheduler_now(scheduler: BaseScheduler) -> None:
     """控制面异步触发一轮执行：不阻塞接口返回。
 
-    ``run_now(force=True)`` 会绕过 ``is_need_to_execute`` 间隔节流，
-    并在 ``run()`` 里先 cancel 正在跑的旧任务再开新任务。
-    异常已由 ``run()`` 的推送装饰器记录 / 告警，这里只兜底留一条 WARNING。
+    ``run_now(force=True)`` 会绕过 ``is_need_to_execute`` 间隔节流；
+    若旧轮仍在运行，会先请求优雅收尾（队列 + 延迟重入队写回 pending）再开新轮，
+    不再硬 cancel。异常已由 ``run()`` 的推送装饰器记录 / 告警，这里只兜底留一条 WARNING。
     """
     task = asyncio.create_task(scheduler.run_now(force=True))
     _control_tasks.add(task)
@@ -214,9 +214,9 @@ async def restart_background_service(background_service_name: BackgroundServiceN
     """
     重启指定的后台爬虫服务
 
-    语义是「杀旧开新并立即强制跑一轮」：先移除旧排期，再由 run_now(force=True)
-    cancel 正在跑的旧任务并立即重跑，绕过 is_need_to_execute 的间隔节流；
-    稍后重新排到 cron 的下一次触发时间。
+    语义是「优雅收尾旧轮后立即强制跑一轮」：先移除旧排期，再由 run_now(force=True)
+    请求旧轮协作式优雅收尾（队列 + 延迟重入队写回 pending，超时才兜底落盘后取消），
+    然后立即重跑并绕过 is_need_to_execute 的间隔节流；稍后重新排到 cron 的下一次触发时间。
     :param background_service_name: 服务名称枚举，必须是 BackgroundServiceName 枚举值
     :return: 操作结果
     """
@@ -243,7 +243,7 @@ async def restart_background_service(background_service_name: BackgroundServiceN
             code=0,
             msg=(
                 f"成功重启服务 {background_service_name.value}："
-                f"已强制触发一轮执行（旧任务会被终止后重跑，绕过间隔节流），"
+                f"已强制触发一轮执行（旧任务会先优雅收尾落盘后重跑，绕过间隔节流），"
                 f"下次定时触发 {next_fire:%Y-%m-%d %H:%M:%S}"
             ),
         )

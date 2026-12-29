@@ -433,6 +433,66 @@ class StatsPlugin(CrawlerPlugin[ParamsType]):
 
     @computed_field
     @property
+    def is_caught_up(self) -> bool:
+        """是否已追平最新动态水位（仅追平型爬虫有意义，其余默认 False）"""
+        return bool(getattr(self.crawler, "is_caught_up", False))
+
+    @computed_field
+    @property
+    def scan_cursor_rid(self) -> int:
+        """当前扫描游标（下一条待扫描 rid；0 = 未设置 / 不适用）"""
+        return int(getattr(self.crawler, "scan_cursor_rid", 0) or 0)
+
+    @computed_field
+    @property
+    def latest_watermark_rid(self) -> int:
+        """最新动态水位 rid（0 = 尚未解析 / 不适用）"""
+        return int(getattr(self.crawler, "latest_watermark_rid", 0) or 0)
+
+    @computed_field
+    @property
+    def latest_watermark_pub_time(self) -> int:
+        """最新动态水位发布时间（秒级 int 时间戳，0 = 未知 / 不适用）"""
+        return int(getattr(self.crawler, "latest_watermark_pub_time", 0) or 0)
+
+    @computed_field
+    @property
+    def round_decision(self) -> str:
+        """调度触发对当前轮的最新决策（continue_running / graceful_restart）"""
+        return str(getattr(self.crawler, "round_decision", "") or "")
+
+    @computed_field
+    @property
+    def round_decision_reason(self) -> str:
+        """最新调度决策原因（healthy_progress / caught_up_normal_exit / no_progress 等）"""
+        return str(getattr(self.crawler, "round_decision_reason", "") or "")
+
+    @computed_field
+    @property
+    def round_decision_ts(self) -> int:
+        """最新调度决策时间（秒级 int 时间戳，0 = 尚未决策）"""
+        return int(getattr(self.crawler, "round_decision_ts", 0) or 0)
+
+    @computed_field
+    @property
+    def round_progress_seq(self) -> int:
+        """本轮任意可观测进展序号"""
+        return int(getattr(self.crawler, "_round_progress_seq", 0) or 0)
+
+    @computed_field
+    @property
+    def round_last_progress_ts(self) -> int:
+        """最近一次任意可观测进展时间（秒级 int 时间戳，0 = 未知）"""
+        return int(getattr(self.crawler, "_round_last_progress_ts", 0) or 0)
+
+    @computed_field
+    @property
+    def round_last_content_ts(self) -> int:
+        """最近一次内容成功进展时间（秒级 int 时间戳，0 = 本轮无成功）"""
+        return int(getattr(self.crawler, "_round_last_content_ts", 0) or 0)
+
+    @computed_field
+    @property
     def last_update_time(self) -> float:
         """最后一次任务完成的时间戳 (Unix timestamp)"""
         return self._last_update_time

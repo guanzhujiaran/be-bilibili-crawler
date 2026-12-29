@@ -163,6 +163,21 @@ class CrawlerConfig(BaseModel):
         default=5, description="失败汇总推送里附带最近多少个失败业务 id"
     )
 
+    # ===== 轮次收尾 =====
+    # 默认不按时间硬收尾：轮次由各爬虫的业务退出条件结束（如 GET_DYN 追平最新水位）。
+    # 需要时间护栏的爬虫显式开启 round_deadline_enabled，再按
+    # ``round_interval_seconds * round_deadline_ratio`` 收尾。
+    round_deadline_enabled: bool = Field(
+        default=False,
+        description="是否启用按 round_interval_seconds * round_deadline_ratio 的硬收尾",
+    )
+    # 超长轮次软告警阈值（秒）：只打 WARNING 观测失控时长，不停止/不收尾；
+    # 0 = 跟随 2 * round_interval_seconds。
+    round_soft_alert_seconds: float = Field(
+        default=0.0,
+        description="轮次运行超过该秒数打软告警（不强制收尾）；0=跟随 2*interval",
+    )
+
     # 日志对象（由 Config 集中管理；运行时可用对应环境变量覆盖其子字段前的 logger 选择）
     logger: Any = myfastapi_logger
     # 插件声明列表：每个元素为 PluginConfig(plugin_name, plugin_cls)，

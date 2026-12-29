@@ -3,6 +3,7 @@ import ast
 import asyncio
 import json
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Sequence, Optional, Tuple
 
@@ -40,6 +41,21 @@ from Service.GetOthersLotDyn.Sql.models import (
 from Utils.通用.Common import log_sql_retry_wrapper
 from Utils.redisTool.RedisManager import RedisManagerBase
 from dao.base.sqlHelperBase import SqlHelperBase
+
+
+@dataclass(frozen=True, slots=True)
+class LatestLotDynamic:
+    """``t_lotdyninfo`` 中按最新发布时间取到的一条动态。
+
+    Attributes:
+        dynamic_id: 动态 id（``t_lotdyninfo.dynId``）。
+        pub_time: 发布时间（秒级 int 时间戳，0 = 未知）。
+        rid: ``t_riddynid`` 映射到的 rid；无映射时为 0，需要调用方反查。
+    """
+
+    dynamic_id: int
+    pub_time: int = 0
+    rid: int = 0
 
 
 class TargetUserItem(BaseModel):
@@ -183,6 +199,58 @@ class __SqlHelper(SqlHelperBase):
             mysql_db_url = CONFIG.database.MYSQL.get_other_lot_URI
         super().__init__(mysql_db_url=mysql_db_url)
         self.add_dyn_info_lock = asyncio.Lock()
+
+    @log_sql_retry_wrapper()
+    async def get_latest_lot_dyn_candidates(
+        self, limit: int = 5
+    ) -> tuple[LatestLotDynamic, ...]:
+        """取 ``t_lotdyninfo`` 最新发布时间的若干条动态，并附带 rid 映射。
+
+        排序按 ``pubTime DESC, dynId DESC``；同时查 ``t_riddynid`` 做 dynamic_id→rid
+        映射（无映射的条目 rid=0，由调用方回退 gRPC 反查）。全部转成值对象返回，
+        不泄漏 ORM 实体。
+        """
+        limit = max(1, int(limit))
+        async with self.async_session() as session:
+            stmt = (
+                select(TLotdyninfo.dynId, TLotdyninfo.pubTime)
+                .where(TLotdyninfo.dynId > 0)
+                .order_by(TLotdyninfo.pubTime.desc(), TLotdyninfo.dynId.desc())
+                .limit(limit)
+            )
+            rows = (await session.execute(stmt)).all()
+            if not rows:
+                return ()
+            dyn_ids = [int(row[0]) for row in rows if row[0] is not None]
+            rid_map: dict[int, int] = {}
+            if dyn_ids:
+                map_rows = (
+                    await session.execute(
+                        select(TRiddynid.dynamic_id, TRiddynid.rid).where(
+                            TRiddynid.dynamic_id.in_(dyn_ids)
+                        )
+                    )
+                ).all()
+                for dynamic_id, rid in map_rows:
+                    if dynamic_id is not None and rid is not None:
+                        rid_map[int(dynamic_id)] = int(rid)
+        candidates: list[LatestLotDynamic] = []
+        for dynamic_id, pub_time in rows:
+            if dynamic_id is None:
+                continue
+            if isinstance(pub_time, datetime):
+                pub_ts = int(pub_time.timestamp())
+            else:
+                pub_ts = int(pub_time or 0)
+            did = int(dynamic_id)
+            candidates.append(
+                LatestLotDynamic(
+                    dynamic_id=did,
+                    pub_time=pub_ts,
+                    rid=rid_map.get(did, 0),
+                )
+            )
+        return tuple(candidates)
 
     @log_sql_retry_wrapper()
     async def getDynIdByRidType(self, rid: int, dynamic_type: int) -> int | None:

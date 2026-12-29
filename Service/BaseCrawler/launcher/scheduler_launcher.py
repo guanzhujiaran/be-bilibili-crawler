@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import inspect
 import random
 import time
 from datetime import datetime, timedelta
@@ -11,6 +12,13 @@ from Models.base.custom_pydantic import CustomBaseModelHashable, CustomBaseModel
 from Service.BaseCrawler.CrawlerType import UnlimitedCrawler
 from Service.BaseCrawler.config import CrawlerConfig
 from Service.BaseCrawler.model.base import ParamsType, WorkerStatus
+from Service.BaseCrawler.round_lifecycle import (
+    CrawlerRoundProgress,
+    RoundDecision,
+    RoundDecisionAction,
+    RoundStuckPolicy,
+    evaluate_running_round,
+)
 from Utils.通用.Common import GLOBAL_SCHEDULER
 from Utils.通用.Tool import format_duration
 from Utils.推送 import push_switch
@@ -267,6 +275,10 @@ class BaseScheduler:
     ):
         self.func = func
         self.crawler_asyncio_task = None
+        # 最近一次调度评估点对运行中旧轮的决策（供状态接口 / 排查观测）
+        self.last_round_decision: str = ""
+        self.last_round_decision_reason: str = ""
+        self.last_round_decision_ts: int = 0
         # 首次触发（启动抖动窗内的补跑 / cron 首跑）单独留痕，便于在 WARNING 日志里
         # 证明「补跑被 is_need_to_execute 节流跳过」而不是没跑起来
         self._first_fire = True
@@ -379,12 +391,214 @@ class BaseScheduler:
         task = self.crawler_asyncio_task
         return task is not None and not task.done()
 
+    async def crawler_needs_catchup(self) -> bool:
+        """爬虫是否仍未追平最新水位（由爬虫可选实现 ``needs_catchup_round()``）。
+
+        追平型爬虫（如 GET_DYN）在未追平时不能被日级间隔节流 / 短间隔跳过挡住：
+        调度入口据此放行，等到扫描追平后主轮会按自身业务条件正常退出。
+        没有该钩子的爬虫一律返回 False，保持原有节流语义。
+        """
+        crawler = getattr(self, "crawler", None)
+        if crawler is None:
+            return False
+        hook = getattr(crawler, "needs_catchup_round", None)
+        if not callable(hook):
+            return False
+        try:
+            result = hook()
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        except Exception as e:  # noqa: BLE001 判定失败按「不需要追平」处理，避免误放行
+            self.logger.warning(
+                f"[{self.exec_info.info.crawler_name}] 检查爬虫是否追平失败，"
+                f"按不需要追平处理：{e!r}"
+            )
+            return False
+
+    def _stuck_policy(self) -> RoundStuckPolicy:
+        """当前卡死判定阈值（全部来自 CONFIG.crawler_runtime，env 可覆盖）。"""
+        return RoundStuckPolicy.from_runtime(CONFIG.crawler_runtime)
+
+    async def _collect_round_progress(self) -> CrawlerRoundProgress | None:
+        """采集旧轮的通用进度快照；无钩子 / 异常时返回 None（保守不重启）。"""
+        crawler = getattr(self, "crawler", None)
+        if crawler is None:
+            return None
+        snapshot_fn = getattr(crawler, "round_progress_snapshot", None)
+        if not callable(snapshot_fn):
+            return None
+        try:
+            result = snapshot_fn()
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as e:  # noqa: BLE001 进度采样失败按无钩子处理，不误杀旧轮
+            self.logger.warning(
+                f"[{self.exec_info.info.crawler_name}] 采集轮次进度失败：{e!r}"
+            )
+            return None
+        if not isinstance(result, CrawlerRoundProgress):
+            return None
+        return result
+
+    async def _evaluate_running_round(
+        self, progress: CrawlerRoundProgress | None = None
+    ) -> RoundDecision:
+        """评估运行中旧轮：健康/追平 → 继续；卡死 → 优雅收尾重开。"""
+        if progress is None:
+            progress = await self._collect_round_progress()
+        if progress is None:
+            return RoundDecision(
+                RoundDecisionAction.CONTINUE_RUNNING,
+                "progress_hook_unavailable",
+                "爬虫未提供进度快照，保守继续旧轮不重启",
+            )
+        return evaluate_running_round(progress, policy=self._stuck_policy())
+
+    def _record_round_decision(
+        self,
+        decision: RoundDecision,
+        progress: CrawlerRoundProgress | None = None,
+        *,
+        manual: bool = False,
+    ) -> None:
+        """记录并落日志：健康旧轮 continue / 卡死优雅重启（可观测）。"""
+        now = int(time.time())
+        self.last_round_decision = decision.action.value
+        self.last_round_decision_reason = decision.reason
+        self.last_round_decision_ts = now
+        crawler = getattr(self, "crawler", None)
+        record = getattr(crawler, "record_round_decision", None)
+        if callable(record):
+            try:
+                record(decision.action.value, decision.reason)
+            except Exception:  # noqa: BLE001 状态记录失败不影响调度
+                pass
+        job = self.exec_info.info.crawler_name
+        round_no = getattr(progress, "round_no", 0) if progress is not None else 0
+        if decision.should_restart:
+            event = (
+                "round_manual_graceful_restart"
+                if manual
+                else "round_stuck_graceful_restart"
+            )
+            myfastapi_logger.warning(
+                f"event={event} job={job} round_no={round_no} "
+                f"action={decision.action.value} reason={decision.reason} "
+                f"detail={decision.detail}"
+            )
+        else:
+            myfastapi_logger.warning(
+                f"event=round_continue_running job={job} round_no={round_no} "
+                f"action={decision.action.value} reason={decision.reason} "
+                f"detail={decision.detail}"
+            )
+
+    def _touch_crawler_progress(self) -> None:
+        """健康旧轮合并本次触发：刷新心跳，避免 health_status 误判 STUCK。"""
+        crawler = getattr(self, "crawler", None)
+        for plugin in getattr(crawler, "plugins", None) or []:
+            touch = getattr(plugin, "touch_progress", None)
+            if callable(touch):
+                try:
+                    touch()
+                except Exception:  # noqa: BLE001 心跳失败不影响调度
+                    pass
+
+    async def _graceful_stop_round(self, reason: str) -> None:
+        """优雅终止运行中的旧轮（队列 + 延迟重入队写回 pending），不先硬 cancel。
+
+        流程：请求协作式停止 → 等待旧轮自行收尾 → 超时才兜底落盘并强制取消。
+        正常路径旧轮 run() 会自己调用 ``_wind_down_round`` 持久化队列后正常退出。
+        """
+        task = self.crawler_asyncio_task
+        if task is None or task.done():
+            self.crawler_asyncio_task = None
+            return
+        job = self.exec_info.info.crawler_name
+        crawler = getattr(self, "crawler", None)
+        timeout = self._stuck_policy().graceful_stop_timeout_seconds
+        myfastapi_logger.warning(
+            f"event=round_graceful_stop job={job} reason={reason} timeout={timeout:.0f}s"
+        )
+        request_stop = getattr(crawler, "request_round_stop", None)
+        if callable(request_stop):
+            try:
+                request_stop(reason)
+            except Exception as e:  # noqa: BLE001 请求失败继续等待/兜底
+                self.logger.warning(
+                    f"[{job}] 申请优雅收尾失败：{e!r}"
+                )
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, timeout))
+        except asyncio.TimeoutError:
+            myfastapi_logger.warning(
+                f"event=round_graceful_stop_timeout job={job} reason={reason} "
+                f"timeout={timeout:.0f}s action=persist_then_cancel"
+            )
+            persist = getattr(crawler, "force_persist_round_leftovers", None)
+            if callable(persist):
+                try:
+                    await persist(reason)
+                except Exception as e:  # noqa: BLE001 落盘失败仍要释放旧轮
+                    self.logger.exception(
+                        f"[{job}] 强制收尾落盘失败：{e!r}"
+                    )
+            inner_round = getattr(crawler, "_round_task", None)
+            targets: list[asyncio.Task] = []
+            for candidate in (task, inner_round):
+                if (
+                    candidate is not None
+                    and candidate is not asyncio.current_task()
+                    and not candidate.done()
+                    and candidate not in targets
+                ):
+                    candidate.cancel()
+                    targets.append(candidate)
+            for candidate in targets:
+                try:
+                    await candidate
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:  # noqa: BLE001 收尾异常只记录
+                    self.logger.warning(
+                        f"[{job}] 旧轮收尾异常：{e!r}"
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 旧轮异常结束也要允许开新轮
+            self.logger.warning(f"[{job}] 旧轮优雅收尾期间异常结束：{e!r}")
+        finally:
+            # 兜底复位状态插件：即使旧轮被取消/异常结束也不残留 stuck / 假运行
+            for plugin in getattr(crawler, "plugins", None) or []:
+                reset = getattr(plugin, "reset_status", None)
+                if callable(reset):
+                    try:
+                        reset()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if self.crawler_asyncio_task is task:
+                self.crawler_asyncio_task = None
+            # 让出一次事件循环，等旧轮 done_callback 清掉 _round_task
+            await asyncio.sleep(0)
+
+    def _start_round_task(self) -> asyncio.Task:
+        """创建新一轮后台任务：先清除上一轮遗留的优雅停止请求。"""
+        crawler = getattr(self, "crawler", None)
+        clear_stop = getattr(crawler, "clear_round_stop_request", None)
+        if callable(clear_stop):
+            clear_stop()
+        self.crawler_asyncio_task = asyncio.create_task(
+            self._run_and_save_exec_time()
+        )
+        return self.crawler_asyncio_task
+
     async def run_now(self, force: bool = True) -> None:
         """控制面入口：立即触发一轮执行（供管理端 start / restart 调用）。
 
-        ``force=True`` 时绕过 ``is_need_to_execute`` 间隔节流；正在运行的旧任务
-        仍由 ``run()`` 的「杀旧开新」逻辑 cancel 后重跑。``run()`` 内部不 await
-        抓取本身（只创建后台任务），因此本方法很快返回。
+        ``force=True`` 时绕过 ``is_need_to_execute`` 间隔节流；若旧轮仍在运行，
+        走「请求优雅收尾 + 落盘 → 开新轮」路径，不再硬 cancel。``run()`` 内部
+        不 await 抓取本身（只创建后台任务），因此本方法很快返回。
         """
         await self.run(force=force)
 
@@ -415,7 +629,7 @@ class BaseScheduler:
             GLOBAL_SCHEDULER.reschedule_job(job_id=self.job_id, trigger=self.trigger)
         return next_fire
 
-    async def _skip_due_to_short_gap(self) -> bool:
+    async def _skip_due_to_short_gap(self, needs_catchup: bool | None = None) -> bool:
         """日级任务：距上一轮成功结束过短时，跳过本次 cron 触发。
 
         上一轮如果一直追到下一轮启动前几个小时才结束，下一次 cron 能爬的新数据
@@ -433,6 +647,12 @@ class BaseScheduler:
         # 只对日级 / 月级任务生效：高频 cron 的周期可能恰好等于 interval，
         # 也会走到这里，但不能把每 10 分钟一次的正常节拍当成「轮次过短」。
         if self.cron_period_seconds < _MIN_ROUND_CRON_PERIOD_SECONDS:
+            return False
+        # 未追平的爬虫（如 GET_DYN 落后最新动态水位）：不能因为上一轮刚结束就跳过，
+        # 否则会一直被顺延，永远追不上最新。
+        if needs_catchup is None:
+            needs_catchup = await self.crawler_needs_catchup()
+        if needs_catchup:
             return False
         try:
             gap = await self.exec_info.last_exec_gap_seconds()
@@ -457,9 +677,12 @@ class BaseScheduler:
     async def run(self, force: bool = False):
         """调度入口（cron 触发 / 启动补跑 / 控制面强制触发共用）。
 
-        ``force=True``（管理端 start / restart 走 ``run_now``）时绕过
-        ``is_need_to_execute`` 的间隔节流与 ``min_round_gap_seconds`` 的短间隔跳过，
-        保证「立即跑一轮」；正在运行的旧任务仍先按「杀旧开新」cancel 后再重跑。
+        调度触发是**评估点**而不是强制重启点：
+        - 旧轮仍在运行且非 force：采样进度快照，健康推进 / 已追平 → 继续当前轮
+          （打 ``event=round_continue_running``，不 cancel、不开新轮）；真正卡死才
+          优雅收尾后开新轮；
+        - ``force=True``（管理端 Restart 走 ``run_now``）：绕过间隔节流；若旧轮在跑，
+          先优雅收尾（队列 + 延迟重入队写回 pending）再开新轮，不再硬 cancel。
         """
         # 定时任务每次触发都会走到这里，属于正常调度流程，用 debug 记录即可，
         # 避免污染 CRITICAL 级别（只应保留真正的严重故障）。
@@ -469,45 +692,61 @@ class BaseScheduler:
             f"[{self.exec_info.info.crawler_name}] 定时任务被触发，正在检查是否需要执行..."
         )
 
-        # 杀旧：若上一次任务仍在运行（如卡死/超长），先强制终止，避免
-        # APScheduler 因 max_instances=1 而 skip 本次触发，导致任务永久停摆
-        if self.crawler_asyncio_task and not self.crawler_asyncio_task.done():
-            self.logger.warning(
-                f"[{self.exec_info.info.crawler_name}] 检测到上一次任务仍在运行，先终止旧任务再重新执行"
-            )
-            self.crawler_asyncio_task.cancel()
-            try:
-                await self.crawler_asyncio_task
-            except asyncio.CancelledError:
-                pass
-            # 兜底复位状态插件：cancel 传播不保证 run() 的 finally 已完整执行，
-            # 同步清掉 _is_running / running_params_set，避免 health=stuck 与假运行。
-            for plugin in getattr(getattr(self, "crawler", None), "plugins", None) or []:
-                reset = getattr(plugin, "reset_status", None)
-                if callable(reset):
-                    reset()
-            self.crawler_asyncio_task = None
-
-        if force:
-            # 控制面（管理端 start / restart）要求「立即跑一轮」，绕过间隔节流。
-            # last_attempt_time 仍由 _run_and_save_exec_time 在执行前立即推进。
-            self.logger.info(
-                f"[{self.exec_info.info.crawler_name}] 控制面强制触发，跳过间隔节流"
-            )
-            should_execute = True
-        elif is_first_fire and self.run_on_startup:
-            # 启动补跑不是 cron 的正常节拍，仍按「上次执行 / 尝试时间」节流，
-            # 避免每次重启都把刚跑过的爬虫再压一遍。
-            should_execute = await self.exec_info.is_need_to_execute()
-        elif self.cron_period_seconds < self.exec_info.info.default_interval_seconds:
-            # 高频任务（cron 周期短于节流间隔）：cron 只负责唤醒，
-            # 真正的执行节拍由 default_interval_seconds 控制。
-            should_execute = await self.exec_info.is_need_to_execute()
+        running = self.is_round_running()
+        should_execute = False
+        if running:
+            if force:
+                decision = RoundDecision(
+                    RoundDecisionAction.GRACEFUL_RESTART,
+                    "manual_force",
+                    "控制面强制触发：优雅收尾旧轮后开新轮，绕过间隔节流",
+                )
+                progress = await self._collect_round_progress()
+                self._record_round_decision(decision, progress, manual=True)
+                await self._graceful_stop_round(decision.reason)
+                should_execute = True
+            else:
+                progress = await self._collect_round_progress()
+                decision = await self._evaluate_running_round(progress)
+                self._record_round_decision(decision, progress)
+                if not decision.should_restart:
+                    # 健康旧轮继续跑，新触发合并到当前轮并刷新心跳
+                    self._touch_crawler_progress()
+                    return
+                await self._graceful_stop_round(decision.reason)
+                should_execute = True
         else:
-            # 日级 / 月级任务：cron 周期本身已 >= 节流间隔，常规触发直接执行。
-            # 但若上一轮成功结束距本次触发过短（可爬数据量不足），跳过本次，
-            # 顺延到下一次 cron（见 _skip_due_to_short_gap）。
-            should_execute = not await self._skip_due_to_short_gap()
+            needs_catchup = False if force else await self.crawler_needs_catchup()
+            if force:
+                # 控制面（管理端 start / restart）要求「立即跑一轮」，绕过间隔节流。
+                # last_attempt_time 仍由 _run_and_save_exec_time 在执行前立即推进。
+                self.logger.info(
+                    f"[{self.exec_info.info.crawler_name}] 控制面强制触发，跳过间隔节流"
+                )
+                should_execute = True
+            elif needs_catchup:
+                # 追平型爬虫尚未追平最新水位：跳过 is_need_to_execute 间隔节流与
+                # 日级短间隔跳过，立即重启一轮继续扫描；追平后主轮按业务条件正常退出。
+                self.logger.info(
+                    f"[{self.exec_info.info.crawler_name}] 尚未追平最新水位，"
+                    "跳过日级/间隔节流继续执行本轮"
+                )
+                should_execute = True
+            elif is_first_fire and self.run_on_startup:
+                # 启动补跑不是 cron 的正常节拍，仍按「上次执行 / 尝试时间」节流，
+                # 避免每次重启都把刚跑过的爬虫再压一遍。
+                should_execute = await self.exec_info.is_need_to_execute()
+            elif self.cron_period_seconds < self.exec_info.info.default_interval_seconds:
+                # 高频任务（cron 周期短于节流间隔）：cron 只负责唤醒，
+                # 真正的执行节拍由 default_interval_seconds 控制。
+                should_execute = await self.exec_info.is_need_to_execute()
+            else:
+                # 日级 / 月级任务：cron 周期本身已 >= 节流间隔，常规触发直接执行。
+                # 但若上一轮成功结束距本次触发过短（可爬数据量不足），跳过本次，
+                # 顺延到下一次 cron（见 _skip_due_to_short_gap）。
+                should_execute = not await self._skip_due_to_short_gap(
+                    needs_catchup=needs_catchup
+                )
 
         if should_execute:
             try:
@@ -515,10 +754,8 @@ class BaseScheduler:
                     f"[{self.exec_info.info.crawler_name}] 开始执行爬虫任务..."
                 )
                 # 调用异步 main 函数；不 await，立即返回，
-                # 保证下次 cron 触发时能再次进入 run() 执行杀旧开新
-                self.crawler_asyncio_task = asyncio.create_task(
-                    self._run_and_save_exec_time()
-                )
+                # 下次触发进入 run() 做进度评估（不杀旧轮，卡死才优雅收尾重开）
+                self._start_round_task()
             except Exception as e:
                 self.logger.exception(
                     f"[{self.exec_info.info.crawler_name}] 创建爬虫任务失败：{e}"
@@ -578,7 +815,7 @@ class BaseScheduler:
             )
         except asyncio.CancelledError:
             self.logger.warning(
-                f"[{self.exec_info.info.crawler_name}] 爬虫任务被终止（杀旧开新）。"
+                f"[{self.exec_info.info.crawler_name}] 爬虫任务被终止（外部中断 / 优雅收尾超时兜底）。"
             )
             # 被外部中断的一轮不是真实失败：回滚 attempt，让重启后的启动补跑仍按
             # 「上一轮真正的结束时间」判断（否则 15h 内都会被节流跳过）。
@@ -590,7 +827,7 @@ class BaseScheduler:
             await self._push_stage(
                 crawler_name,
                 "end",
-                "状态：执行被终止（检测到上一次任务仍在运行，已杀旧开新）\n"
+                "状态：执行被终止（外部中断 / 优雅收尾超时兜底）\n"
                 f"开始时间：{datetime.fromtimestamp(start_ts):%Y-%m-%d %H:%M:%S}\n"
                 f"耗时：{format_duration(time.time() - start_ts)}",
             )
@@ -657,13 +894,20 @@ class BaseScheduler:
             return False
 
     def terminate(self):
-        """
-        终止当前正在执行的任务
-        """
-        if self.crawler_asyncio_task:
-            self.crawler_asyncio_task.cancel()
-            return True
-        return False
+        """请求优雅终止当前轮次（优先协作式停止；无钩子才兜底 cancel）。"""
+        task = self.crawler_asyncio_task
+        if task is None or task.done():
+            return False
+        crawler = getattr(self, "crawler", None)
+        request_stop = getattr(crawler, "request_round_stop", None)
+        if callable(request_stop):
+            try:
+                request_stop("manual_terminate")
+                return True
+            except Exception:  # noqa: BLE001 走兜底取消
+                pass
+        task.cancel()
+        return True
 
     def start(self):
         if not GLOBAL_SCHEDULER.running:
@@ -729,8 +973,8 @@ class GenericCrawlerScheduler(BaseScheduler):
             or crawler.__class__.__name__
         )
         crawler.crawler_name = resolved_name
-        # 回填轮次间隔：CrawlerType.run() 据此设置 round_deadline，
-        # 在接近 default_interval_seconds 时优雅收尾，杜绝两轮并存。
+        # 回填名义轮次间隔：仅作为超长轮次软告警 / 显式开启 round_deadline_enabled 时
+        # 的基准；CrawlerType 默认不按时间硬收尾，轮次由业务退出条件结束。
         crawler.round_interval_seconds = default_interval_seconds
         super().__init__(
             func=self.crawler.main,

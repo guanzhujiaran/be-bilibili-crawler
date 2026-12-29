@@ -26,6 +26,7 @@ from Service.BaseCrawler.retry_queue import (
     CrawlFailedTaskDao,
     crawl_failed_task_dao,
 )
+from Service.BaseCrawler.round_lifecycle import CrawlerRoundProgress
 from Service.GrpcModule.Models.CustomRequestErrorModel import (
     GrpcRequestBudgetExhausted,
     MetadataUnavailableError,
@@ -164,6 +165,18 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
     # 类级默认值：兼容测试中经 object.__new__ 构造的爬虫实例（不跑 __init__）
     _round_entry_task: asyncio.Task | None = None
     _round_lineage_token: str | None = None
+    _round_stop_requested: bool = False
+    _round_stop_reason: str = ""
+    _round_progress_seq: int = 0
+    _round_content_seq: int = 0
+    _round_last_progress_ts: float = 0.0
+    _round_last_content_ts: float = 0.0
+    _round_consecutive_failures: int = 0
+    _round_proxy_blocked_since_mono: float = 0.0
+    _round_progress_desc: str = ""
+    round_decision: str = ""
+    round_decision_reason: str = ""
+    round_decision_ts: int = 0
 
     def _load_config(self) -> CrawlerConfig:
         """
@@ -277,18 +290,39 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         self._round_entry_task: asyncio.Task | None = None
         # 本轮谱系令牌：由 load_retry_params() 签发，随 Context 继承到 run() 任务。
         self._round_lineage_token: str | None = None
-        # 轮次截止（由调度器回填 round_interval_seconds，0 或 <=1 哨兵 = 不限制）：
-        # 接近 default_interval_seconds 时必须优雅收尾，避免与下一轮并存（GET_DYN 02:00 叠跑）。
-        # <=1 是「日级 cron 不做间隔节流」的哨兵值，不是 1 秒的轮次窗口；
-        # 此时不设截止，轮次由业务自身退出条件收尾。
-        # round_start / round_deadline 均为秒级 int 时间戳，供状态接口直接输出。
+        # 轮次护栏（由调度器回填 round_interval_seconds，0 或 <=1 哨兵 = 不限制）：
+        # 默认**不**按时间硬收尾（round_deadline_enabled=False），轮次由各爬虫的业务
+        # 退出条件结束（如 GET_DYN 追平最新动态水位）；只有显式开启时才按
+        # interval * ratio 设置 round_deadline。round_deadline / round_start 均为
+        # 秒级 int 时间戳，供状态接口直接输出（不设截止时 round_deadline=0）。
         self.round_interval_seconds: float = 0.0
+        self.round_deadline_enabled: bool = bool(
+            getattr(self.config, "round_deadline_enabled", False)
+        )
         self.round_deadline_ratio: float = 0.9
+        self.round_soft_alert_seconds: float = float(
+            getattr(self.config, "round_soft_alert_seconds", 0.0) or 0.0
+        )
         self.round_no: int = 0
         self.round_start: int = 0
         self.round_deadline: int = 0
         self._round_deadline_mono: float = 0.0
         self._round_winding_down: bool = False
+        self._round_start_mono: float = 0.0
+        self._round_soft_alert_last_mono: float = 0.0
+        # 轮次进度 / 协作式停止 / 决策观测（见 round_lifecycle.py）
+        self._round_stop_requested: bool = False
+        self._round_stop_reason: str = ""
+        self._round_progress_seq: int = 0
+        self._round_content_seq: int = 0
+        self._round_last_progress_ts: float = 0.0
+        self._round_last_content_ts: float = 0.0
+        self._round_consecutive_failures: int = 0
+        self._round_proxy_blocked_since_mono: float = 0.0
+        self._round_progress_desc: str = ""
+        self.round_decision: str = ""
+        self.round_decision_reason: str = ""
+        self.round_decision_ts: int = 0
         # 延迟重入队的挂起任务：run() 收尾时要等它们把任务放回队列，否则会漏任务
         self._pending_requeues: set[asyncio.Task] = set()
         # 挂起任务 → 它携带的 WorkerModel：「杀旧开新」取消它们时要写回重试队列，
@@ -440,18 +474,38 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             )
         )
 
-    def _start_round_deadline(self) -> None:
-        """本轮开跑时记录轮次编号与截止时间（秒级时间戳）。
+    def _round_can_wind_down(self) -> bool:
+        """是否允许按截止时间优雅收尾（子类可覆盖）。
 
-        ``round_interval_seconds <= 1`` 视为「不设截止」哨兵：调度器里 1 秒表示
-        「日级 cron 不做间隔节流」，不能被当成 1 秒轮次窗口把轮次立刻切掉。
-        真正的轮次时长由调度器回填（如 24*3600），并乘以 ``round_deadline_ratio``
-        留出下一轮启动的余量。
+        默认允许；业务需要「未追平不截止」时返回 ``False``（例如 GET_DYN 未追平最新
+        动态水位时，即使误开 ``round_deadline_enabled`` 也不收尾）。
+        """
+        return True
+
+    def _start_round_deadline(self) -> None:
+        """本轮开跑时记录轮次编号与开始时间；默认不设时间截止。
+
+        ``round_interval_seconds <= 1`` 是「日级 cron 不做间隔节流」的哨兵，不是
+        1 秒轮次窗口。**默认不按时间硬收尾**：只有爬虫 Config/实例显式开启
+        ``round_deadline_enabled`` 且 interval > 1 时，才按
+        ``interval * round_deadline_ratio`` 设置 ``round_deadline``；否则
+        ``round_deadline = 0``，轮次由业务自身退出条件结束。
         """
         self.round_no += 1
         self.round_start = int(time.time())
+        self._round_start_mono = time.monotonic()
+        self._round_soft_alert_last_mono = 0.0
+        # 进度记账按 run 重置（不清 stop 标志：调度层要求停止时跨阶段也生效，
+        # 由调度层在开新轮前 clear_round_stop_request()）。
+        self._round_progress_seq = 0
+        self._round_content_seq = 0
+        self._round_last_progress_ts = float(self.round_start)
+        self._round_last_content_ts = 0.0
+        self._round_consecutive_failures = 0
+        self._round_proxy_blocked_since_mono = 0.0
+        self._round_progress_desc = ""
         interval = max(0.0, float(self.round_interval_seconds))
-        if interval > 1:
+        if bool(getattr(self, "round_deadline_enabled", False)) and interval > 1:
             ratio = max(0.1, min(1.0, float(self.round_deadline_ratio)))
             window = interval * ratio
             self._round_deadline_mono = time.monotonic() + window
@@ -462,13 +516,173 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         self._round_winding_down = False
 
     def _round_deadline_reached(self) -> bool:
-        """本轮是否到达优雅收尾截止点（哨兵 / 未设置 interval 时恒为 False）。"""
+        """本轮是否到达优雅收尾截止点（默认未启用 / 哨兵时恒为 False）。
+
+        到达截止但 ``_round_can_wind_down()`` 为 False（如未追平最新水位）时也返回
+        False，不进入收尾。
+        """
         if self._round_deadline_mono <= 0:
             return False
-        reached = time.monotonic() >= self._round_deadline_mono
-        if reached:
-            self._round_winding_down = True
-        return reached
+        if time.monotonic() < self._round_deadline_mono:
+            return False
+        if not self._round_can_wind_down():
+            return False
+        self._round_winding_down = True
+        return True
+
+    def _round_soft_alert_threshold_seconds(self) -> float:
+        """软告警阈值：显式配置优先，否则跟随 2 * round_interval_seconds。"""
+        configured = float(getattr(self, "round_soft_alert_seconds", 0.0) or 0.0)
+        if configured > 0:
+            return configured
+        interval = float(getattr(self, "round_interval_seconds", 0.0) or 0.0)
+        if interval > 1:
+            return interval * 2.0
+        return 0.0
+
+    def _maybe_log_round_soft_alert(self) -> None:
+        """超长轮次软告警：只打 WARNING 便于观测，不停止也不收尾。"""
+        threshold = self._round_soft_alert_threshold_seconds()
+        if threshold <= 0 or self._round_start_mono <= 0:
+            return
+        now = time.monotonic()
+        elapsed = now - self._round_start_mono
+        if elapsed < threshold:
+            return
+        min_gap = max(threshold / 2.0, 3600.0)
+        if now - self._round_soft_alert_last_mono < min_gap:
+            return
+        self._round_soft_alert_last_mono = now
+        self.log.warning(
+            self.format_log(
+                f"event=round_soft_alert 轮次已运行 {elapsed:.0f}s，超过软告警阈值 "
+                f"{threshold:.0f}s，继续运行不强制收尾（round_no={self.round_no}）"
+            )
+        )
+
+    def _refresh_proxy_blocked_since(self) -> int:
+        """维护本轮代理熔断连续时长（返回秒）；熔断恢复时清零。"""
+        if self._breaker.is_open:
+            if self._round_proxy_blocked_since_mono <= 0:
+                self._round_proxy_blocked_since_mono = time.monotonic()
+            return int(max(0.0, time.monotonic() - self._round_proxy_blocked_since_mono))
+        self._round_proxy_blocked_since_mono = 0.0
+        return 0
+
+    def note_round_progress(
+        self, *, content: bool = False, desc: str | None = None
+    ) -> None:
+        """登记一次轮次进展（同步、无 IO；供业务 / worker 回调刷新进度心跳）。
+
+        Args:
+            content: 是否为「内容成功进展」（complete / nullData 等）；会重置连续失败。
+            desc: 可选进展描述（如游标 rid），仅用于日志 / 状态观测。
+        """
+        now = time.time()
+        self._round_progress_seq += 1
+        self._round_last_progress_ts = now
+        if desc is not None:
+            self._round_progress_desc = str(desc)[:200]
+        if content:
+            self._round_content_seq += 1
+            self._round_last_content_ts = now
+            self._round_consecutive_failures = 0
+
+    def request_round_stop(self, reason: str) -> None:
+        """请求当前轮优雅收尾（协作式，不直接 cancel 任务）。"""
+        self._round_stop_requested = True
+        self._round_stop_reason = str(reason or "")
+        self.log.warning(
+            self.format_log(
+                f"event=round_stop_requested 收到优雅收尾请求：{self._round_stop_reason}"
+            )
+        )
+
+    def clear_round_stop_request(self) -> None:
+        """清除停止请求（调度层在开新轮前调用）。"""
+        self._round_stop_requested = False
+        self._round_stop_reason = ""
+
+    def _round_stop_is_requested(self) -> bool:
+        return bool(getattr(self, "_round_stop_requested", False))
+
+    def record_round_decision(self, decision: str, reason: str = "") -> None:
+        """记录调度层对旧轮的最新决策（供状态接口观测）。"""
+        self.round_decision = str(decision or "")
+        self.round_decision_reason = str(reason or "")
+        self.round_decision_ts = int(time.time())
+
+    def round_progress_snapshot(self) -> CrawlerRoundProgress:
+        """采集本轮通用进度快照（调度评估点使用；子类可覆盖补充业务指标）。"""
+        now = time.time()
+        active_worker_count = sum(1 for t in self._worker_tasks if not t.done())
+        pending_requeue_count = sum(
+            1 for t in self._pending_requeues if not t.done()
+        )
+        queue = getattr(self, "task_queue", None)
+        try:
+            queue_size = int(queue.qsize()) if queue is not None else 0
+        except Exception:  # noqa: BLE001 队列异常不影响评估
+            queue_size = 0
+        proxy_blocked_seconds = self._refresh_proxy_blocked_since()
+        last_progress_ts = int(self._round_last_progress_ts or self.round_start)
+        return CrawlerRoundProgress(
+            round_no=int(self.round_no),
+            round_start_ts=int(self.round_start),
+            progress_seq=int(self._round_progress_seq),
+            content_seq=int(self._round_content_seq),
+            last_progress_ts=last_progress_ts,
+            last_content_ts=int(self._round_last_content_ts),
+            consecutive_failure_count=int(self._round_consecutive_failures),
+            active_worker_count=active_worker_count,
+            worker_capacity=int(getattr(self, "max_sem", 0) or 0),
+            pending_requeue_count=pending_requeue_count,
+            queue_size=queue_size,
+            proxy_blocked=bool(self._breaker.is_open),
+            proxy_blocked_seconds=proxy_blocked_seconds,
+            is_caught_up=bool(getattr(self, "is_caught_up", False)),
+            progress_desc=str(self._round_progress_desc or ""),
+            supports_progress=True,
+        )
+
+    async def force_persist_round_leftovers(self, reason: str = "") -> int:
+        """超时兜底：把延迟重入队 + 队列里的未执行任务写回 pending（不依赖当前轮归属）。
+
+        正常协作式收尾由 ``run()`` 内的 ``_wind_down_round`` 完成；本方法仅在调度器
+        等待优雅停止超时、准备强制取消旧轮前调用，保证「至少一次」不丢任务。
+        """
+        persisted = 0
+        pending = [t for t in self._pending_requeues if not t.done()]
+        models = [self._pending_requeue_models.get(task) for task in pending]
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._pending_requeues.clear()
+        self._pending_requeue_models.clear()
+        queue = getattr(self, "task_queue", None)
+        if queue is not None:
+            while not queue.empty():
+                try:
+                    item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    queue.task_done()
+                except ValueError:
+                    pass
+                if item is not None:
+                    models.append(item)
+        for model in models:
+            if await self._persist_leftover_worker(model):
+                persisted += 1
+        self.log.warning(
+            self.format_log(
+                f"event=round_force_persist_leftovers 强制收尾落盘：reason={reason or '-'} "
+                f"candidates={len(models)} persisted={persisted}"
+            )
+        )
+        return persisted
 
     async def _wind_down_round(
         self, queue: asyncio.Queue[WorkerModel | None]
@@ -507,9 +721,12 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         每次最长 ``pool_unavailable_wait_seconds`` 秒，防止代理长期不可用时
         整轮无限期挂住（用尽后任务按池级失败重入队，由重入队上限决定何时收尾）。
         """
-        # 轮次截止：不再为熔断等待，任务按池级失败落 pending，交给下一轮补跑
-        if self._round_deadline_reached():
+        # 轮次截止 / 协作式收尾：不再为熔断等待，任务按池级失败落 pending，交给下一轮补跑
+        if bool(getattr(self, "_round_stop_requested", False)) or self._round_deadline_reached():
             return False
+        refresh_proxy = getattr(self, "_refresh_proxy_blocked_since", None)
+        if callable(refresh_proxy):
+            refresh_proxy()
         # CLOSED 不等待；HALF_OPEN 仍需走 wait_until_ready 抢探测名额，但不计入等待次数
         if self._breaker.state is ProxyCircuitState.CLOSED:
             return True
@@ -796,6 +1013,13 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                     )
                 else:
                     await self._upsert_retry_task(worker_model)
+                # pending 队列变化也是进展信号（调度评估点据此判断旧轮仍活跃）
+                note_progress = getattr(self, "note_round_progress", None)
+                if callable(note_progress):
+                    note_progress(
+                        content=False,
+                        desc=f"retry_pending business_id={business_id}",
+                    )
                 if not should_requeue:
                     if (
                         getattr(self, "requeue_strategy", "immediate_front")
@@ -1154,6 +1378,22 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                 reset_pool_event_sink(sink_token)
 
             await self.on_worker_end(worker_model)
+            status = worker_model.fetchStatus
+            note_progress = getattr(self, "note_round_progress", None)
+            if callable(note_progress):
+                if status in (WorkerStatus.complete, WorkerStatus.nullData):
+                    note_progress(
+                        content=True,
+                        desc=f"worker_ok seqId={worker_model.seqId}",
+                    )
+                else:
+                    self._round_consecutive_failures = (
+                        int(getattr(self, "_round_consecutive_failures", 0) or 0) + 1
+                    )
+                    note_progress(
+                        content=False,
+                        desc=f"worker_fail seqId={worker_model.seqId} status={status.name}",
+                    )
 
     def _make_retry_yield(self, gate: ConcurrencyLimit):
         """构造「让出并发额度」钩子：release → sleep → acquire。
@@ -1420,8 +1660,8 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         status = worker_model.fetchStatus
         if status not in (WorkerStatus.fail, WorkerStatus.timeoutError):
             return False
-        # 轮次已进入收尾：本轮不再重试，失败任务已由 _settle_retry_task 落 pending
-        if self._round_deadline_reached():
+        # 轮次已进入收尾 / 收到停止请求：本轮不再重试，失败任务已由 _settle_retry_task 落 pending
+        if bool(getattr(self, "_round_stop_requested", False)) or self._round_deadline_reached():
             return False
         if self.requeue_on_pool_unavailable and worker_model.pool_level_fail:
             limit = self._requeue_limit_reason(
@@ -1832,7 +2072,9 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
             if self._round_task is task:
                 self._round_task = None
                 self._round_deadline_mono = 0.0
+                self._round_start_mono = 0.0
                 self._round_winding_down = False
+                self._round_soft_alert_last_mono = 0.0
                 for plugin in self._plugins:
                     reset = getattr(plugin, "reset_status", None)
                     if callable(reset):
@@ -1949,10 +2191,19 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                 )
             else:
                 async for param in self.key_params_gen(init_params):
+                    self._maybe_log_round_soft_alert()
+                    if self._round_stop_is_requested():
+                        self.log.warning(
+                            self.format_log(
+                                "event=round_wind_down 收到优雅收尾请求，停止生成新任务："
+                                f"reason={self._round_stop_reason or '-'}"
+                            )
+                        )
+                        break
                     if self._round_deadline_reached():
                         self.log.warning(
                             self.format_log(
-                                "event=round_wind_down 轮次接近 default_interval_seconds，"
+                                "event=round_wind_down 到达显式配置的轮次截止时间，"
                                 "停止生成新任务并优雅收尾"
                             )
                         )
@@ -1989,10 +2240,12 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
                     if queue_size >= worker_count:
                         # 队列达到max_sem限制，暂停生成直到有空间
                         while queue.qsize() >= worker_count:
+                            if self._round_stop_is_requested():
+                                break
                             if self._round_deadline_reached():
                                 break
                             await asyncio.sleep(0.1)
-                    if self._round_deadline_reached():
+                    if self._round_stop_is_requested() or self._round_deadline_reached():
                         break
 
                     await queue.put(worker_model)
@@ -2018,12 +2271,22 @@ class UnlimitedCrawler(BaseCrawler[ParamsType], Generic[ParamsType]):
         # 旧写法在「队列非空但 unfinished=0」（重排竞态窗口）那一条分支里只有 log.debug，
         # 整个 while 体一次 await 都没有 → 忙等把事件循环（含 uvicorn）彻底饿死 4.5 分钟。
         # 现在保证**每一轮循环都至少 await 一次**，并对日志做节流。
-        if self._round_deadline_reached():
-            # 停止生成后立刻把未消费的队列写回 pending，避免继续消化几小时
+        if self._round_stop_is_requested() or self._round_deadline_reached():
+            # 停止生成后立刻把未消费的队列写回 pending，避免继续消化
             await self._wind_down_round(queue)
 
         last_wait_log_ts = 0.0
         while True:
+            self._maybe_log_round_soft_alert()
+            if self._round_stop_is_requested():
+                self.log.warning(
+                    self.format_log(
+                        "event=round_wind_down 收到优雅收尾请求，持久化队列后结束本轮："
+                        f"reason={self._round_stop_reason or '-'}"
+                    )
+                )
+                await self._wind_down_round(queue)
+                break
             if self._round_deadline_reached():
                 self.log.warning(
                     self.format_log(

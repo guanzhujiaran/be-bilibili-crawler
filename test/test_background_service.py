@@ -300,12 +300,27 @@ class TestServiceControl:
         assert GLOBAL_SCHEDULER.get_job(scheduler.job_id) is not None
 
     @pytest.mark.asyncio
-    async def test_restart_cancels_old_round(self, client, get_dyn_scheduler):
-        """Restart 仍会取消旧轮并立即重跑。"""
-        gate = asyncio.Event()
-        old_task = asyncio.create_task(gate.wait())
+    async def test_restart_gracefully_stops_old_round(
+        self, client, get_dyn_scheduler, monkeypatch
+    ):
+        """Restart 先优雅收尾旧轮（不硬 cancel）再开新轮。"""
         scheduler = get_dyn_scheduler
+        stop_event = asyncio.Event()
+        stop_reasons: list[str] = []
+
+        async def old_round() -> None:
+            await stop_event.wait()
+
+        old_task = asyncio.create_task(old_round())
         scheduler.crawler_asyncio_task = old_task
+
+        def fake_request_stop(reason: str) -> None:
+            stop_reasons.append(reason)
+            stop_event.set()
+
+        monkeypatch.setattr(
+            scheduler.crawler, "request_round_stop", fake_request_stop
+        )
 
         with mock.patch.object(
             scheduler, "_run_and_save_exec_time", new=mock.AsyncMock()
@@ -314,15 +329,19 @@ class TestServiceControl:
                 f"{PREFIX}/BackgroundService/Restart",
                 params={"background_service_name": "GET_DYN"},
             )
-            for _ in range(10):
+            for _ in range(50):
                 await asyncio.sleep(0)
-                if scheduler.crawler_asyncio_task is not old_task:
+                if (
+                    scheduler.crawler_asyncio_task is not None
+                    and scheduler.crawler_asyncio_task is not old_task
+                ):
                     break
             new_task = scheduler.crawler_asyncio_task
             assert new_task is not None and new_task is not old_task
             await new_task
         assert response.json()["code"] == 0
-        assert old_task.cancelled()
+        assert old_task.done() and not old_task.cancelled()
+        assert stop_reasons == ["manual_force"]
         run_and_save.assert_awaited_once()
         assert new_task is not old_task
 

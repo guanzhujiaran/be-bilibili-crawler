@@ -142,6 +142,23 @@ class CrawlerRuntimeConfig(BaseModel):
     # <=0 关闭；单个调度器可在构造时显式覆盖（见 BaseScheduler.min_round_gap_seconds）。
     # env 覆盖：CRAWLER_RUNTIME__MIN_ROUND_GAP_SECONDS
     min_round_gap_seconds: float = 6 * 3600
+    # ===== 「调度触发 = 进度评估点」的卡死判定阈值（见 round_lifecycle.py）=====
+    # 全部参数化、只依据内容 / 活动进展与任务泄漏判定，避免退化成单纯时间硬截止。
+    # 任意可观测进展停滞超过该秒数（且已过轮龄宽限）判定卡死 -> 优雅收尾后重开。
+    round_stuck_no_progress_seconds: float = 1800.0
+    # 轮次最少跑多久才参与卡死判定（刚启动的慢请求不被误杀）
+    round_stuck_grace_seconds: float = 300.0
+    # 内容/活动进展完全停滞多久才把「连续失败 / 代理熔断」判为持续异常
+    round_stuck_content_stale_seconds: float = 7200.0
+    # 连续失败达到该次数且内容停滞 -> 持续异常卡死（<=0 关闭该子项）
+    round_stuck_consecutive_failures: int = 200
+    # 代理池熔断持续该秒数且内容停滞 -> 无出口且无恢复迹象（<=0 关闭）
+    round_stuck_proxy_blocked_seconds: float = 7200.0
+    # 协作式优雅停止等待上限（秒）；超时才兜底落盘后强制取消
+    round_graceful_stop_timeout_seconds: float = 60.0
+    # 内部 task 泄漏阈值：active_workers > max(capacity * ratio, capacity + margin)
+    round_worker_leak_ratio: float = 2.0
+    round_worker_leak_margin: int = 10
 
 
 class CrawlerBreakerConfig(BaseModel):

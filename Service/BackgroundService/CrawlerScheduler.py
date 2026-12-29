@@ -68,14 +68,18 @@ async def run_yearly_data_report() -> None:
 
 
 async def get_dyn_retry_sweep() -> None:
-    """GET_DYN 重试补跑 sweep：只把 ``crawl_failed_task`` 里到期的 pending 重跑一遍。
+    """GET_DYN 定时补跑 / 追平 sweep（每 15 分钟）。
 
-    背景：任务在本轮用尽 ``max_requeue_per_task`` / ``requeue_max_task_seconds`` 后
-    库里保持 pending，但旧逻辑只能等次日 02:00 的日级 cron，时效性最坏延迟 ~24h。
-    这里每 15 分钟补一次（只跑到期 pending，不发散新一轮抓取）。
+    两种职责：
+    1. 主轮空闲且扫描游标仍落后最新动态水位（出口恢复后需要继续追平）：触发
+       ``GET_DYN`` 主轮继续扫描——主轮内部会先 ``load_retry_params`` 补 pending，
+       再按追平条件扫描直到水位，避免「只补 pending、游标永远不前进」；
+    2. 已追平（或无法判定水位）：只把 ``crawl_failed_task`` 里到期的 pending 重跑一遍，
+       不发散新一轮抓取。
 
-    并发保护：主轮可能连续跑几个小时，期间 sweep 必须让路——同一 ``business_id``
-    不能被两个轮次同时执行（``run_pending_retry_batch`` 内部还会按轮次归属再校验）。
+    并发保护：主轮（或另一次 sweep 启动的主轮）仍在运行时直接让路——同一
+    ``business_id`` 不能被两个轮次同时执行（``run_pending_retry_batch`` 内部还会
+    按轮次归属再校验）。
     """
     main_job = background_service.GET_DYN
     if main_job is not None:
@@ -85,6 +89,18 @@ async def get_dyn_retry_sweep() -> None:
                 dyn_detail_scrapy.format_log("GET_DYN 主轮仍在运行，本次重试补跑跳过")
             )
             return
+        catchup_hook = getattr(main_job, "crawler_needs_catchup", None)
+        if callable(catchup_hook) and await catchup_hook():
+            # 未追平最新动态水位：触发主轮继续扫描（主轮会先补 pending 再推进扫描）。
+            # 使用 scheduler.run_now(force=True) 复用其任务登记/节流/优雅收尾重开语义。
+            if getattr(main_job, "run_now", None) is not None:
+                dyn_detail_scrapy.log.info(
+                    dyn_detail_scrapy.format_log(
+                        "GET_DYN 主轮空闲且尚未追平最新动态水位，触发主轮继续扫描"
+                    )
+                )
+                await main_job.run_now(force=True)
+                return
     await dyn_detail_scrapy.run_pending_retry_batch()
 
 
@@ -207,12 +223,15 @@ class BackgroundService:
             default_interval_seconds=15 * 3600,
             crawler_name=BackgroundServiceName.GET_DYN.value,
             run_on_startup=True,
+            # 追平型轮次：退出条件是扫描游标追上最新动态水位，不按上一轮结束后的
+            # 日级短间隔跳过（否则长轮次收尾后次日 cron 会被顺延，重新变慢）。
+            min_round_gap_seconds=0,
         )
         # 重试补跑 sweep：每 15 分钟一次，只跑到期 pending（不发散全量轮次）。
         # - 分钟错开主轮（0 2 * * *）：不挑整点/半点，避免与 02:00 主轮同时起跑；
         # - run_on_startup=False：启动时的残留任务由 GET_DYN 主轮在
         #   load_retry_params() 里写回并当轮补跑，sweep 只在主轮空闲时接续；
-        # - 沿用 GLOBAL_SCHEDULER 的 max_instances=1 / 杀旧开新；
+        # - 沿用 GLOBAL_SCHEDULER 的 max_instances=1 / 进度评估点（不杀健康旧轮）；
         # - 与主轮的互斥由 run_pending_retry_batch 的轮次归属校验保证。
         self.GET_DYN_RETRY_SWEEP = BaseScheduler(
             func=get_dyn_retry_sweep,
