@@ -207,8 +207,74 @@ class BiliGrpc:
         """
         return max(0.0, float(CONFIG.grpc_device.prefer_local_352_window_seconds))
 
+    @staticmethod
+    def _normalize_base_uris(hosts) -> list[str]:
+        """入口列表归一化（去空 / 去尾斜杠 / 去重，保序）。"""
+        result: list[str] = []
+        for raw in hosts or []:
+            host = str(raw or "").strip().rstrip("/")
+            if host and host not in result:
+                result.append(host)
+        return result or ["https://app.bilibili.com"]
+
+    def _grpc_urls(self, path: str) -> list[str]:
+        """把一个 gRPC 方法路径拼成按优先级排好的入口 URL 列表。"""
+        normalized = "/" + path.lstrip("/")
+        return [f"{base}{normalized}" for base in self.base_uris]
+
+    async def _handle_grpc_with_host_fallback(
+        self,
+        path: str,
+        grpc_req_message,
+        grpc_resp_msg,
+        *,
+        func_name: str = "",
+        **kwargs,
+    ):
+        """按入口优先级发请求：单条请求固定 host（voucher 绑定 host），整条失败后回退下一个。"""
+        urls = self._grpc_urls(path)
+        last_error: Exception | None = None
+        for index, url in enumerate(urls):
+            try:
+                return await self.handle_grpc_request(
+                    url,
+                    grpc_req_message,
+                    grpc_resp_msg,
+                    func_name=func_name,
+                    **kwargs,
+                )
+            except Exception as err:
+                last_error = err
+                if index + 1 >= len(urls):
+                    raise
+                next_url = urls[index + 1]
+                decision = _aggregated(
+                    "grpc_host",
+                    "failover",
+                    f"{urlparse(url).netloc}->{urlparse(next_url).netloc}",
+                )
+                line = (
+                    f"gRPC 入口 {urlparse(url).netloc} 请求失败"
+                    f"（{type(err).__name__}: {err}），回退到 "
+                    f"{urlparse(next_url).netloc} 重试一次：path={path}"
+                )
+                if decision.allowed:
+                    self.grpc_api_any_log.warning(
+                        f"event=grpc_host_failover {line} suppressed={decision.suppressed}"
+                    )
+                else:
+                    self.grpc_api_any_log.debug(f"{line}（已在窗口内聚合）")
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("gRPC 入口列表为空")
+
     def __init__(self):
-        self.base_uri = "https://grpc.biliapi.net"
+        # gRPC 入口按 CONFIG 顺序优先（默认 app.bilibili.com → grpc.biliapi.net 兜底）。
+        # 单条请求内固定一个 host（极验 voucher 的 ori 绑定 host），整条失败才回退下一个。
+        self.base_uris = self._normalize_base_uris(
+            CONFIG.grpc_device.grpc_base_uris
+        )
+        self.base_uri = self.base_uris[0]
         self.debug_mode = False
         # 池代理连续连接失败计数 / 最后一次失败时刻：免费池对 HTTP/2 经常整片不可用，
         # 连续几条都连不上就该回专线，而不是把每条请求都拖到 30s 超时（见 _decide_use_proxy）
@@ -338,7 +404,7 @@ class BiliGrpc:
         channel = None
         if is_need_channel:
             channel = grpc.aio.secure_channel(
-                f"{self.base_uri}:443",
+                f"{urlparse(self.base_uri).netloc}:443",
                 grpc.ssl_channel_credentials(),
                 options=[],
                 # FIRERPA 真机抓包：grpc-encoding: gzip 且请求体确实压缩。
@@ -1726,7 +1792,7 @@ class BiliGrpc:
             rid = int(rid)
         if type(rid) is not int:
             raise TypeError(f"rid must be number! rid:{rid}")
-        url = f"{self.base_uri}/bilibili.app.dynamic.v2.Dynamic/DynDetail"
+        path = "/bilibili.app.dynamic.v2.Dynamic/DynDetail"
         data_dict = {
             # 'uid': random.randint(1, 3537105317792299),
             "dyn_type": dynamic_type,
@@ -1742,7 +1808,9 @@ class BiliGrpc:
         }
         msg = DynDetailReq(**data_dict)
         gresp = DynDetailReply()
-        return await self.handle_grpc_request(url, msg, gresp, force_proxy=force_proxy)
+        return await self._handle_grpc_with_host_fallback(
+            path, msg, gresp, force_proxy=force_proxy
+        )
 
     async def grpc_get_dynamic_detail_by_dynamic_id(
         self, dynamic_id: int | str, force_proxy: bool = False
@@ -1759,7 +1827,7 @@ class BiliGrpc:
             raise TypeError(
                 f"dynamic_id must be string type number! dynamic_id:{dynamic_id}"
             )
-        url = f"{self.base_uri}/bilibili.app.dynamic.v2.Dynamic/DynDetail"
+        path = "/bilibili.app.dynamic.v2.Dynamic/DynDetail"
         data_dict = {
             # 'uid': random.randint(1, 3537105317792299),
             "dynamic_id": dynamic_id,
@@ -1774,7 +1842,9 @@ class BiliGrpc:
         }
         msg = DynDetailReq(**data_dict)
         gresp = DynDetailReply()
-        return await self.handle_grpc_request(url, msg, gresp, force_proxy=force_proxy)
+        return await self._handle_grpc_with_host_fallback(
+            path, msg, gresp, force_proxy=force_proxy
+        )
 
     async def grpc_get_space_dyn_by_uid(
         self,
@@ -1798,7 +1868,7 @@ class BiliGrpc:
             raise TypeError(
                 f"uid must be a number and history_offset must be str! uid:{uid} history_offset:{history_offset}"
             )
-        url = f"{self.base_uri}/bilibili.app.dynamic.v2.Dynamic/DynSpace"
+        path = "/bilibili.app.dynamic.v2.Dynamic/DynSpace"
         data_dict = {
             "host_uid": int(uid),
             "history_offset": history_offset,
@@ -1808,8 +1878,8 @@ class BiliGrpc:
         }
         msg = DynSpaceReq(**data_dict)
         gresp = DynSpaceRsp()
-        return await self.handle_grpc_request(
-            url, msg, gresp, force_non_proxy=force_non_proxy
+        return await self._handle_grpc_with_host_fallback(
+            path, msg, gresp, force_non_proxy=force_non_proxy
         )
 
     # endregion

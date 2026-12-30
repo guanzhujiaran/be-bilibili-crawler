@@ -50,11 +50,21 @@ from Utils.代理.mdoel.RequestConf import RequestConf
 from Utils.代理.mdoel.ProxyTier import ProxyTier
 from Utils.代理.redisProxyRequest.RedisRequestProxy import request_with_proxy_internal
 
-# RepostList 的 gRPC 地址（与 BiliGrpc.base_uri 一致）。
+# RepostList 的 gRPC 入口（与 CONFIG.grpc_device.grpc_base_uris 同序：优先 app.bilibili.com）。
 # 这里直接发原生 gRPC 帧、走 RequestConf 的代理通道，不引入 grpc_api 的 metadata 池。
-_REPOST_LIST_URL = (
-    "https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/RepostList"
-)
+_REPOST_LIST_PATH = "/bilibili.app.dynamic.v2.Dynamic/RepostList"
+
+
+def _repost_list_urls() -> list[str]:
+    """按入口优先级返回 RepostList 的 URL 列表（重试时依次轮换）。"""
+    hosts: list[str] = []
+    for raw in settings.grpc_device.grpc_base_uris or []:
+        host = str(raw or "").strip().rstrip("/")
+        if host and host not in hosts:
+            hosts.append(host)
+    if not hosts:
+        hosts = ["https://app.bilibili.com"]
+    return [f"{host}{_REPOST_LIST_PATH}" for host in hosts]
 # 转发列表来源的整体硬预算：接口抖动 / 代理池恢复都不能把补充阶段（甚至整轮）拖住。
 # 清理存量发布者后缺口可能上百，60s 不够翻完 5 条动态 × 3 页，放宽到 120s。
 _REPOST_FETCH_TIMEOUT_SECONDS = 120.0
@@ -867,10 +877,12 @@ class LotUserPoolService:
     ) -> dict:
         """带重试预算的转发列表请求：失败只记 warning，返回空 dict 由上层继续下一条。"""
         last_error: Exception | None = None
+        urls = _repost_list_urls()
         for attempt in range(1, _REPOST_REQUEST_ATTEMPTS + 1):
+            url = urls[(attempt - 1) % len(urls)]
             try:
                 return await self._request_repost_list(
-                    dynamic_id, headers, request_conf, offset=offset
+                    dynamic_id, headers, request_conf, offset=offset, url=url
                 )
             except Exception as e:
                 last_error = e
@@ -892,11 +904,12 @@ class LotUserPoolService:
         headers: dict[str, str],
         request_conf: RequestConf,
         offset: str = "",
+        url: str = "",
     ) -> dict:
         """构造并发送一条 RepostList gRPC 请求，返回解析后的响应 dict。"""
         resp = await request_with_proxy_internal.request_with_proxy(
             method="POST",
-            url=_REPOST_LIST_URL,
+            url=url or _repost_list_urls()[0],
             data=self._encode_grpc_frame(
                 self._build_repost_list_req(dynamic_id, offset)
             ),

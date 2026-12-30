@@ -1196,6 +1196,12 @@ class GrpcDeviceConfig(BaseModel):
         description="gRPC 通道允许的代理协议：gRPC 是 HTTP/2 + TLS，只能走 http CONNECT 隧道，"
         "socks4 / socks5 / 无协议代理必然失败（取到就丢弃重取）",
     )
+    grpc_base_uris: list[str] = Field(
+        default=["https://app.bilibili.com", "https://grpc.biliapi.net"],
+        description="gRPC 请求入口（按顺序优先、整条请求失败后回退）：真实客户端抓包走 "
+        "app.bilibili.com（grpc.override_host），保留 grpc.biliapi.net 作为兜底入口；"
+        "env GRPC_DEVICE__GRPC_BASE_URIS 可覆盖",
+    )
     pool_fail_streak_to_local: int = Field(
         default=2,
         description="gRPC 池代理连续多少次**连接失败**后改走专线：免费池对 HTTP/2 经常整片不可用，"
